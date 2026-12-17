@@ -1,0 +1,63 @@
+# The game started again, to draw a scenery's detail or a screen the player
+# chose (ui/flow.cul's restart): the files that draw take
+# them as they load (render/profile.cul), so a change is drawn by a new
+# process in place of this one (main.cul). Makes the command and the
+# variables only: what runs it is main.cul's.
+#
+#   restart.command(Sys.executable, Sys.script, Sys.argv, flow.text.code)
+#       the same program with the same options, but for those of the first
+#       flight alone: --at, --alt, --heading and --startup, as the game comes
+#       back to the title; and --lang the language it is in now, the title's
+#       row's or --lang's (which keeps none: the one kept may be another). A
+#       script (Sys.script not nil) is run under --jit, as `just play` runs
+#       it; a program built ahead of time (Sys.script nil) is its executable
+#       alone.
+#   restart.env(settings.drawn_of(s), machine)
+#       FLIGHT_DETAIL for its level and FLIGHT_FRAME for its screen
+#       (render/profile.cul's texts: '' for the machine's own level and
+#       for the standard's screen), so the new
+#       process draws what was chosen whatever the variables said in this one.
+
+import profile from '../render/profile.cul'
+
+# the options of the first flight alone, each with its value, and the
+# language, given again as the game is in it
+let FIRST_FLIGHT = ['--at', '--alt', '--heading', '--lang']
+# and those without one
+let FIRST_FLIGHT_FLAGS = ['--startup']
+
+# `argv` less the first flight's options and the language (both `--at X`
+# and `--at=X`)
+fn kept(argv) {
+  mut out = []
+  mut skip = false
+  for word in argv {
+    if skip {
+      skip = false
+      continue
+    }
+    let name = word.split('=')[0]
+    if FIRST_FLIGHT.contains(name) {
+      skip = !word.contains('=')
+      continue
+    }
+    continue if FIRST_FLIGHT_FLAGS.contains(name)
+    out.push(word)
+  }
+  out
+}
+
+fn command(executable, script, argv, lang) {
+  let head = script == nil ? [executable] : [executable, '--jit', script]
+  head + kept(argv) + ['--lang', lang]
+}
+
+fn env(drawn, machine) {
+  let m = profile.machine(machine)
+  {
+    FLIGHT_DETAIL: profile.detail_text(drawn.detail, m),
+    FLIGHT_FRAME: profile.screen_text(drawn.screen),
+  }
+}
+
+export {command, env, kept}

@@ -1,0 +1,99 @@
+# The Verrazzano-Narrows Bridge: x from Staten Island to Brooklyn. Towers of
+# two plain steel legs 211 m over the water, 1298 m apart, joined at the top
+# and under the deck; the double deck's trusses at 66 to 76 m, hung over the
+# side spans too (370 m) to the concrete anchorages; the cables in pairs over
+# the deck's edges.
+#
+# On the middle of its bridge roads (roads.bin, class 5) between its towers,
+# and along them.
+name = "Verrazzano-Narrows Bridge"
+at = [40.606328, -74.045445]
+angle = 22.81
+kind = "suspension"
+main = 1298
+side = 370
+
+# The upper level: seven lanes since 2017, three each way and a reversible
+# bus and HOV lane between them behind a movable concrete barrier, moved
+# twice a day by a machine (Wikipedia, Verrazzano-Narrows Bridge; STV,
+# "Verrazzano-Narrows Bridge Bus/HOV Lane Implementation"): drawn as it is
+# in the morning, four lanes to Brooklyn. No walks. The lanes' widths (3.6
+# m), the edges' barriers and railings estimated.
+[deck]
+# 103 ft (Wikipedia)
+width = 31.4
+z = [75, 76]
+look = "grey_green"
+roadways = [
+  { y = -7.2, width = 10.8, lanes = 3, way = 1 },
+  { y = 0, width = 3.6, lanes = 1, way = 0 },
+  { y = 7.8, width = 10.8, lanes = 3, way = -1 },
+]
+strips = [
+  # the movable barrier (STV); a standard barrier's size, estimated
+  { y = 2.1, width = 0.6, z = [0, 0.8], look = "concrete" },
+  # the edges' barriers and the railings outside them; estimated
+  { y = -13.6, width = 0.6, z = [0, 0.8], look = "concrete" },
+  { y = 13.6, width = 0.6, z = [0, 0.8], look = "concrete" },
+  { y = -15.55, width = 0.2, z = [0, 1.1], look = "steel" },
+  { y = 15.55, width = 0.2, z = [0, 1.1], look = "steel" },
+]
+
+# The lower level: three lanes each way (Wikipedia), a median barrier
+# between them and barriers along the edges (estimated: within the trusses,
+# not seen in a photograph).
+[lower]
+z = [66, 67]
+look = "grey_green"
+roadways = [
+  { y = -7.2, width = 10.8, lanes = 3, way = 1 },
+  { y = 7.2, width = 10.8, lanes = 3, way = -1 },
+]
+strips = [
+  { y = 0, width = 0.6, z = [0, 0.8], look = "concrete" },
+  { y = -13.6, width = 0.6, z = [0, 0.8], look = "concrete" },
+  { y = 13.6, width = 0.6, z = [0, 0.8], look = "concrete" },
+]
+
+# the stiffening trusses, their chords parallel
+[truss]
+z = [67, 75]
+panel = 10
+posts = true
+diagonals = "v"
+radius = { chord = 0.6, web = 0.35 }
+look = "grey_green"
+
+[approach]
+ends = [[[880, 0, 24]], [[1020, 0, 15]]]
+look = "steel"
+
+[tower]
+type = "legged"
+legs = [-17, 17]
+foot = [11, 10]
+head = [8, 8]
+top = 211
+struts = [[199, 211, 8], [52, 60, 8]]
+look = "grey_green"
+
+[cables]
+y = [-15.5, 15.5]
+top = 209
+low = 80
+anchor = 66
+segments = 10
+radius = 1.0
+look = "grey_green"
+
+[anchorage]
+length = 70
+width = 39
+look = "stone"
+
+# At night (render/art/landmarks/README.md, [lights]): the necklace of cool
+# white lamps along the main cables, and the deck's lamps along its edges,
+# the highways' orange (render/art/lights.toml's street lamps)
+[lights]
+cables = { every = 20, colour = { mix = [27, 12], t = 0.3 } }
+deck = { every = 40, colour = 25 }

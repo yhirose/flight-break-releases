@@ -1,0 +1,98 @@
+# The Empire State Building: a five-storey base over the lot (and the low
+# annex the data joins to it on the west), the tower set back in tiers to the
+# 81st floor, the crown and the mooring mast to 373 m, the antenna to 443 m.
+# The lot without the annex runs from x -54 to 74.5: the tower stands 10 m
+# east of the middle.
+name = "Empire State Building"
+at = [40.7484, -73.9857]
+bins = [1015862]
+
+# the crown's floodlights at night (README.md, the `lights` part): warm white
+[preset.crown]
+kind = "lights"
+colour = { mix = [27, 26], t = 0.6 }
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 25]
+look = "masonry"
+tint = 0
+
+[[part]]
+kind = "group"
+at = [10, 0]
+
+[[part.part]]
+kind = "setbacks"
+ring = { rect = [86, 52] }
+z = 25
+tiers = [[60, 0], [20, 3], [25, 3], [170, 2], [12, 4], [8, 3]]
+look = "masonry"
+tint = 0
+
+[[part.part]]
+kind = "loft"
+ring = { rect = [52, 18] }
+upper = { rect = [26, 14] }
+z = [320, 345]
+look = "masonry"
+tint = 0
+
+[[part.part]]
+kind = "loft"
+ring = { ngon = 8, radius = 8, start = 22.5 }
+upper = { ngon = 8, radius = 4.5, start = 22.5 }
+z = [345, 373]
+look = "stone"
+
+[[part.part]]
+kind = "mast"
+radius = [1.2, 0.4]
+z = [373, 443]
+look = "steel"
+
+# At night the crown is floodlit from the 72nd floor up: a line of light
+# round the edge of each setback from the shaft's top, round the crown's
+# taper and round the mooring mast's drum, each half a metre off its walls
+[[part.part]]
+preset = "crown"
+ring = { rect = [71, 37] }
+z = [290, 300]
+
+[[part.part]]
+preset = "crown"
+ring = { rect = [63, 29] }
+z = [312]
+
+[[part.part]]
+preset = "crown"
+ring = { rect = [57, 23] }
+z = [320]
+
+# the crown's taper, 52 by 18 m at 320 m to 26 by 14 at 345 m
+[[part.part]]
+preset = "crown"
+ring = { rect = [40, 17] }
+z = [332.5]
+
+[[part.part]]
+preset = "crown"
+ring = { rect = [27, 15] }
+z = [345]
+
+# the drum, an octagon from 8 m to 4.5 m across the corners at 345 to 373 m
+[[part.part]]
+preset = "crown"
+ring = { ngon = 8, radius = 7.6, start = 22.5 }
+z = [352]
+
+[[part.part]]
+preset = "crown"
+ring = { ngon = 8, radius = 6.4, start = 22.5 }
+z = [362]
+
+[[part.part]]
+preset = "crown"
+ring = { ngon = 8, radius = 5.1, start = 22.5 }
+z = [371]

@@ -1,0 +1,238 @@
+# The camera: from the cockpit or from
+# outside (`outside`, switched by the view's action), and for each how it
+# is turned and zoomed, turned while its keys are held and left where they
+# leave it. In the cockpit, how far right of the nose the eye looks (`yaw`)
+# and how far it is zoomed in (`zoom`); outside, how far round the aircraft
+# clockwise from straight behind the eye stands (`orbit`) and how far from
+# it (`dist`, metres), and the heading it follows (`heading`, follow()'s).
+# Each view's turn and zoom is an Aim, the cockpit's and the outside's, kept
+# while the other is in use. It is the screen's, not a pilot's: it turns the same whoever flies (the
+# hands or the bot), and reads no device itself, only the actions they are
+# read as (input/controls.cul), so a script drives it headless. It moves the
+# eye only, never the flight.
+#
+#   let cam = Camera()
+#   cam.poll(dt, input)          # the actions (input/controls.cul)
+#   cam.follow(s)                # the heading outside follows (render/
+#                                # motion.cul's shown, or a State)
+#   space.Eye.place(s, cam.yaw)
+#   space.chase(s, cam.heading, cam.orbit, cam.dist, ELEV, ground)
+#   frame.fov = lens.fov_at(cam.field_zoom)   # render/lens.cul: the
+#                                             # field's degrees, either view
+
+import geo from '../world/geo.cul'
+import attitude from '../sim/attitude.cul'
+import units from '../sim/units.cul'
+
+# The turn's rate, degrees a second: SLOW when a key goes down, rising
+# evenly to FAST over ACCEL seconds held. A tap of 0.1 s is about 3 deg, a
+# turn to the side some 1.3 s, and FAST slow enough to stop where meant.
+let SLOW = 30.0
+let FAST = 90.0
+let ACCEL = 1.0
+
+# Degrees turned in the first `t` seconds a key is held: the rate's
+# integral, so a turn is the same at any frame rate
+fn turned(t) {
+  return SLOW * t + (FAST - SLOW) * t * t / (2.0 * ACCEL) if t < ACCEL
+  (SLOW + FAST) / 2.0 * ACCEL + FAST * (t - ACCEL)
+}
+
+# The zoom's pace: from the widest field to the narrowest (0 to 1) in
+# ZOOM_S seconds held, evenly. What 0 and 1 are, in degrees, is the lens's
+# (render/lens.cul's fov_at), which makes each step of the zoom the same
+# factor of the picture's scale. A tap of 0.1 s is about 5 %.
+let ZOOM_S = 1.5
+
+# Outside: the eye this far from the aircraft (m) when
+# reset, zoomed between FAR (0) and NEAR (1), the same factor each step as
+# the cockpit's zoom; this many degrees above it
+let DIST = 16.0
+let NEAR = 8.0
+let FAR = 40.0
+let ELEV = 9.0
+# the outside's zoom: the eye FAR / NEAR nearer from 0 to 1, at DIST at
+# REST
+let SPAN = Math.log(FAR / NEAR)
+let REST = Math.log(FAR / DIST) / SPAN
+
+# The outside eye's distance at zoom `z` (m): DIST at REST, exactly
+fn dist_at(z) {
+  Math.clamp(DIST * Math.exp((REST - z) * SPAN), NEAR, FAR)
+}
+
+# The heading outside follows is held while the nose is this near straight
+# up or down (the sine of its pitch, of 80 degrees): there the nose's
+# heading turns a half turn at once, and at the vertical it is none
+let HOLD_SIN = Math.sin(80.0 * units.D2R)
+
+# A view's turn, degrees in [-180, 180) (right of the nose, or round the
+# aircraft from straight behind), and its zoom, 0 to 1 (the widest field or
+# the farthest eye, to the narrowest or the nearest), from its defaults:
+# straight ahead (behind) at zoom `rest`
+class Aim {
+  new(@rest) {
+    self.reset()
+  }
+
+  get turn() {
+    @turn
+  }
+
+  get zoom() {
+    @zoom
+  }
+
+  reset() {
+    @turn = 0.0
+    @zoom = @rest
+  }
+
+  turn_by(deg) {
+    @turn = geo.diff_deg(@turn + deg, 0.0)
+  }
+
+  zoom_by(dz) {
+    @zoom = Math.clamp(@zoom + dz, 0.0, 1.0)
+  }
+}
+
+class Camera {
+  # `views` false: the cockpit's alone, the view's action not read (a tool
+  # that draws no aircraft)
+  new(@views = true) {
+    # the view: false the cockpit (the default)
+    @outside = false
+    @cockpit = Aim(0.0)
+    # outside, at DIST
+    @round = Aim(REST)
+    # outside: the grid heading it follows (follow()), nil until it has
+    @heading = nil
+    self.idle()
+  }
+
+  get outside() {
+    @outside
+  }
+
+  # the cockpit's: degrees right of the nose, and its zoom (0 the widest
+  # field, the default; 1 the narrowest)
+  get yaw() {
+    @cockpit.turn
+  }
+
+  get zoom() {
+    @cockpit.zoom
+  }
+
+  # outside: degrees round from straight behind, and metres from the
+  # aircraft
+  get orbit() {
+    @round.turn
+  }
+
+  get dist() {
+    dist_at(@round.zoom)
+  }
+
+  get heading() {
+    @heading
+  }
+
+  # the zoom of the view's field (render/lens.cul's fov_at): the cockpit's,
+  # and the widest outside, whose zoom is its distance
+  get field_zoom() {
+    @outside ? 0.0 : @cockpit.zoom
+  }
+
+  # the view's Aim
+  aim() {
+    @outside ? @round : @cockpit
+  }
+
+  # The view's turn and zoom ahead and at their defaults again (R, both
+  # turning keys pressed together): the cockpit's straight ahead at the
+  # widest field, the outside's behind at DIST. The view stays the one
+  # chosen.
+  reset() {
+    self.aim().reset()
+    self.let_go()
+  }
+
+  # A flight started again: both views' turns and zooms at their defaults,
+  # the view kept, the outside's heading let go (the next follow() takes
+  # the nose's afresh)
+  restart() {
+    @cockpit.reset()
+    @round.reset()
+    @heading = nil
+    self.idle()
+  }
+
+  # The heading the outside eye follows at state `s` (anything with a
+  # State's attitude): the nose's, held while the nose is near straight up
+  # or down, but taken whatever the nose when there is none to hold (the
+  # view just switched, the flight started again). Every frame the outside
+  # is drawn.
+  follow(s) {
+    let (_, _, fz) = attitude.rotate(s, 1.0, 0.0, 0.0)
+    @heading = attitude.heading(s) if @heading == nil || Math.abs(fz) < HOLD_SIN
+  }
+
+  # A frame the camera is not polled in (a pause, the key list): what the
+  # keys do meanwhile it never sees, so it lets go of its holds; a key held
+  # after it turns from its start. Where it looks and its zoom stay.
+  idle() {
+    # brought ahead by both turning actions together, one still held: they
+    # turn nothing until both are let go
+    @ahead = false
+    self.let_go()
+  }
+
+  # no side held: the side held (0 none) and for how many seconds
+  let_go() {
+    @dir = 0
+    @held = 0.0
+  }
+
+  # `dt` seconds with `left` and `right` held (both cancel, as the stick's
+  # keys do): turned that way, left where the keys leave it
+  step(dt, left, right) {
+    let dir = (right ? 1 : 0) - (left ? 1 : 0)
+    @held = dir == @dir ? @held : 0.0
+    @dir = dir
+    return nil if dir == 0
+    self.aim().turn_by(dir * (turned(@held + dt) - turned(@held)))
+    @held += dt
+  }
+
+  # `dt` seconds with `wider` and `narrower` held (both cancel): zoomed
+  # that way, left where the keys leave it, between the widest and the
+  # narrowest; outside, the eye nearer or farther, the same factor a step
+  zoom_step(dt, wider, narrower) {
+    let dir = (narrower ? 1 : 0) - (wider ? 1 : 0)
+    self.aim().zoom_by(dir * dt / ZOOM_S)
+  }
+
+  # `dt` seconds of the camera's actions as `k` reads them (an Input, or a
+  # script's: held, take)
+  poll(dt, k) {
+    # the view, switched: what is held turns the other from where it is
+    if @views && k.take('view') {
+      @outside = !@outside
+      @heading = nil
+      self.let_go()
+    }
+    let (left, right) = (k.held('camera_left'), k.held('camera_right'))
+    # both pressed together (Q and W, a pad's LB and RB): ahead again, once,
+    # and still ahead as they are let go one after the other
+    let both = left && right
+    self.reset() if both && !@ahead
+    @ahead = both || @ahead && (left || right)
+    self.step(dt, left && !@ahead, right && !@ahead)
+    self.zoom_step(dt, k.held('zoom_out'), k.held('zoom_in'))
+    self.reset() if k.take('camera_reset')
+  }
+}
+
+export {Camera, ELEV, NEAR, FAR, DIST}

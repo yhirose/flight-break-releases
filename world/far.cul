@@ -1,0 +1,146 @@
+# The ground beyond the flyable area:
+# seen only, never touched. It is cut into square nodes of NODE metres on the
+# lattice of world/area.cul's tiles, every node that comes within MARGIN of the
+# area and has ground that is none of its tiles'. A node is CELLS x CELLS cells
+# of CELL metres; the cells inside the area's tiles are the area's own terrain,
+# never drawn here. Its image (tools/ground_far.cul) has PX pixels a side,
+# north up.
+#
+# world/data/far_heights.bin and far_classes.bin (tools/far.cul) hold the
+# nodes' heights and land cover in the order of nodes(); layout:
+# world/data/README.md.
+
+import area from './area.cul'
+
+let NODE = 16000.0
+let CELL = 400.0
+let CELLS = to_long(NODE / CELL)
+# a node's heights: its CELLS + 1 nodes a side and one more all round, for the
+# slopes at its border
+let SIDE = CELLS + 3
+let PX = 128
+# how far past its edge the area is seen: the far plane cuts by depth, and at
+# the sides of a 16:9 view ground at the far plane (60 km) is 1.45 times as far
+# off (tests/world/test_far.cul holds it to render/lens.cul)
+let MARGIN = 87000.0
+
+# Whether some of the area comes within `d` of the box from (x0, y0), `size`
+# metres a side.
+fn near_area(x0, y0, size, d) {
+  area.TILES.any(fn (k) {
+    let (tx, ty) = area.tile_origin(k)
+    let dx = Math.max(0.0, tx - x0 - size, x0 - tx - area.TILE)
+    let dy = Math.max(0.0, ty - y0 - size, y0 - ty - area.TILE)
+    dx * dx + dy * dy < d * d
+  })
+}
+
+# Whether the node from (x0, y0) holds ground outside the area.
+fn open(x0, y0) {
+  let n = to_long(NODE / area.TILE)
+  range(n *
+    n).any(|c| !area.contains(
+    x0 + (to_float(c % n) + 0.5) * area.TILE,
+    y0 + (to_float(c / n) + 0.5) * area.TILE,
+  ))
+}
+
+# The nodes, south row first: [{x0, y0}], each its south-west corner.
+fn nodes() {
+  let (lx, ly) = area.LATTICE
+  let index = |v, origin| to_long(Math.floor((v - origin) / NODE))
+  let reach = MARGIN + NODE
+  let out = []
+  for j in index(area.Y0 - reach, ly)..=index(area.Y1 + reach, ly) {
+    for i in index(area.X0 - reach, lx)..=index(area.X1 + reach, lx) {
+      let (x0, y0) = (lx + to_float(i) * NODE, ly + to_float(j) * NODE)
+      out.push({x0, y0}) if near_area(x0, y0, NODE, MARGIN) && open(x0, y0)
+    }
+  }
+  out
+}
+
+# The place of height (i, j) of a node's SIDE x SIDE from its south-west
+# corner (x0, y0): (0, 0) is one CELL south-west of it.
+fn height_place(x0, y0, i, j) {
+  (x0 + to_float(i - 1) * CELL, y0 + to_float(j - 1) * CELL)
+}
+
+# The image of node n (its place in nodes()' order) under world/data/.
+fn image(n) {
+  "ground_beyond/{n:03}.png"
+}
+
+# The place (i, j) on the lattice of nodes of the node that would hold plane
+# point (x, y), and how far across it (u) and up it (v), 0 to 1: (i, j, u, v)
+fn lattice_place(x, y) {
+  let (lx, ly) = area.LATTICE
+  let (u, v) = ((x - lx) / NODE, (y - ly) / NODE)
+  let (fu, fv) = (Math.floor(u), Math.floor(v))
+  (to_long(fu), to_long(fv), u - fu, v - fv)
+}
+
+# The nodes whose heights are kept, the last asked: a cloud's shadow is laid
+# a block at a time, its pieces on a node or a few, and the blocks within the
+# far plane lie on some dozen nodes beyond the area; the next read takes the
+# place of the one asked longest ago.
+let KEEP = 16
+
+# The ground beyond the area as render/far_mesh.cul draws it: each of a
+# node's cells two flat triangles, split from its south-west corner to its
+# north-east. Read from `held` (world/data.cul far_heights) a node at a time
+# as asked, KEEP nodes kept.
+class Ground {
+  new(held) {
+    @heights = held.heights
+    # the node at each place (i, j) of the lattice of nodes
+    @at = {}
+    for k, n in held.nodes.enumerate() {
+      let (i, j, _, _) = lattice_place(n.x0 + NODE / 2.0, n.y0 + NODE / 2.0)
+      @at[(i, j)] = k
+    }
+    # the nodes kept, their heights and when each was last asked of (a count
+    # of the asks), an empty place first
+    @kept = repeat(KEEP, -1)
+    @held = repeat(KEEP, nil)
+    @asked = repeat(KEEP, 0)
+    @asks = 0
+  }
+
+  # node k's SIDE x SIDE heights: those kept, or read now
+  node(k) {
+    @asks += 1
+    mut at = @kept.index_of(k)
+    if at < 0 {
+      at = range(KEEP).min_by(|s| @asked[s])
+      @kept[at] = k
+      @held[at] = (@heights)(k)
+    }
+    @asked[at] = @asks
+    @held[at]
+  }
+
+  # metres above the sea at plane point (x, y); nil where no node holds it
+  height(x, y) {
+    let (i, j, u, v) = lattice_place(x, y)
+    let k = @at.get((i, j), nil)
+    return nil if k == nil
+    let h = self.node(k)
+    # the cell, and how far across it (a) and up it (b), 0 to 1
+    let (cu, cv) = (u * to_float(CELLS), v * to_float(CELLS))
+    let (
+      ci,
+      cj,
+    ) = (Math.min(to_long(cu), CELLS - 1), Math.min(to_long(cv), CELLS - 1))
+    let (a, b) = (cu - to_float(ci), cv - to_float(cj))
+    # its corners: place (i, j) of the node is SIDE's (i + 1, j + 1)
+    let sw = (cj + 1) * SIDE + ci + 1
+    let (se, nw) = (sw + 1, sw + SIDE)
+    let ne = nw + 1
+    a >= b
+      ? h[sw] + a * (h[se] - h[sw]) + b * (h[ne] - h[se])
+      : h[sw] + b * (h[nw] - h[sw]) + a * (h[ne] - h[nw])
+  }
+}
+
+export {NODE, CELL, CELLS, SIDE, PX, MARGIN, KEEP, nodes, height_place, image, Ground}

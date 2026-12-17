@@ -1,0 +1,644 @@
+# The panels over the flight once it stops for the player (ui/play.cul): the
+# pause's menu, the debrief with what can be chosen after
+# it, and the figure of the landing, each ending on the line of the keys or
+# buttons that work its menu, in the middle of the plate.
+# Drawn through a HUD pen (render/hud.cul's FramePen), on its plate, on the
+# HUD's turquoise ground and in its colours: white the text, green what went
+# well and the row the cursor is on, amber what to fix, the labels' near
+# white the flight, the next thing to try and the rows still to come. In the
+# figure (render/landing_plot.cul) the path flown so far is the guide's cyan
+# (the bot's the labels' near white), the aircraft the map's magenta,
+# the fixes' places amber, numbered as the debrief tells them.
+
+import hud from './hud.cul'
+import letters from './letters.cul'
+import plotm from './landing_plot.cul'
+
+let W = hud.W
+let H = hud.H
+let (
+  WHITE,
+  GREEN,
+  AMBER,
+  DIM,
+  CYAN,
+  OWNSHIP,
+) = (hud.WHITE, hud.GREEN, hud.AMBER, hud.DIM, hud.CYAN, hud.OWNSHIP)
+# near opaque: the panel is read, not seen through; its edge a pixel of the
+# same ground, see-through, so it ends softly rather than on a line
+let GROUND = hud.turquoise(248)
+let EDGE = hud.turquoise(120)
+let PAD = 14
+let LINE = 13  # px a line of text at scale 1
+# px of a line below its text's cap height, at scale 1: a box ends its margin
+# under the last line's ink, not under its whole line
+let UNDER = LINE - hud.ink_h()
+let GAP = 6         # px between a block and the next
+let NOTICE_PAD = 4  # px round the notice's line
+let NOTICE_GAP = 3  # px between its strips
+# the controls feel's slider: px along, and px from the item's words
+let SLIDER_W = 100
+let SLIDER_GAP = 8
+# where the track starts, px right of the frame's middle: the longest words
+# (a joystick's name and its axis's field) fit to its left at 720 px
+let SLIDER_X = 60
+# the figure's boxes, a darker turquoise; the runway's pavement in them; the
+# path still to come and the ground, the labels' near white see-through
+let BOX = (0, 72, 84, 255)
+let PAVEMENT = (40, 52, 58, 255)
+let FAINT = (DIM[0], DIM[1], DIM[2], 110)
+
+# `s` cut where a line may break (render/letters.cul's pieces) into lines
+# no wider than `w` on `pen`
+fn wrap(pen, s, w, scale = 1) {
+  pack(pen, letters.pieces(s), w, scale)
+}
+
+# `s` cut to `w` px on `pen`, ending in '..' when cut (a space before it
+# dropped)
+fn fit(pen, s, w) {
+  letters.cut(s, w, |t| pen.text_width(t), '..')
+}
+
+# `pieces` (each with the spaces after it) put together into lines no wider
+# than `w` on `pen`, a line's last spaces dropped (a piece wider than `w`
+# alone on its line)
+fn pack(pen, pieces, w, scale = 1) {
+  mut out = []
+  mut line = ''
+  for piece in pieces {
+    let next = line + piece
+    if line != '' && pen.text_width(next.trim_end(), scale) > w {
+      out.push(line.trim_end())
+      line = piece
+    } else {
+      line = next
+    }
+  }
+  out.push(line.trim_end()) if line != ''
+  out
+}
+
+# A line's height: `nil` a gap, a line of text (text, colour, scale,
+# indent) its scale's, a block {h, draw} its own
+fn height(l) {
+  cond {
+    l == nil => GAP,
+    l is Tuple => LINE * l[2],
+    _ => l.h,
+  }
+}
+
+# A panel `w` wide in the middle of the plate, its lines one below the last
+# (as `height` has them): a block drawn by its `draw(x, y)`, its top left.
+# PAD round the lines, the last one's text taken to its cap height (UNDER)
+fn draw_lines(pen, w, lines) {
+  let last = lines[lines.size() - 1]
+  let under = last is Tuple ? UNDER * last[2] : 0
+  let h = lines.reduce(0, |a, l| a + height(l)) - under
+  let x = Math.floor((W - w) / 2.0)
+  let y = Math.floor((H - h - 2 * PAD) / 2.0)
+  pen.rect(x - 1, y - 1, w + 2, h + 2 * PAD + 2, EDGE)
+  pen.rect(x, y, w, h + 2 * PAD, GROUND)
+  mut at = y + PAD
+  for l in lines {
+    cond {
+      l is Tuple => {
+        let (s, color, scale, indent) = l
+        pen.text(s, x + PAD + indent, at, color, scale)
+      },
+      l != nil => l.draw(x + PAD, at),
+      _ => nil,
+    }
+    at += height(l)
+  }
+}
+
+# the frame pixels across the widest of the lines of text
+fn widest(pen, lines) {
+  lines
+    .filter(|l| l is Tuple)
+    .map(|(s, _, scale, indent)| pen.text_width(s, scale) + indent)
+    .max()
+}
+
+# `items` as a list reads them, each but the last ending in the language's
+# `sep` (its table's list): what pack() keeps whole on a line, whatever
+# commas an item holds itself (a key's name, Shift+,)
+fn listed(items, sep) {
+  let last = items.size() - 1
+  items.enumerate().map(|(i, c)| i < last ? c + sep : c).collect()
+}
+
+# the menu's hint under a gap (ui/play.cul): the keys or buttons that work
+# it, cut between its clauses (after a comma) to fit a panel `w` wide
+fn hint(pen, play, w) {
+  [nil] +
+    pack(
+      pen,
+      letters.pieces(play.hint, clauses: true),
+      w - 2 * PAD,
+    ).map(|l| (l, DIM, 1, 0))
+}
+
+# a menu's rows (ui/menu.cul): the cursor's row green behind a mark
+fn rows(menu) {
+  menu.rows.enumerate().map(|(i, r)| {
+    let on = i == menu.at
+    let color = cond {
+      on => GREEN,
+      menu.ready(i) => WHITE,
+      _ => DIM,
+    }
+    ("{on ? '> ' : '  '}{r.label}", color, 1, 0)
+  }).collect()
+}
+
+# `s` wrapped to a panel `w` wide, its lines `indent` in
+fn para(pen, w, s, color, indent) {
+  wrap(pen, s, w - 2 * PAD - indent).map(|l| (l, color, 1, indent))
+}
+
+# The pause: its title, its menu, what the cursor's row is (play.note) and
+# the hint, as wide as its widest line asks; the hint cut to fit the plate
+# less a margin (its lines then fit the narrower panel they ask for as they
+# are). The room for the note is that of every one it may be, so the panel
+# stays as it is while the cursor moves.
+fn pause(pen, play) {
+  pen.anchor(0, 0)
+  # a new joystick told first (ui/play.cul's notice), cut to the plate
+  let notice = play.joy_notice == nil
+    ? []
+    : para(pen, W - 2 * PAD, play.joy_notice, AMBER, 0) + [nil]
+  let told = |s| para(pen, W - 2 * PAD, s, WHITE, 0)
+  let notes = play.notes.map(told)
+  let note = play.note == nil ? [] : told(play.note)
+  let room = notes.map(|n| n.size()).max()
+  let blank = range(room - note.size()).map(|_| ('', WHITE, 1, 0)).collect()
+  let lines = [(play.text.get('pause.title'), WHITE, 2, 0), nil] +
+    notice +
+    rows(play.menu) +
+    [nil] +
+    note +
+    blank +
+    hint(pen, play, W - 2 * PAD)
+  let w = widest(pen, lines + notes.flat_map(|n| n))
+  draw_lines(pen, Math.max(220, w + 2 * PAD), lines)
+}
+
+# The debrief: how it ended and the flight, what went well, what to fix
+# (numbered, as the figure marks them) and what to try, then the menu
+fn debrief(pen, play) {
+  pen.anchor(0, 0)
+  let t = play.told
+  # 60 px in from either side of the plate
+  let w = W - 120
+  mut lines = [(t.head, WHITE, 2, 0), (t.flight, DIM, 1, 0)]
+  # what happened while the bot flew, then what the hands did
+  if !t.coffee.empty() {
+    lines.push(nil)
+    for c in t.coffee {
+      lines += para(pen, w, c, DIM, 0)
+    }
+  }
+  if !t.good.empty() {
+    lines += [nil, (play.text.get('debrief.good'), GREEN, 1, 0)]
+    for g in t.good {
+      lines += para(pen, w, g, WHITE, 12)
+    }
+  }
+  if !t.fix.empty() {
+    lines += [nil, (play.text.get('debrief.fix'), AMBER, 1, 0)]
+    for (k, f) in t.fix.enumerate() {
+      lines += para(pen, w, "{k + 1}. {f.text}", WHITE, 12) +
+        para(pen, w, "-> {f.try}", DIM, 24)
+    }
+  }
+  lines += [nil] + rows(play.menu) + hint(pen, play, w)
+  draw_lines(pen, w, lines)
+}
+
+# --- the figure of the landing ---------------------------------------------
+
+# A line in dashes `on` px long, `off` apart
+fn dashed(pen, x0, y0, x1, y1, color, on = 4.0, off = 3.0) {
+  let len = Math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2)
+  return if len < 0.5
+  let (ux, uy) = ((x1 - x0) / len, (y1 - y0) / len)
+  mut d = 0.0
+  while d < len {
+    let e = Math.min(d + on, len)
+    pen.line(x0 + ux * d, y0 + uy * d, x0 + ux * e, y0 + uy * e, color)
+    d = e + off
+  }
+}
+
+# a path of [x, y, i] points, at (x, y): the part flown by sample `now` the
+# guide's cyan (the bot's the labels' near white), the rest see-through
+fn path(pen, x, y, plot, pts, now) {
+  for k in range(1, pts.size()) {
+    let (a, b) = (pts[k - 1], pts[k])
+    let color = cond {
+      b[2] > now => FAINT,
+      plot.bot_at(a[2]) => DIM,
+      _ => CYAN,
+    }
+    pen.line(x + a[0], y + a[1], x + b[0], y + b[1], color)
+  }
+}
+
+# lines [x0, y0, x1, y1, ...] at (x, y), twice a pixel apart: the symbol,
+# two pixels thick as the HUD's
+fn lines2(pen, x, y, ls, color) {
+  for k in range(ls.size(), step: 4) {
+    for d in [0.0, 1.0] {
+      pen.line(
+        x + ls[k] + d,
+        y + ls[k + 1],
+        x + ls[k + 2] + d,
+        y + ls[k + 3],
+        color,
+      )
+    }
+  }
+}
+
+# a view's fixes: a stretch a thick amber line along it, a point a ring,
+# and each fix's number by its first
+fn marks(pen, x, y, v) {
+  for m in v.marks {
+    let p = m.pts
+    if p.size() == 2 {
+      pen.circle(x + p[0], y + p[1], 3.0, AMBER, false)
+      continue
+    }
+    for k in range(2, p.size(), step: 2) {
+      for d in [-1.0, 0.0, 1.0] {
+        pen.line(
+          x + p[k - 2],
+          y + p[k - 1] + d,
+          x + p[k],
+          y + p[k + 1] + d,
+          AMBER,
+        )
+      }
+    }
+  }
+  for l in v.labels {
+    pen.text("{l.n}", x + l.x, y + l.y, AMBER)
+  }
+}
+
+# the touchdown, a short white upright line
+fn touchdown(pen, x, y, v) {
+  return if v.touchdown == nil
+  let (tx, ty) = v.touchdown
+  pen.line(x + tx, y + ty - 4.0, x + tx, y + ty + 4.0, WHITE)
+}
+
+# From above, its box's top left at (x, y)
+fn plan(pen, x, y, plot, pose) {
+  let v = plot.plan
+  pen.rect(x, y, plotm.W, plotm.PLAN_H, BOX)
+  if v.runway != nil {
+    let (rx, ry, rw, rh) = v.runway
+    pen.rect(x + rx, y + ry, rw, Math.max(rh, 2.0), PAVEMENT)
+    pen.rect(x + rx, y + ry, rw, Math.max(rh, 2.0), DIM, false)
+    let (cx0, cy, cx1, _) = v.centre
+    dashed(pen, x + cx0, y + cy, x + cx1, y + cy, WHITE, 6.0, 4.0)
+    pen.line(x + v.threshold, y + ry, x + v.threshold, y + ry + rh, WHITE)
+  }
+  path(pen, x, y, plot, v.path, pose.i)
+  touchdown(pen, x, y, v)
+  marks(pen, x, y, v)
+  lines2(pen, x, y, pose.plan, OWNSHIP)
+}
+
+# From the side, its box's top left at (x, y)
+fn side(pen, x, y, plot, pose) {
+  let v = plot.side
+  pen.rect(x, y, plotm.W, plotm.SIDE_H, BOX)
+  # the ground under the path, and the runway at the level it came down on
+  let g = v.ground
+  for k in range(1, g.size()) {
+    pen.line(x + g[k - 1][0], y + g[k - 1][1], x + g[k][0], y + g[k][1], FAINT)
+  }
+  if v.runway != nil {
+    let (rx0, rx1) = v.runway
+    pen.rect(x + rx0, y + v.zero, rx1 - rx0, 2.0, DIM)
+  }
+  let (gx0, gy0, gx1, gy1) = v.glide
+  dashed(pen, x + gx0, y + gy0, x + gx1, y + gy1, DIM)
+  path(pen, x, y, plot, v.path, pose.i)
+  touchdown(pen, x, y, v)
+  marks(pen, x, y, v)
+  lines2(pen, x, y, pose.side, OWNSHIP)
+}
+
+# The landing's figure: how it ended, the view from above and from the
+# side with the aircraft where the replay is, each fix's cause as the marks
+# number them (its effects are the debrief's, so the page keeps to the
+# plate), then the replay's menu
+fn replay(pen, play) {
+  pen.anchor(0, 0)
+  let t = play.told
+  let p = play.plot
+  let pose = p.pose(play.replay.shown)
+  let w = plotm.W + 2 * PAD
+  mut lines = [
+    (t.head, WHITE, 2, 0),
+    nil,
+    (play.text.get('replay.plan', span: p.plan.scale), DIM, 1, 0),
+    {h: plotm.PLAN_H, draw: |x, y| plan(pen, x, y, p, pose)},
+    nil,
+    (play.text.get('replay.side', span: p.side.scale), DIM, 1, 0),
+    {h: plotm.SIDE_H, draw: |x, y| side(pen, x, y, p, pose)},
+  ]
+  if !t.fix.empty() {
+    lines += [nil]
+    for (k, f) in t.fix.enumerate() {
+      lines += para(pen, w, "{k + 1}. {f.cause}", WHITE, 0)
+    }
+  }
+  lines += [nil] + rows(play.menu) + hint(pen, play, w)
+  draw_lines(pen, w, lines)
+}
+
+# --- the key list (ui/keymap.cul) --------------------------
+
+# the widest the list spreads to, and its margin from the frame's edges
+let KEYS_MOST_W = 900.0
+let KEYS_MARGIN = 8.0
+# a key's colour by its group: the right hand
+# the HUD's magenta, the flaps, gear and brakes its amber, any other key its
+# white; the left hand and the autopilot a blue and a green of their own,
+# the HUD's cyan and green being too near its white to tell five groups
+# apart on a small key
+let KEY_COLORS = {
+  right: hud.MAGENTA,
+  left: (130, 190, 255, 255),
+  config: AMBER,
+  auto: (170, 235, 120, 255),
+  other: WHITE,
+}
+
+# A row of tabs across, `items` [(label, on)]: the one shown (on) green and
+# underlined, the others dim (the key list's devices, the assignment's)
+fn tabs_across(pen, items) {
+  let gap = 18.0
+  {
+    h: LINE + 3,
+    draw: fn (x, y) {
+      mut at = x
+      for (s, on) in items {
+        let tw = pen.text_width(s)
+        pen.text(s, at, y, on ? GREEN : DIM)
+        pen.rect(at, y + LINE, tw, 1, GREEN) if on
+        at += tw + gap
+      }
+    },
+  }
+}
+
+# a held input's face in the key list (a key, a pad's or a joystick's name):
+# a turquoise blue brighter than the plate, dark enough for its white text
+let LIT_FILL = (0, 166, 194, 255)
+
+# A key of the picture, its box (x, y, w, h) in frame pixels: its cap at the
+# top left, its action's name in the rest (cut at its spaces to fit, two
+# lines at most), in its group's colour, or faint when it does nothing;
+# filled (LIT_FILL), its cap and name white, while it is held
+fn key(pen, k, x, y, w, h) {
+  let color = k.lit ? WHITE : mark_color(k)
+  pen.rect(x, y, w, h, k.lit ? LIT_FILL : BOX)
+  pen.rect(x, y, w, h, mark_color(k), false)
+  pen.text(k.cap, x + 3, y + 2, k.lit ? WHITE : tag_color(k))
+  return if k.label.empty()
+  let inside = w - 4
+  let all = wrap(pen, k.label, inside)
+  # more than two lines: the second, the rest cut to fit, ends in '..', so
+  # two names cut alike still read as cut
+  let lines = all.size() > 2
+    ? [
+      all[0],
+      fit(
+        pen,
+        k.label.slice(all[0].size(), k.label.size()).trim_start(),
+        inside,
+      ),
+    ]
+    : all
+  let top = y + h - 2 - lines.size() * (LINE - 2)
+  for (i, l) in lines.enumerate() {
+    let lw = pen.text_width(l)
+    # centred; one wider than the key from its left edge, never out past it
+    let lx = x + Math.max(2.0, Math.floor((w - lw) / 2.0))
+    pen.text(l, lx, top + i * (LINE - 2), color)
+  }
+}
+
+# The picture of the keyboard `pic` (ui/keymap.cul's), `s` frame pixels a
+# figure unit
+fn keyboard(pen, pic, s) {
+  {
+    h: Math.ceil(pic.fig_h * s),
+    draw: fn (x, y) {
+      for k in pic.keys {
+        key(
+          pen,
+          k,
+          x + Math.round(k.x * s),
+          y + Math.round(k.y * s),
+          Math.round(k.w * s),
+          Math.round(k.h * s),
+        )
+      }
+    },
+  }
+}
+
+# a key's or mark's colour (ui/keymap.cul's): green while its input is
+# held, else its group's, or faint when its input is bound to nothing or
+# its action does nothing
+fn mark_color(m) {
+  cond {
+    m.lit => GREEN,
+    m.live => KEY_COLORS[m.group],
+    _ => FAINT,
+  }
+}
+
+# the colour of a key's cap or a mark's tag: green while held, else dim,
+# faint when it is bound to nothing
+fn tag_color(m) {
+  cond {
+    m.lit => GREEN,
+    m.action == nil => FAINT,
+    _ => DIM,
+  }
+}
+
+# A label of a laid out picture (keymap.lay_out) at (x, y): its input's tag
+# dim, its action's name in its mark's colour; white on a LIT_FILL strip
+# while held, as a key is filled
+fn label(pen, l, x, y) {
+  let m = l.mark
+  let color = m.lit ? WHITE : mark_color(m)
+  if m.lit {
+    let said = m.label.empty() ? m.tag : "{m.tag} {m.label}"
+    let w = pen.text_width(said)
+    pen.rect(x + l.x - 2, y + l.y - UNDER / 2, w + 4, LINE, LIT_FILL)
+  }
+  pen.text(m.tag, x + l.x, y + l.y, m.lit ? WHITE : tag_color(m))
+  return if m.label.empty()
+  pen.text(m.label, x + l.x + pen.text_width("{m.tag} "), y + l.y, color)
+}
+
+# A closed outline [x0, y0, ...] at (x, y), `s` px a unit
+fn outline(pen, pts, x, y, s, color) {
+  let n = pts.size()
+  for k in range(n, step: 2) {
+    let j = (k + 2) % n
+    pen.line(
+      x + pts[k] * s,
+      y + pts[k + 1] * s,
+      x + pts[j] * s,
+      y + pts[j + 1] * s,
+      color,
+    )
+  }
+}
+
+# The picture of a gamepad or a joystick `pic` (keymap.shown's 'figure' or
+# 'table'), laid out by its own lay_out to the panel's inside `w` px wide
+# and at most `high`: the figure's outlines, a dot at each input and a line
+# from it to its name
+fn device(pen, pic, w, high) {
+  let lay = pic.lay_out(w, high, |s| pen.text_width(s))
+  {
+    h: lay.h,
+    draw: fn (x, y) {
+      if pic.kind == 'figure' {
+        let (fx, fy, s) = (x + lay.fx, y + lay.fy, lay.s)
+        for o in pic.outlines {
+          outline(pen, o, fx, fy, s, DIM)
+        }
+        for (cx, cy, r) in pic.circles {
+          pen.circle(fx + cx * s, fy + cy * s, r * s, DIM, false)
+        }
+        for (x0, y0, x1, y1, m) in lay.leads {
+          let color = mark_color(m)
+          pen.line(x + x0, y + y0, x + x1, y + y1, color)
+          pen.circle(x + x0, y + y0, 2.0, color)
+        }
+      }
+      for l in lay.labels {
+        label(pen, l, x, y)
+      }
+    },
+  }
+}
+
+# The key list: its title, its tabs, the picture of the tab's device as wide
+# as the frame allows (KEYS_MOST_W at most), what its picture does not show
+# (the keyboard's Shift), then the hint
+fn keys(pen, play) {
+  pen.anchor(0, 0)
+  let w = Math.min(pen.frame_w - 2.0 * KEYS_MARGIN, KEYS_MOST_W)
+  let pic = play.keymap
+  let head = [
+    (play.text.get('keys.title'), WHITE, 2, 0),
+    tabs_across(
+      pen,
+      play.tabs.map(|t| (play.text.get("keys.tabs.{t}"), t == play.tab)),
+    ),
+    nil,
+  ]
+  mut tail = []
+  if !pic.others.empty() {
+    tail += [nil, (play.text.get(pic.others_title), DIM, 1, 0)] +
+      pack(
+        pen,
+        listed(pic.others, play.text.list),
+        w - 2 * PAD,
+      ).map(|l| (l, WHITE, 1, 0))
+  }
+  tail += hint(pen, play, w)
+  # the picture as wide as the panel, or as high as the frame leaves it
+  let rest = (head + tail).reduce(0, |a, l| a + height(l))
+  let high = pen.frame_h - 2.0 * KEYS_MARGIN - 2 * PAD - rest
+  let body = if pic.kind == 'keyboard' {
+    keyboard(pen, pic, Math.min((w - 2 * PAD) / pic.fig_w, high / pic.fig_h))
+  } else {
+    device(pen, pic, w - 2 * PAD, high)
+  }
+  draw_lines(pen, w, head + [body] + tail)
+}
+
+# What `play` shows over the flight now: nothing while it flies
+fn draw(pen, play) {
+  match play.state {
+    'paused' => pause(pen, play),
+    'keys' => keys(pen, play),
+    'debrief' => debrief(pen, play),
+    'replay' => replay(pen, play),
+    _ => nil,
+  }
+}
+
+# What `play` says for a few seconds (ui/play.cul) under the HUD's top strip,
+# in the middle, each on its own strip of the panels' ground: the ATIS line
+# first, then the lines told (a subtitle, a screenshot's), which go a line
+# down while the ATIS is on. Over them all, the controls feel's strip while
+# it shows (ui/tune.cul), which they go under. Drawn
+# after a screenshot is taken, so that none shows the lines of the last
+fn notice(pen, play) {
+  let shown = play.tune.shown
+  let said = [play.atis, play.notice].filter(|s| s != nil)
+  return if said.empty() && shown == nil
+  pen.anchor(0, -1)
+  mut y = hud.STRIP_H + NOTICE_PAD
+  y += slider(pen, shown, y) + NOTICE_GAP if shown != nil
+  for s in said {
+    y += strip(pen, s.lines(), y) + NOTICE_GAP
+  }
+  pen.anchor(0, 0)
+}
+
+# The controls feel's item `shown` (ui/tune.cul's) on a strip of its own
+# from `y` down: its words, then its slider, a track with a tick where its
+# default stands and a mark where its value does; its height. The track
+# stays where it is (SLIDER_X from the middle) as the words change with the
+# value, the words ending at it.
+fn slider(pen, shown, y) {
+  let words = pen.text_width(shown.label)
+  let tx = Math.floor(W / 2.0) + SLIDER_X
+  let x = tx - SLIDER_GAP - words - NOTICE_PAD
+  let w = tx + SLIDER_W + NOTICE_PAD - x
+  let h = LINE - UNDER + 2 * NOTICE_PAD
+  pen.rect(x - 1, y - 1, w + 2, h + 2, EDGE)
+  pen.rect(x, y, w, h, GROUND)
+  pen.text(shown.label, x + NOTICE_PAD, y + NOTICE_PAD, WHITE)
+  let ty = y + NOTICE_PAD + Math.floor(hud.ink_h() / 2.0)
+  let at = |v| tx + Math.round(v * (SLIDER_W - 1))
+  pen.rect(tx, ty, SLIDER_W, 1, DIM)
+  pen.rect(at(shown.default_at), ty - 2, 1, 5, DIM)
+  pen.rect(at(shown.at) - 1, ty - 3, 3, 7, GREEN)
+  h
+}
+
+# `lines` on a strip of their own from `y` down, NOTICE_PAD round their ink
+# (UNDER); its height
+fn strip(pen, lines, y) {
+  let w = lines.map(|l| pen.text_width(l)).max() + 2 * NOTICE_PAD
+  let x = Math.floor((W - w) / 2.0)
+  let h = LINE * lines.size() - UNDER + 2 * NOTICE_PAD
+  pen.rect(x - 1, y - 1, w + 2, h + 2, EDGE)
+  pen.rect(x, y, w, h, GROUND)
+  for (i, l) in lines.enumerate() {
+    pen.text(l, x + NOTICE_PAD, y + NOTICE_PAD + i * LINE, WHITE)
+  }
+  h
+}
+
+export {LIT_FILL, draw, notice, draw_lines, height, hint, para, tabs_across, fit, wrap, pack, listed, PAD, LINE, UNDER, BOX, GROUND, W, H}

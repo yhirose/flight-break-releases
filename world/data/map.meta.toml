@@ -1,0 +1,19 @@
+made_by = "tools/map.cul"
+from = "water.bin, roads.bin, pavement.bin, runways.toml, render/art/landmarks, render/art/map.toml"
+px_per_tile = 16
+metres_per_pixel = 125.0
+width = 704
+height = 1264
+area = "f42bee69a16d"
+
+[pixels]
+beyond = 295936
+land = 460093
+shore = 30235
+water = 57922
+pavement = 864
+major = 27645
+highway = 15799
+bridge = 1018
+runway = 309
+landmark = 35

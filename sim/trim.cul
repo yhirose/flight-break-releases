@@ -1,0 +1,480 @@
+# Steady flight and its small motions, found with the model's own step.
+#
+# trim       Newton's method on the accelerations one step reports, so a
+#            trimmed state uses exactly the physics the flight does
+# linearize  the step's Jacobian around a trimmed state, as a continuous
+#            system over (u, w, q, theta) and (v, p, r, phi)
+# modes      eigenvalues of those, named the way handling is described:
+#            short period, phugoid, roll, spiral, Dutch roll
+#
+# Like the model, these assume calm air: give them a model built on an
+# Env without wind.
+
+import attitude from './attitude.cul'
+import fdm from './fdm.cul'
+import envm from './env.cul'
+import units from './units.cul'
+
+let D2R = units.D2R
+
+# What a solve throws when the state does not trim (past the stall, say),
+# as against a mistake in what it was asked (failed_to_trim)
+let SINGULAR = 'singular Jacobian'
+let NO_TRIM = 'trim did not converge'
+
+# --- small dense linear algebra --------------------------------------------
+
+# Solve a x = b by Gaussian elimination with partial pivoting.
+fn solve_linear(a, b) {
+  let n = b.size()
+  mut m = iota(n).map(|i| a[i].map(|x| x) + [b[i]])
+  for k in range(n) {
+    mut piv = k
+    for i in range(k + 1, n) {
+      piv = i if Math.abs(m[i][k]) > Math.abs(m[piv][k])
+    }
+    (m[k], m[piv]) = (m[piv], m[k])
+    let d = m[k][k]
+    throw SINGULAR if Math.abs(d) < 1.0e-14
+    for i in range(k + 1, n) {
+      let f = m[i][k] / d
+      for j in range(k, n + 1) {
+        m[i][j] -= f * m[k][j]
+      }
+    }
+  }
+  mut sol = iota(n).map(|_| 0.0)
+  for k in range(n - 1, -1, step: -1) {
+    mut acc = m[k][n]
+    for j in range(k + 1, n) {
+      acc -= m[k][j] * sol[j]
+    }
+    sol[k] = acc / m[k][k]
+  }
+  sol
+}
+
+fn mat_mul(a, b) {
+  let n = a.size()
+  iota(n).map(|i| iota(n).map(|j| iota(n).reduce(
+    0.0,
+    |s, k| s + a[i][k] * b[k][j],
+  )))
+}
+
+# Characteristic polynomial (Faddeev-LeVerrier): coefficients c[0..n] of
+# c[n] x^n + ... + c[0], with c[n] = 1.
+fn char_poly(a) {
+  let n = a.size()
+  mut c = iota(n + 1).map(|_| 0.0)
+  c[n] = 1.0
+  mut m = iota(n).map(|_| iota(n).map(|_| 0.0))
+  for k in range(1, n + 1) {
+    let am = mat_mul(a, m)
+    m = iota(n).map(|i| iota(n).map(|j| am[i][j] +
+      (i == j ? c[n - k + 1] : 0.0)))
+    let amk = mat_mul(a, m)
+    c[n - k] = -iota(n).reduce(0.0, |s, i| s + amk[i][i]) / k
+  }
+  c
+}
+
+# Complex roots of a monic polynomial (Durand-Kerner), as (re, im) tuples.
+fn poly_roots(c) {
+  let n = c.size() - 1
+  fn cmul((a, b), (x, y)) {
+    (a * x - b * y, a * y + b * x)
+  }
+  fn cdiv((a, b), (x, y)) {
+    let d = x * x + y * y
+    ((a * x + b * y) / d, (b * x - a * y) / d)
+  }
+  fn eval(p) {
+    mut acc = (1.0, 0.0)
+    for k in range(n - 1, -1, step: -1) {
+      let (r, i) = cmul(acc, p)
+      acc = (r + c[k], i)
+    }
+    acc
+  }
+  # start on a circle large enough to hold every root
+  let radius = 1.0 + c.slice(0, n).map(|x| Math.abs(x)).max()
+  mut zs = iota(n).map(|k| {
+    let t = 2.0 * Math.pi * k / n + 0.4
+    (radius * Math.cos(t), radius * Math.sin(t))
+  })
+  for _ in range(500) {
+    mut moved = 0.0
+    for i in range(n) {
+      mut den = (1.0, 0.0)
+      for j in range(n) {
+        den = cmul(den, (zs[i][0] - zs[j][0], zs[i][1] - zs[j][1])) if j != i
+      }
+      let (dr, di) = cdiv(eval(zs[i]), den)
+      zs[i] = (zs[i][0] - dr, zs[i][1] - di)
+      moved = Math.max(moved, Math.abs(dr) + Math.abs(di))
+    }
+    break if moved < 1.0e-13
+  }
+  zs
+}
+
+# --- trim --------------------------------------------------------------------
+
+# The variables a trim can hold or solve for. Angles in degrees.
+let DEFAULTS = {
+  alt: 1000.0,  # m
+  tas: 40.0,    # m/s
+  alpha: 4.0,
+  beta: 0.0,
+  theta: 4.0,
+  phi: 0.0,
+  elevator: 0.0,
+  aileron: 0.0,
+  rudder: 0.0,
+  trim: 0.0,
+  aileron_trim: 0.0,
+  throttle: 0.5,
+  flaps: 0,         # detent index, never solved for
+  gear_down: true,  # the gear lever (a fixed gear is always down), never solved for
+  # where a trimmed state is placed (never solved for)
+  x: 0.0,
+  y: 0.0,
+  heading: 0.0,
+}
+let STEP = {
+  tas: 1.0e-3,
+  alpha: 1.0e-4,
+  beta: 1.0e-4,
+  theta: 1.0e-4,
+  phi: 1.0e-4,
+  elevator: 1.0e-5,
+  aileron: 1.0e-5,
+  rudder: 1.0e-5,
+  trim: 1.0e-5,
+  aileron_trim: 1.0e-5,
+  throttle: 1.0e-5,
+}
+let LATERAL = Set('beta', 'phi', 'aileron', 'rudder', 'aileron_trim')
+# The lateral unknowns that centre the ball, wings level: the aileron and
+# rudder a pilot holds against the propeller's pull (`free: BALL` on a trim)
+let BALL = ['phi', 'aileron', 'rudder']
+# Trimmer.slower's steps of the angle of attack and the width it narrows
+# the slowest's to, degrees, and the golden section's ratio
+let SLOWER_STEP = 1.0
+let SLOWER_TOL = 0.02
+let GOLDEN = (Math.sqrt(5.0) - 1.0) / 2.0
+
+class Trimmer {
+  new(@model) {
+    @s0 = fdm.State()
+    @s = fdm.State()
+    @c = fdm.Controls()
+    @o = fdm.Obs()
+  }
+
+  # A fresh State and Controls to fly on from a set of values.
+  start(v) {
+    let (s, c) = (fdm.State(), fdm.Controls())
+    self.setup(v, s, c)
+    (s, c)
+  }
+
+  # Write the state and controls a set of values describes.
+  setup(v, s, c) {
+    let ac = @model.ac
+    s.tick = 0
+    s.px = v.x
+    s.py = v.y
+    s.pz = v.alt
+    s.set_attitude(v.heading, v.theta, v.phi)
+    let (a, b) = (v.alpha * D2R, v.beta * D2R)
+    let (
+      u,
+      vv,
+      w,
+    ) = (
+      v.tas * Math.cos(a) * Math.cos(b),
+      v.tas * Math.sin(b),
+      v.tas * Math.sin(a) * Math.cos(b),
+    )
+    let (vx, vy, vz) = attitude.rotate(s, u, vv, w)
+    s.vx = vx
+    s.vy = vy
+    s.vz = vz
+    s.p = 0.0
+    s.q = 0.0
+    s.r = 0.0
+    s.in_flight()
+    s.rpm = @model.steady_rpm(
+      v.throttle,
+      v.alt,
+      v.tas * Math.cos(a) * Math.cos(b),
+    )
+    s.takeoff_s = 0.0
+    s.flap = ac.flap_detents[v.flaps]
+    s.gear = ac.gear_at(v.gear_down ? 1.0 : 0.0)
+    c.elevator = v.elevator
+    c.aileron = v.aileron
+    c.rudder = v.rudder
+    c.trim = v.trim
+    c.aileron_trim = v.aileron_trim
+    c.throttle = v.throttle
+    c.flaps = v.flaps
+    c.brake = 0.0
+    c.gear_down = v.gear_down
+  }
+
+  # Residuals: body accelerations, angular accelerations, and the climb
+  # angle when one is asked for.
+  residuals(v, lateral, gamma) {
+    self.setup(v, @s0, @c)
+    let s0 = @s0
+    let s = @s.copy_from(s0)
+    @model.step(s, @c, @o)
+    let dt = @model.dt
+    let (
+      ax,
+      ay,
+      az,
+    ) = attitude.unrotate(
+      s0,
+      (s.vx - s0.vx) / dt,
+      (s.vy - s0.vy) / dt,
+      (s.vz - s0.vz) / dt,
+    )
+    mut r = [ax, az, s.q / dt]
+    r.extend([ay, s.p / dt, s.r / dt]) if lateral
+    r.push(Math.asin(s0.vz / v.tas) / D2R - gamma) if gamma != nil
+    r
+  }
+
+  # Solve for the variables named in `free`, holding the rest at `fixed`
+  # (over DEFAULTS). `gamma` (degrees) adds a climb-angle condition, which
+  # needs one more free variable. Newton's method is given `tries`
+  # iterations (fewer from a close guess: a solve that would come in
+  # does by then). Returns the full set of values.
+  solve(fixed, free, *, gamma = nil, tries = 60) {
+    mut v = {...DEFAULTS, ...fixed}
+    let lateral = free.any(|k| LATERAL.contains(k)) || v.beta != 0.0
+    for _ in range(tries) {
+      let r = self.residuals(v, lateral, gamma)
+      throw "trim: {free.size()} unknowns for {r.size()} conditions" if r.size() !=
+        free.size()
+      if r.all(|x| Math.abs(x) < 1.0e-7) {
+        v.residual = r.map(|x| Math.abs(x)).max()
+        return v
+      }
+      # Jacobian by central differences
+      let cols = free.map(|k| {
+        let h = STEP[k]
+        let rp = self.residuals(with(v, k, v[k] + h), lateral, gamma)
+        let rm = self.residuals(with(v, k, v[k] - h), lateral, gamma)
+        iota(r.size()).map(|i| (rp[i] - rm[i]) / (2.0 * h))
+      })
+      let j = iota(r.size()).map(|i| iota(free.size()).map(|k| cols[k][i]))
+      let dx = solve_linear(j, r.map(|x| -x))
+      # damp large steps so a poor guess does not leap into the stall
+      let big = iota(free.size())
+        .map(|k| Math.abs(dx[k]) / (STEP[free[k]] * 2.0e4))
+        .max()
+      let f = big > 1.0 ? 1.0 / big : 1.0
+      for k, name in free.enumerate() {
+        v[name] = v[name] + f * dx[k]
+      }
+    }
+    throw "{NO_TRIM}: {free} at {fixed}"
+  }
+
+  # The trims from `from` (a trim) down to the slowest steady flight there
+  # is at its throttle, flaps and height. A trim held at a speed finds
+  # nothing below that speed, and Newton's method from a neighbour fails
+  # short of it as the lift nears its most, so the angle of attack is held
+  # instead, as continuation methods trace a fold: stepped up SLOWER_STEP
+  # at a time from `from`'s with the speed solved for (`free` names 'tas',
+  # not 'alpha') while the speed falls, then the angle of the slowest
+  # narrowed by golden section to SLOWER_TOL. Past it the state still
+  # trims, faster again, on the stall's side: `from` is short of it, as a
+  # trim reached from faster ones is. Returns the trims slower than
+  # `from`, from the fastest, the slowest last.
+  slower(from, free) {
+    if !free.contains('tas') || free.contains('alpha') {
+      throw "trim: slower holds the angle of attack and solves for the speed, not {free}"
+    }
+    let at = |alpha, guess| try {
+      self.solve({...guess, alpha: alpha}, free)
+    } catch e: String if failed_to_trim(e) {
+      nil
+    }
+    let trims = [from]
+    while true {
+      let v = at(trims[-1].alpha + SLOWER_STEP, trims[-1])
+      break if v == nil || v.tas >= trims[-1].tas
+      trims.push(v)
+    }
+    # the slowest is within a step either side of the slowest stepped to
+    let near = trims[-1]
+    let tas = |v| v == nil ? 1.0e9 : v.tas
+    mut a = Math.max(near.alpha - SLOWER_STEP, from.alpha)
+    mut b = near.alpha + SLOWER_STEP
+    mut c = at(b - GOLDEN * (b - a), near)
+    mut d = at(a + GOLDEN * (b - a), near)
+    mut best = near
+    while true {
+      for v in [c, d] {
+        best = v if tas(v) < tas(best)
+      }
+      break if b - a <= SLOWER_TOL
+      # a tie (neither trims, say) narrows to the lower angles: what does
+      # not trim is past the stall
+      if tas(c) <= tas(d) {
+        b = a + GOLDEN * (b - a)
+        d = c
+        c = at(b - GOLDEN * (b - a), near)
+      } else {
+        a = b - GOLDEN * (b - a)
+        c = d
+        d = at(a + GOLDEN * (b - a), near)
+      }
+    }
+    return [] if best.tas >= from.tas
+    [...trims.slice(1, trims.size()).filter(|v| v.alpha < best.alpha), best]
+  }
+
+  # The stall speed as a POH gives it: VS0 (landing flaps) or VS1, "the
+  # stalling speed or the minimum steady flight speed" (14 CFR 1.2), power
+  # off, out of ground effect: the slowest steady glide (`slower`), so no
+  # pilot's way of slowing down enters the number. Returns the IAS in m/s.
+  min_speed(flaps, *, alt = 1500.0) {
+    let free = ['tas', 'theta', 'elevator']
+    let from = self.solve(
+      {alt: alt, flaps: flaps, throttle: 0.0, tas: 30.0, alpha: 6.0},
+      free,
+    )
+    [from, ...self.slower(from, free)][-1].tas * @model.env.eas_per_tas(alt)
+  }
+}
+
+# a copy of `v` with one value replaced
+fn with(v, k, x) {
+  mut o = {...v}
+  o[k] = x
+  o
+}
+
+# --- small motions -----------------------------------------------------------
+
+# State as the 8 numbers of the linear model: u, w, q, theta, v, p, r, phi
+# (body m/s, rad/s, rad).
+fn pack(s) {
+  let (u, v, w) = attitude.unrotate(s, s.vx, s.vy, s.vz)
+  let (qw, qx, qy, qz) = (s.qw, s.qx, s.qy, s.qz)
+  # Euler angles from the body -> world (ENU) rotation; heading drops out
+  let r31 = 2.0 * (qx * qz - qw * qy)
+  let r32 = 2.0 * (qy * qz + qw * qx)
+  let r33 = 1.0 - 2.0 * (qx * qx + qy * qy)
+  let theta = Math.asin(Math.clamp(r31, -1.0, 1.0))
+  let phi = Math.atan2(-r32, -r33)
+  [u, w, s.q, theta, v, s.p, s.r, phi]
+}
+
+fn unpack(s, base, x) {
+  s.copy_from(base)
+  # keep the heading of `base`, replace pitch and roll
+  s.set_attitude(attitude.heading(base), x[3] / D2R, x[7] / D2R)
+  let (vx, vy, vz) = attitude.rotate(s, x[0], x[4], x[1])
+  s.vx = vx
+  s.vy = vy
+  s.vz = vz
+  s.q = x[2]
+  s.p = x[5]
+  s.r = x[6]
+}
+
+# The continuous system matrix over pack()'s 8 numbers at a trimmed state.
+fn linearize(model, trim_values) {
+  let (base, c) = Trimmer(model).start(trim_values)
+  let o = fdm.Obs()
+  let x0 = pack(base)
+  let s = fdm.State()
+  let dt = model.dt
+  let h = [1.0e-3, 1.0e-3, 1.0e-5, 1.0e-5, 1.0e-3, 1.0e-5, 1.0e-5, 1.0e-5]
+  let cols = iota(8).map(|k| {
+    let xp = x0.map(|x| x)
+    xp[k] += h[k]
+    unpack(s, base, xp)
+    model.step(s, c, o)
+    let fp = pack(s)
+    let xm = x0.map(|x| x)
+    xm[k] -= h[k]
+    unpack(s, base, xm)
+    model.step(s, c, o)
+    let fm = pack(s)
+    iota(8).map(|i| ((fp[i] - fm[i]) / (2.0 * h[k]) - (i == k ? 1.0 : 0.0)) /
+      dt)
+  })
+  iota(8).map(|i| iota(8).map(|k| cols[k][i]))
+}
+
+# A root as handling describes it.
+fn describe(re, im) {
+  let wn = Math.sqrt(re * re + im * im)
+  {
+    re: re,
+    im: Math.abs(im),
+    wn: wn,
+    zeta: wn > 0.0 ? -re / wn : 0.0,
+    period: Math.abs(im) > 1.0e-9 ? 2.0 * Math.pi / Math.abs(im) : nil,
+    tau: Math.abs(im) <= 1.0e-9 && re != 0.0 ? -1.0 / re : nil,
+  }
+}
+
+# The five classic modes at a trimmed state.
+fn modes(model, trim_values) {
+  let a = linearize(model, trim_values)
+  let sub = |idx| idx.map(|i| idx.map(|j| a[i][j]))
+  let lon = poly_roots(char_poly(sub([0, 1, 2, 3])))
+  let lat = poly_roots(char_poly(sub([4, 5, 6, 7])))
+  # longitudinal: the faster pair is the short period
+  mut lon_s = lon.map(|(r, i)| (-(r * r + i * i), r, i))
+  lon_s.sort()
+  let osc = lat.filter(|(_, i)| Math.abs(i) > 1.0e-6)
+  mut real = lat.filter(|(_, i)| Math.abs(i) <= 1.0e-6).map(|(r, _)| r)
+  real.sort()
+  {
+    short_period: describe(lon_s[0][1], lon_s[0][2]),
+    short_period_2: describe(lon_s[1][1], lon_s[1][2]),
+    phugoid: describe(lon_s[2][1], lon_s[2][2]),
+    dutch_roll: osc.empty() ? nil : describe(osc[0][0], osc[0][1]),
+    roll: real.empty() ? nil : describe(real[0], 0.0),
+    spiral: real.size() < 2 ? nil : describe(real[-1], 0.0),
+    lon: lon,
+    lat: lat,
+  }
+}
+
+# Whether `e`, thrown by a solve, says the state does not trim
+fn failed_to_trim(e) {
+  e == SINGULAR || e.starts_with(NO_TRIM)
+}
+
+# The stall speed (KIAS, Trimmer.min_speed's) of the aircraft `ac` at the
+# flap stage `flaps`, in calm air: the airspeed tape's bands and the
+# autopilot's slowest target speed. Every stage's is solved once a run, as
+# the aircraft is first asked about (the HUD's, before the flight starts: a
+# fraction of a second), so none is solved in flight; kept by the
+# aircraft's name: the table loaded (fdm.Aircraft.load) is the same every
+# time.
+let STALLS = {}
+
+fn stall_kt(ac, flaps) {
+  if !STALLS.has(ac.name) {
+    let trimmer = Trimmer(fdm.Model(ac, envm.Env()))
+    STALLS[ac.name] = range(ac.flap_detents.size())
+      .map(|f| trimmer.min_speed(f) / units.KT)
+      .collect()
+  }
+  STALLS[ac.name][flaps]
+}
+
+export {Trimmer, DEFAULTS, BALL, stall_kt, failed_to_trim, linearize, modes, char_poly, poly_roots, solve_linear}

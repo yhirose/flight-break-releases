@@ -1,0 +1,13 @@
+source = "AWS Terrain Tiles (terrarium encoding; USGS 3DEP) and USGS National Land Cover Database 2021 (MRLC)"
+url = "https://registry.opendata.aws/terrain-tiles/ https://www.mrlc.gov/data/nlcd-2021-land-cover-conus"
+zoom = 10
+nlcd_every = 3
+nodes = 285
+node_m = 16000.0
+cell_m = 400.0
+pixels = 128
+margin_m = 87000.0
+heights_bytes = 1056214
+classes_bytes = 1179290
+max_m = 1242.3
+area = "f42bee69a16d"

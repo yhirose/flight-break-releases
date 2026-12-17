@@ -1,0 +1,19 @@
+# raw downloads live outside the repo (~/Projects/.cache/flight-break); build and probe output wherever a tool runs
+/cache/
+build/
+*.png.tmp
+# the ground images, baked from world/data by tools/ground.cul and ground_far.cul
+/world/data/ground/
+/world/data/ground_near/
+/world/data/ground_roads/
+/world/data/ground_far/
+/world/data/ground_far.png
+/world/data/ground_beyond/
+# the boxes afar made ahead, from the buildings by tools/boxes.cul
+/world/data/boxes/
+.DS_Store
+# the ledgers of the bakes git does not keep (above): each checkout's own
+/tools/bakes/here/
+# the commit of this repository a checkout of the public mirror is a copy of,
+# which the mirror writes (dev/build_stamp.sh): never this repository's own
+/SOURCE

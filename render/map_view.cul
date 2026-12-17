@@ -1,0 +1,176 @@
+# The map as values: where tools/map.cul lays the area on
+# data/map.png and in what (render/art/map.toml), its colours by day and at
+# night, and where the flight's
+# screen lays the map in the frame (render/map.cul draws it), so the tests
+# read both without a window. Makes values only: nothing here draws.
+#
+# The map is the plane's, north up, and the aircraft's heading is the
+# plane's grid heading: over the area grid north is true north to well under
+# a degree, less than turns a corner of the box by a pixel
+# (tests/render/test_map.cul), so both are true north on the screen, and the
+# instruments' magnetic headings (geo.MAGVAR) never turn it.
+#
+#   let c = map_view.cut(x, y, heading, heading_up)
+#   let b = map_view.box(w, h, strip, column)   # where it lies in the frame
+#   map_view.place(c, b, px, py) # where plane point (px, py) is in the frame
+#   c.u, c.v, c.rot              # the map's pixel at the box's middle, its turn
+#   map_view.plte(night)         # the image's palette, `night` of the way to the night's
+
+import area from '../world/area.cul'
+import runways from '../world/runways.cul'
+import units from '../sim/units.cul'
+import lens from './lens.cul'
+import palette from './palette.cul'
+
+let ART = TOML.parse(Dir.embedded('art').read('map.toml'))
+
+# --- the image ---------------------------------------------------------------------
+
+# MAP_PX pixels a tile, north up (row 0 is the north edge), the grid of
+# world/area.cul and a ring of one cell round it. A cell that is no tile,
+# the ring's too, is drawn as beyond the area, so a cut of the map past the
+# grid's edge reads that, not the edge's pixels smeared.
+let MAP_PX = 16
+let MAP_RES = area.TILE / to_float(MAP_PX)  # metres a pixel
+let MAP_W = (area.NX + 2) * MAP_PX
+let MAP_H = (area.NY + 2) * MAP_PX
+# the plane's x and y at the image's top-left corner
+let LEFT = area.X0 - area.TILE
+let TOP = area.Y0 + to_float(area.NY + 1) * area.TILE
+
+# The map's pixel (column, row) of tile `k`'s top-left corner.
+fn corner(k) {
+  ((k % area.NX + 1) * MAP_PX, (area.NY - k / area.NX) * MAP_PX)
+}
+
+# Where plane point (x, y) is on the map, in pixels from its top-left corner
+# (pixel (c, r) covers c..c + 1 and r..r + 1).
+fn texel(x, y) {
+  ((x - LEFT) / MAP_RES, (TOP - y) / MAP_RES)
+}
+
+# The plane point at map pixel (u, v): texel's inverse
+fn plane(u, v) {
+  (LEFT + u * MAP_RES, TOP - v * MAP_RES)
+}
+
+# --- its colours ------------------------------------------------------------------
+
+# The kinds a pixel of the map can be, in the order tools/map.cul draws them
+# over each other: pixel `i` of the image is KINDS[i].kind (two kinds may
+# share a colour). Each has its colour by day, (r, g, b), from its spec
+# (render/palette.cul's colour) as map.toml gives it, and at night, from
+# map.toml's [night] ('rrggbb': an instrument's colour, as the HUD's are,
+# darker than the palette goes).
+fn kinds() {
+  let specs = [
+    ('beyond', ART.ground.beyond),
+    ('land', ART.ground.land),
+    ('shore', ART.water.shore),
+    ('water', ART.water.fill),
+    ('pavement', ART.airport.pavement),
+  ] +
+    ART.line.map(|l| (l.kind, l.colour)) +
+    [('runway', ART.airport.runway), ('landmark', ART.landmark.colour)]
+  specs.map(fn ((kind, day)) {
+    let night = ART.night.get(kind, nil) ??
+      (throw "map: no night colour for {kind} (render/art/map.toml [night])")
+    {kind, day: palette.colour(day), night: palette.hex(night)}
+  })
+}
+let KINDS = kinds()
+
+for k in ART.night.keys() {
+  throw "map: a night colour for {k}, no kind of the map" unless KINDS.any(|c| c.kind ==
+    k)
+}
+
+# The image's palette (its PLTE: r, g, b a kind, KINDS' order) a share
+# `night` (0 to 1; render/art/daytime.toml's overlay.map) of the way from the
+# day's colours to the night's, mixed as the palette mixes: at 0 the day's
+# to the bit, the palette tools/map.cul bakes the image with.
+fn plte(night) {
+  String.pack('u8', KINDS.flat_map(fn (k) {
+    let (r, g, b) = palette.mix(k.day, k.night, night)
+    [r, g, b]
+  }))
+}
+
+# --- where it lies in the frame ----------------------------------------------------
+
+# The box's side at the most, in the overlay's pixels (render/frame.cul; the
+# standard's frame's on either screen): a quarter of its height (135 pixels of
+# 540)
+let SIDE = to_long(Math.round(lens.OPEN_H / 4.0))
+let MARGIN = 8
+
+# The box in a frame `w` x `h` pixels whose HUD (render/hud.cul) lays its top
+# strip `strip` pixels high at the frame's top, and the top of its right
+# column (the altitude's) `column` pixels down its plate (lens.PLATE_W x
+# PLATE_H, centred): a square at the frame's top right, MARGIN in from its
+# edges, covering neither the strip, the tapes nor the modes. In the frame's
+# margin right of the plate (a 16:9 frame), or, where under the strip and
+# over the column holds a larger one (a narrower frame, render/lens.cul's
+# fitted), there; up to SIDE. {x, y, side, cx, cy} (its middle), frame pixels.
+fn box(w, h, strip, column) {
+  let beside = Math.min(SIDE, (w - lens.PLATE_W) / 2.0 - 2.0 * MARGIN)
+  let top = strip + MARGIN
+  let under = Math.min(SIDE, (h - lens.PLATE_H) / 2.0 + column - MARGIN - top)
+  let (side, y) = beside >= under ? (beside, MARGIN) : (under, top)
+  let s = Math.max(0, to_long(Math.floor(side)))
+  let x = w - MARGIN - s
+  {x, y, side: s, cx: x + s / 2.0, cy: y + s / 2.0}
+}
+
+# The square of the map cut round the aircraft: wide enough that turned any
+# way it still covers the largest box (its diagonal and a pixel), so north up
+# and heading up are the same cut, turned or not
+let CUT = to_long(Math.ceil(SIDE * Math.sqrt(2.0))) + 2
+
+# The map round the aircraft at plane point (x, y), its nose `heading` grid
+# degrees, the nose up when `heading_up`, north up when not: {u, v} the
+# map's pixel at the box's middle, `rot` the degrees the map is turned
+# clockwise on the screen (its sine and cosine `s`, `k`), `mark` the degrees
+# the aircraft's symbol points clockwise from the screen's up.
+fn cut(x, y, heading, heading_up) {
+  let (u, v) = texel(x, y)
+  let rot = heading_up ? -heading : 0.0
+  let t = rot * units.D2R
+  {u, v, rot, s: Math.sin(t), k: Math.cos(t), mark: heading + rot}
+}
+
+# Where plane point (px, py) is in the frame, for cut `c` shown in box `b`
+# (box()): its map pixel's offset from the middle's, turned by c.rot
+# (clockwise, the frame's y down).
+fn place(c, b, px, py) {
+  let (u, v) = texel(px, py)
+  let (du, dv) = (u - c.u, v - c.v)
+  (b.cx + du * c.k - dv * c.s, b.cy + du * c.s + dv * c.k)
+}
+
+# Whether frame point (x, y) is `inset` or more inside box `b`.
+fn in_box(b, x, y, inset) {
+  x >= b.x + inset &&
+    x <= b.x + b.side - inset &&
+    y >= b.y + inset &&
+    y <= b.y + b.side - inset
+}
+
+# --- the airports' names -----------------------------------------------------------
+
+# Each airport one can land at, named where its runways' middles average:
+# [{name, x, y}], in the order of data/runways.toml.
+fn airports() {
+  let mids = {}
+  for e in runways.ENDS.values() {
+    let (x, y) = e.along(e.len / 2.0)
+    mids.get_or_put(e.airport, []).push((x, y))
+  }
+  mids.iter().map(fn ((name, ps)) {
+    let n = to_float(ps.size())
+    {name, x: ps.map(|(x, _)| x).sum() / n, y: ps.map(|(_, y)| y).sum() / n}
+  }).collect()
+}
+let AIRPORTS = airports()
+
+export {ART, KINDS, plte, MAP_PX, MAP_RES, MAP_W, MAP_H, corner, texel, plane, SIDE, MARGIN, box, CUT, cut, place, in_box, AIRPORTS}

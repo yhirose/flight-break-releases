@@ -1,0 +1,127 @@
+# A list of rows chosen with up, down and OK (the pause, the debrief): the
+# input's menu rows (input/bindings.cul's menu_up, menu_down, menu_ok, which
+# the player cannot change), so a gamepad works every menu.
+# Makes values only: the screens draw it.
+#
+#   let m = Menu([{id: 'resume', label: 'Resume'}, {id: 'quit', ...}])
+#   let chosen = m.read(input)   # the row's id once OK is pressed, else nil
+#
+# A row with `ready: false` is shown and passed over (the assignment
+# screen's rows that cannot be changed). The cursor goes round from the
+# last row to the first.
+
+class Menu {
+  # `at` the row the cursor starts on (a menu made again with a row's label
+  # changed keeps its place)
+  new(@rows, *, at = 0) {
+    let any = range(@rows.size()).any(|i| self.ready(i))
+    throw 'menu: no row can be chosen' unless any
+    throw "menu: no row {at} of {@rows.size()}" unless 0 <= at &&
+      at < @rows.size()
+    @at = at
+    self.move(1) unless self.ready(@at)
+  }
+
+  # whether row `i` can be chosen: every row, unless it says it is not
+  ready(i) {
+    @rows[i].get('ready', true)
+  }
+
+  # One row on (`by` 1) or back (-1), past the rows not ready
+  move(by) {
+    @at = Math.wrap(@at + by, @rows.size())
+    while !self.ready(@at) {
+      @at = Math.wrap(@at + by, @rows.size())
+    }
+  }
+
+  # The cursor put on row `i` (the pointer's), where it can be chosen
+  point(i) {
+    @at = i if self.ready(i)
+  }
+
+  # This frame's presses (taken, so the flight does not read them): the id
+  # of the row chosen, or nil
+  read(input) {
+    self.move(-1) if input.take('menu_up')
+    self.move(1) if input.take('menu_down')
+    input.take('menu_ok') ? @rows[@at].id : nil
+  }
+
+  get at() {
+    @at
+  }
+}
+
+# A press of the fullscreen row (taken) switches the window of `view` to
+# fullscreen and back: a menu's, so a flight never reads it
+fn fullscreen(input, view) {
+  view.fullscreen(!view.is_fullscreen()) if input.take('menu_fullscreen')
+}
+
+# This frame's left or right (taken) as a step: -1 left, 1 right, 0 neither
+fn step(input) {
+  input.take('menu_left') ? -1 : input.take('menu_right') ? 1 : 0
+}
+
+# The value a row of steps holds `by` (-1 or 1) on from `v`: the next of
+# its steps that way, each `n / per` for `n` from `least` to `most` (and
+# with `none`, nil past the last: none, as an axis's fastest move is), else
+# `v` where there is none. A value set between the steps or outside them (a
+# file's) steps only the way pressed: into them, never away.
+fn stepped(v, by, per, least, most, *, none = false) {
+  let steps = range(least, most + 1).map(|n| n / to_float(per)).collect() +
+    (none ? [nil] : [])
+  # none (nil) as the most: past every step
+  let rank = |x| x ?? Math.inf
+  if by > 0 {
+    let above = steps.filter(|x| rank(x) > rank(v))
+    return above.empty() ? v : above[0]
+  }
+  let below = steps.filter(|x| rank(x) < rank(v))
+  below.empty() ? v : below[below.size() - 1]
+}
+
+# The least and the most value of a row of steps (stepped's `per`, `least`,
+# `most`)
+fn span(per, least, most) {
+  (least / to_float(per), most / to_float(per))
+}
+
+# The item of `xs` `by` places round from `x`, the last's next the first
+fn cycle(xs, x, by) {
+  xs[Math.wrap(xs.index_of(x) + by, xs.size())]
+}
+
+# Each list's first item, then each one's second, and on: the actions' first
+# inputs before their others (I/K/Arrows, not I/Arrows/K)
+fn by_rank(lists) {
+  let most = lists.map(|l| l.size()).max()
+  range(most).flat_map(|n| lists.filter(|l| n < l.size()).map(|l| l[n]))
+}
+
+# The line under a menu: how to move in it and choose (and, for `path`
+# 'menu.step', how to change a row; 'menu.settings', that and how to go
+# back; 'menu.map', how to move and go back; {pause} the pause's, which
+# leaves the assignment screen's listening), with the inputs of the device
+# `input` was touched on last, in `text` (ui/text.cul)
+fn hint(input, text, path = 'menu.hint') {
+  let device = input.last
+  let names = |actions| by_rank(actions.map(|a| input.inputs(device, a)))
+    .map(|i| text.input(device, i))
+    .reduce([], |seen, n| seen.contains(n) ? seen : seen + [n])
+    .join('/')
+  text.get(
+    path,
+    move: names(['menu_up', 'menu_down']),
+    step: names(['menu_left', 'menu_right']),
+    ok: names(['menu_ok']),
+    back: names(['menu_back']),
+    search: names(['menu_search']),
+    pause: names(['pause']),
+    help: names(['help']),
+    cross: names(['menu_up', 'menu_down', 'menu_left', 'menu_right']),
+  )
+}
+
+export {Menu, hint, step, stepped, span, cycle, fullscreen}

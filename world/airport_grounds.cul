@@ -1,0 +1,125 @@
+# The grounds of the airports built (world/runways.cul BUILT: JFK, LGA, EWR,
+# TEB): the outlines tools/land.cul keeps in data/grounds.toml (TIGER's
+# area landmarks) that hold one of their runways, and whether a building
+# stands on them (an airport's
+# buildings are built in its own styles, render/facade.cul). The city asks
+# it of every building it builds, so the answer is a look-up for all but
+# the few that stand by an outline's edge.
+
+import area from './area.cul'
+import data from './data.cul'
+import poly from './polygon.cul'
+import runways from './runways.cul'
+
+# the side of the cells an outline is sorted into: inside, outside, or
+# crossed by a side of it (only there is the outline itself asked)
+let CELL = 50.0
+let (OUT, IN, EDGE) = (0, 1, 2)
+
+# the middle of each runway built
+let MIDDLES = runways.RUNWAYS.values().map(|e| e.along(e.len / 2.0)).collect()
+
+# The cells of `rings` (filled even-odd) over the box (x0, y0)-(x1, y1): nx
+# x ny cells of CELL from (x0, y0), row by row from the south, each OUT, IN
+# or EDGE. A cell a side's box touches is EDGE; any other is all one side of
+# the outline, the side its middle is on, worked out a row at a time from
+# where the row's middle line crosses the sides.
+fn cells_of(rings, x0, y0, x1, y1) {
+  let nx = Math.ceil((x1 - x0) / CELL)
+  let ny = Math.ceil((y1 - y0) / CELL)
+  let sides = rings.flat_map(|r| range(r.size() / 2)
+    .map(fn (k) {
+      let k2 = (k + 1) % (r.size() / 2)
+      (r[2 * k], r[2 * k + 1], r[2 * k2], r[2 * k2 + 1])
+    })
+    .collect())
+  let state = repeat(nx * ny, OUT)
+  for j in 0..ny {
+    let y = y0 + (j + 0.5) * CELL
+    let xs = sides
+      .filter(|(_, ya, _, yb)| (ya > y) != (yb > y))
+      .map(|(xa, ya, xb, yb)| xa + (y - ya) * (xb - xa) / (yb - ya))
+      .sorted()
+    mut q = 0
+    for i in 0..nx {
+      let x = x0 + (i + 0.5) * CELL
+      while q < xs.size() && xs[q] < x {
+        q += 1
+      }
+      state[j * nx + i] = q % 2 == 1 ? IN : OUT
+    }
+  }
+  let at = |v, lo, n| Math.max(0, Math.min(n - 1, Math.floor((v - lo) / CELL)))
+  for (xa, ya, xb, yb) in sides {
+    for j in at(Math.min(ya, yb), y0, ny)..=at(Math.max(ya, yb), y0, ny) {
+      for i in at(Math.min(xa, xb), x0, nx)..=at(Math.max(xa, xb), x0, nx) {
+        state[j * nx + i] = EDGE
+      }
+    }
+  }
+  {nx, ny, state}
+}
+
+# each outline of an airport built (an outline of an airport's name of which
+# one holds a runway: EWR's grounds are two outlines, the runways in one):
+# its rings (filled even-odd), the box round them and its cells
+let ALL = TOML.parse(data.load('grounds.toml')).airport
+let BUILT_NAMES = ALL
+  .filter(|a| MIDDLES.any(|(x, y)| poly.inside(a.rings, x, y)))
+  .map(|a| a.name)
+  .to_set()
+let OUTLINES = ALL
+  .filter(|a| BUILT_NAMES.contains(a.name))
+  .map(fn (a) {
+    let (x0, x1, y0, y1) = poly.extent(a.rings.flat_map(|r| r))
+    {name: a.name, rings: a.rings, x0, y0, x1, y1, cells: cells_of(a.rings, x0, y0, x1, y1)}
+  })
+
+# Whether (x, y) is on the grounds of an airport built.
+fn on_grounds(x, y) {
+  for o in OUTLINES {
+    continue if x < o.x0 || x > o.x1 || y < o.y0 || y > o.y1
+    let c = o.cells
+    let i = Math.min(c.nx - 1, Math.floor((x - o.x0) / CELL))
+    let j = Math.min(c.ny - 1, Math.floor((y - o.y0) / CELL))
+    let s = c.state[j * c.nx + i]
+    return true if s == IN || s == EDGE && poly.inside(o.rings, x, y)
+  }
+  false
+}
+
+# How far east, west, north or south a building's corner may lie from its
+# vertex average: a corner lies within an i16 of tenths of a metre of its
+# tile's middle (world/data/README.md, buildings.bin), the average in its
+# tile, within half a tile of it.
+let CORNER_REACH = 32767 * data.DM + area.TILE / 2.0
+
+# The tiles within CORNER_REACH of an outline's box: a building whose first
+# corner lies in none of them stands on no grounds. (The airports lie deep in
+# the area, 15 km and more from its edge, so a corner off the area's tiles
+# is far from them all.)
+let NEAR = OUTLINES.flat_map(|o| area.tiles_over(
+  o.x0 - CORNER_REACH,
+  o.x1 + CORNER_REACH,
+  o.y0 - CORNER_REACH,
+  o.y1 + CORNER_REACH,
+)).to_set()
+
+# Whether the building outline `pts` ([x, y, ...]) stands on the grounds of
+# an airport built: its vertex average does, the point the tiles file it by
+# (an outline of no points does not). The average is worked out only for a
+# building whose first corner lies in a NEAR tile.
+fn building_on_grounds(pts) {
+  let n = pts.size() / 2
+  return false if n == 0
+  let k = area.tile_of(pts[0], pts[1])
+  return false if k == nil || !NEAR.contains(k)
+  mut (x, y) = (0.0, 0.0)
+  for i in 0..n {
+    x += pts[2 * i]
+    y += pts[2 * i + 1]
+  }
+  on_grounds(x / n, y / n)
+}
+
+export {OUTLINES, on_grounds, building_on_grounds}

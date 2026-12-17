@@ -1,0 +1,21 @@
+# The places a flight starts in the air from at a press
+# (world/data/places.toml): each where it is on the plane, the height and
+# heading it starts at. Makes values only.
+#
+#   places.PLACES          # [{id, x, y, alt (m above sea level), heading}]
+#   places.of('battery')   # one by its id (nil: none)
+
+import data_dir from './data_dir.cul'
+import geo from './geo.cul'
+import units from '../sim/units.cul'
+
+let PLACES = TOML.parse(data_dir.DATA.read('places.toml')).place.map(fn (p) {
+  let (x, y) = geo.to_xy(p.lat, p.lon)
+  {id: p.id, x, y, alt: p.alt_ft * units.FT, heading: to_float(p.heading)}
+})
+
+fn of(id) {
+  PLACES.find(|p| p.id == id)
+}
+
+export {PLACES, of}

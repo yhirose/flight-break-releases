@@ -1,0 +1,155 @@
+# The guide's path: a row of gates in
+# the sky, each a rectangle square to the way it is flown, as wide and as tall
+# as the path lets the aircraft stray there. The approach guide shows a
+# final's (`approach`), and a lesson's rings and line come from the same gates
+# (the guide and the test from one target), so what is
+# shown and what is judged cannot part. Where the aircraft is against the path
+# is worked here, with no screen (render/guide.cul draws the gates).
+#
+#   let path = guide.final_path(rwy, env, gear_m)
+#   path.gates                 [Gate], in the order they are flown
+#   path.place(x, y, z)        where a point is against the path (below)
+#   path.ahead(along, most_m)  the gates still to be flown through past
+#                              `along` (a place's), within `most_m` of it
+#
+# A point's place: {along (m along the path from its first gate, less
+# before it), cross (m right of it), high (m above it), half_w and half_h
+# (the gates' sizes there), inside (within them)}, against the path's
+# nearest leg seen from above, its height and sizes taken between that
+# leg's two gates.
+
+import runways from '../world/runways.cul'
+import units from './units.cul'
+
+# A final's gates: one every GATE_M from where the final begins
+# (world/runways.cul FINAL_OUT_M) to the landing threshold. Either side of
+# the path, the angles a gate's half lets the aircraft stray as seen from
+# the aim point (a localizer's full scale is some 2.5 deg, a glideslope's
+# 0.7: these are well inside both), the runway's half width and MIN_HALF_H
+# at the least.
+let GATE_M = 500.0
+let LAT_DEG = 1.0
+let VERT_DEG = 0.35
+let MIN_HALF_H = 5.0
+let TAN_LAT = Math.tan(LAT_DEG * units.D2R)
+let TAN_VERT = Math.tan(VERT_DEG * units.D2R)
+
+# A gate: its middle (x, y, z: m, z above sea level), the way it is flown
+# through (ux, uy, a horizontal unit vector) and its half width and half
+# height (m)
+class Gate {
+  new(@x, @y, @z, @ux, @uy, @half_w, @half_h) {}
+}
+
+class Path {
+  # `gates` two or more, in the order they are flown
+  new(@gates) {
+    throw 'a path has two gates at the least' if @gates.size() < 2
+    # each leg seen from above: from its gate, its length and its unit way;
+    # and the distance along the path to each gate
+    @legs = range(@gates.size() - 1).map(fn (i) {
+      let (a, b) = (@gates[i], @gates[i + 1])
+      let (dx, dy) = (b.x - a.x, b.y - a.y)
+      let len = Math.max(Math.sqrt(dx * dx + dy * dy), 1.0e-6)
+      (len, dx / len, dy / len)
+    }).collect()
+    mut at = 0.0
+    @at = [0.0]
+    for (len, _, _) in @legs {
+      at += len
+      @at.push(at)
+    }
+  }
+
+  # Where (x, y, z) is against the path (see the header)
+  place(x, y, z) {
+    let last = @legs.size() - 1
+    # the nearest leg: its index, how far along it (its lengths), the
+    # point's distance off it squared and right of it
+    mut (bi, bt, boff, bcross) = (0, 0.0, Math.inf, 0.0)
+    for i in range(last + 1) {
+      let a = @gates[i]
+      let (len, ux, uy) = @legs[i]
+      let (px, py) = (x - a.x, y - a.y)
+      # the ends' legs reach on before and after the path
+      let t = Math.clamp(
+        (px * ux + py * uy) / len,
+        i == 0 ? -1.0e9 : 0.0,
+        i == last ? 1.0e9 : 1.0,
+      )
+      let (cx, cy) = (px - t * len * ux, py - t * len * uy)
+      let off = cx * cx + cy * cy
+      if off < boff {
+        (bi, bt, boff, bcross) = (i, t, off, cx * uy - cy * ux)
+      }
+    }
+    let (a, b) = (@gates[bi], @gates[bi + 1])
+    # the height along the leg, the sizes held at the ends past them
+    let k = Math.clamp(bt, 0.0, 1.0)
+    let high = z - (a.z + (b.z - a.z) * bt)
+    let half_w = a.half_w + (b.half_w - a.half_w) * k
+    let half_h = a.half_h + (b.half_h - a.half_h) * k
+    {
+      along: @at[bi] + bt * @legs[bi][0],
+      cross: bcross,
+      high,
+      half_w,
+      half_h,
+      inside: Math.abs(bcross) <= half_w && Math.abs(high) <= half_h,
+    }
+  }
+
+  # The gates past `along` (a place's) along the path and within `most_m`
+  # of it, in the order they are flown
+  ahead(along, most_m) {
+    range(@gates.size())
+      .filter(|i| @at[i] > along && @at[i] - along <= most_m)
+      .map(|i| @gates[i])
+      .collect()
+  }
+}
+
+# The height (m above sea level) of the field a final to the runway end
+# `rwy` touches down on, the ground `env` has (sim/env.cul's ground_height)
+# at its aim point: a lane's water (its `elevation_m`, the surface, whose
+# shores may fall away before it), else the ground there
+fn field_m(rwy, env) {
+  return rwy.elevation_m if rwy.water
+  let (x, y) = rwy.along(rwy.aim_m)
+  env.ground_height(x, y)
+}
+
+# The gates of a final to the runway end `rwy` (world/runways.cul), over
+# the field at `field_m` above sea level where it touches down, for an
+# aircraft whose position is `gear_m` over its wheels: on the approach path
+# (`path_height`) from where the final begins to the landing threshold
+fn approach(rwy, field_m, gear_m) {
+  let from = -runways.FINAL_OUT_M
+  let to = rwy.displaced_m
+  let n = to_long(Math.floor((to - from) / GATE_M))
+  # the last at the threshold, the others GATE_M apart before it
+  let gates = range(n, -1, step: -1).map(fn (k) {
+    let d = to - k * GATE_M
+    let (x, y) = rwy.along(d)
+    let to_aim = rwy.aim_m - d
+    Gate(
+      x,
+      y,
+      field_m + gear_m + rwy.path_height(d),
+      rwy.ux,
+      rwy.uy,
+      Math.max(rwy.width_m / 2.0, to_aim * TAN_LAT),
+      Math.max(MIN_HALF_H, to_aim * TAN_VERT),
+    )
+  }).collect()
+  Path(gates)
+}
+
+# A final to the runway end `rwy` as the screen shows it and the tests
+# judge it: its gates (`approach`) over the field `env` has there, for an
+# aircraft whose position is `gear_m` over its wheels
+fn final_path(rwy, env, gear_m) {
+  approach(rwy, field_m(rwy, env), gear_m)
+}
+
+export {Gate, Path, approach, final_path, field_m, GATE_M, LAT_DEG, VERT_DEG, MIN_HALF_H}

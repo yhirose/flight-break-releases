@@ -1,0 +1,31 @@
+# The modules a module imports, read from its text: imports are top level
+# and their paths literal (culebra docs, "Modules"). The one reading of them
+# for the layers' test (tests/test_layers.cul), the bakes' keys
+# (tools/lib/source_key.cul) and the bake store's test; tests/lib/reach.cul
+# parses them whole, from culebra's tree, where it follows what a module
+# reaches.
+
+# The modules the module at `path` (from the repository's root), whose text
+# is `text`, imports, from the root.
+fn imports_in(text, path) {
+  text.lines().filter(|l| l.starts_with('import ')).map(fn (l) {
+    let q = l.contains("'") ? "'" : '"'
+    FS.normpath(FS.join(FS.dirname(path), l.split(q)[1]))
+  })
+}
+
+# `roots` and every module they import, as far as the imports go, sorted;
+# `read(m)` gives module m's text.
+fn closure(roots, read) {
+  let seen = Set()
+  mut todo = [...roots]
+  while !todo.empty() {
+    let m = todo.pop()
+    continue if seen.contains(m)
+    seen.add(m)
+    todo.extend(imports_in(read(m), m))
+  }
+  seen.to_array().sorted()
+}
+
+export {imports_in, closure}

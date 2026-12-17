@@ -1,0 +1,18 @@
+# Citi Field: brick round dark green seats, home plate and the rotunda to the
+# south, the outfield low to the north.
+name = "Citi Field"
+at = [40.75719, -73.84592]
+bins = [4536844]
+
+# the outfield, beyond the line from 60 m east to 60 m north of the middle
+# (x + y over 60 m), a third as high
+[[part]]
+kind = "stands"
+ring = { oval = [120, 105] }
+tiers = [
+  { scale = [0.62, 0.76], height = 14, look = "seats_green" },
+  { scale = [0.76, 0.9], height = 26, look = "seats_green" },
+  { scale = [0.9, 1.0], height = 36, look = "brick" },
+]
+field = "grass"
+low = { beyond = [[60, 0], [0, 60]], rise = 0.35 }

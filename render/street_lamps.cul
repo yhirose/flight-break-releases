@@ -1,0 +1,106 @@
+# The street lamps on screen at a time with lamps (render/lamps.cul's, along
+# the roads of world/data/roads.bin): a dot a lamp, render/art/lights.toml's
+# [street] width_px pixels of the standard's frame across however far, so the network of
+# roads is a line of points of light far off. The area is cut into squares of
+# [street]'s `cell` tiles a side, each keeping the share of its lamps its
+# distance calls for (lamps.look()'s levels), as render/dot_squares.cul draws
+# them; those past the near level twinkle (render/twinkle.cul). The cars'
+# lights along the highways and the major roads (render/car_lights.cul) are
+# drawn with them, in the same squares, kept by the same levels: no node of
+# their own.
+#
+#   let lamps = StreetLamps(view, root)   # a part of render/budget.cul;
+#                                         # off the view with its root
+#   lamps.twinkle(t)                      # every frame, t s of the caller's clock
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import terrain from '../world/terrain.cul'
+import car_lights from './car_lights.cul'
+import ds from './dot_squares.cul'
+import lamps from './lamps.cul'
+
+# the road pieces whose lamps a step adds: a tile of Midtown has thousands
+# of lamps, some tens of ms of work, more than a frame's share of
+# render/budget.cul's time
+let PIECES = 32
+
+# What the lamps stand on: the road pieces of a tile (area.TILES' `t`th), a
+# lamp [street]'s height_m over world/terrain.cul's shared terrain, the
+# flight's
+class Roads {
+  new() {
+    @roads = data.load('roads.bin')
+    @heights = terrain.shared()
+  }
+
+  read(t, _keep) {
+    data.roads(@roads, area.TILES[t])
+  }
+
+  dots(pieces, keep) {
+    let up = lamps.look().street.height_m
+    let pts = lamps.street_lamps(pieces, keep)
+    let out = []
+    for i in 0..pts.size() / 3 {
+      let (x, y) = (pts[3 * i], pts[3 * i + 1])
+      # a lamp faces no way: seen from all round
+      out.extend([x, y, @heights.height(x, y) + up, pts[3 * i + 2], 0.0, 0.0])
+    }
+    self.cars(pieces, keep, out)
+    out
+  }
+
+  # The lights of the cars of `pieces` that `keep` keeps, onto `out`: each
+  # its colour an index of the cars' colours after the street lamps', facing
+  # its way (render/car_lights.cul)
+  cars(pieces, keep, out) {
+    let up = car_lights.look().art.height_m
+    let first = lamps.look().street_colour.size()
+    let ls = car_lights.lights(pieces, keep)
+    for i in 0..ls.size() / 5 {
+      let (x, y) = (ls[5 * i], ls[5 * i + 1])
+      out.extend([
+        x,
+        y,
+        @heights.height(x, y) + up,
+        first + ls[5 * i + 2],
+        ls[5 * i + 3],
+        ls[5 * i + 4],
+      ])
+    }
+  }
+
+  left_out(_t) {
+    false
+  }
+
+  get moved() {
+    0
+  }
+}
+
+# The street lamps: a part of render/budget.cul (render/dot_squares.cul's)
+fn StreetLamps(view, root, *, shine = 1.0) {
+  let look = lamps.look()
+  let size = area.TILE * look.street.cell
+  let tiles = area.TILES.map(|k| {
+    let (x0, y0) = area.tile_origin(k)
+    {x0, y0}
+  })
+  ds.DotSquares(
+    view,
+    root,
+    ds.squares(tiles, size),
+    size,
+    look.levels,
+    look.street.width_px,
+    look.street_colour + car_lights.colours(),
+    Roads(),
+    PIECES,
+    shine:,
+    twinkle: 'street',
+  )
+}
+
+export {StreetLamps}

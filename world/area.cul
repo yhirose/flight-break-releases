@@ -1,0 +1,336 @@
+# The flyable area on the local plane of geo.cul, as the 2 km
+# tiles that every layer under data/ cuts the world
+# into: each tile that OUTLINE or a disc of RADIUS round a touchdown point
+# covers any of. Change the data here, and the tools make the assets of the
+# new area and the game reads them.
+#
+# The tiles are numbered on the grid of the box round them, row-major with
+# the south row first: tile `k` is column k % NX, row k / NX. The grid's
+# cells outside the area are no tiles: tile_of gives nil there, and TILES
+# (the tiles, in that order) leaves them out.
+
+import geo from './geo.cul'
+import poly from './polygon.cul'
+import runways from './runways.cul'
+
+let TILE = 2000.0
+# The tiles' corners lie on a TILE lattice through this point, so a tile
+# keeps its ground when the area grows.
+let LATTICE = (0.0, 1000.0)
+
+# The polygon the area is made of, plane km: from New York north up the
+# Hudson to Poughkeepsie and west to the Shawangunk Ridge, the west side 15
+# km west of EWR south of 4N1's latitude, and the south-west edge a line
+# about 10 km south of the Verrazzano to the south of JFK's disc.
+let OUTLINE_KM = [
+  (-54.0, 129.0),
+  (6.0, 129.0),
+  (6.0, -15.0),
+  (-12.0, -15.0),
+  (-22.0, -14.6),
+  (-32.0, -12.4),
+  (-40.0, -9.0),
+  (-45.5, -4.3),
+  (-48.3, 1.0),
+  (-48.3, 39.4),
+  (-54.0, 39.4),
+]
+let OUTLINE = OUTLINE_KM.flat_map(|(x, y)| [x * 1000.0, y * 1000.0])
+
+# The touchdown point of the runway end `e` (world/runways.cul), as the
+# area is anchored on it: metres along its centreline from its physical
+# end, the middle of its touchdown zone, AIM_M past its landing threshold
+# whatever its approach path (so the area, and all made of it, stays put
+# when a path changes)
+fn touchdown_m(e) {
+  e.displaced_m + runways.AIM_M
+}
+
+# The touchdown point of every runway end of the airports one can land at
+# (world/runways.cul ENDS), and the disc of RADIUS round each that is in
+# the area too: whichever runway one lands on, the final approach (about
+# 10 km) and the band of fog and warning outside it (about 5 km) are
+# inside.
+let RADIUS = 15000.0
+let CENTRES = runways.ENDS.values().map(fn (e) {
+  let (x, y) = e.along(touchdown_m(e))
+  {x, y}
+}).collect()
+
+# --- the grid -------------------------------------------------------------------
+
+# `v` moved down (or `up`) to the nearest line of the `step` lattice through
+# `origin`
+fn snap(v, origin, step, up) {
+  let n = (v - origin) / step
+  origin + to_float(up ? Math.ceil(n) : Math.floor(n)) * step
+}
+
+# The box (x0, x1, y0, y1) grown to the lines of the `step` lattice through
+# LATTICE.
+fn snap_box((x0, x1, y0, y1), step) {
+  (
+    snap(x0, LATTICE[0], step, false),
+    snap(x1, LATTICE[0], step, true),
+    snap(y0, LATTICE[1], step, false),
+    snap(y1, LATTICE[1], step, true),
+  )
+}
+
+# (x0, x1, y0, y1) of the grid: the lattice's box round OUTLINE and the discs
+fn grid_box() {
+  mut (x0, x1, y0, y1) = poly.extent(OUTLINE)
+  for a in CENTRES {
+    x0 = Math.min(x0, a.x - RADIUS)
+    x1 = Math.max(x1, a.x + RADIUS)
+    y0 = Math.min(y0, a.y - RADIUS)
+    y1 = Math.max(y1, a.y + RADIUS)
+  }
+  snap_box((x0, x1, y0, y1), TILE)
+}
+let (X0, X1, Y0, Y1) = grid_box()
+let NX = Math.round((X1 - X0) / TILE)
+let NY = Math.round((Y1 - Y0) / TILE)
+
+# The grid of `step` metre cells that the tools lay over the area (the land
+# cover's cells; the terrain's nodes are their corners, nx + 1 by ny + 1):
+# {x0, y0, nx, ny}, cell (i, j) from (x0 + step * i, y0 + step * j). Its
+# lines lie on the `step` lattice through LATTICE, as the tiles' corners do,
+# so a cell keeps its place when the area grows, whether `step` divides TILE
+# or not.
+fn lattice_grid(step) {
+  let (x0, x1, y0, y1) = snap_box((X0, X1, Y0, Y1), step)
+  {x0, y0, nx: Math.round((x1 - x0) / step), ny: Math.round((y1 - y0) / step)}
+}
+
+# South-west corner of the grid's cell `k`.
+fn tile_origin(k) {
+  (tile_x0(k), tile_y0(k))
+}
+
+# Its x and its y alone, which make nothing (for a step's lookups).
+fn tile_x0(k) {
+  X0 + to_float(k % NX) * TILE
+}
+
+fn tile_y0(k) {
+  Y0 + to_float(k / NX) * TILE
+}
+
+# Whether a touchdown point comes nearer than RADIUS to the cell from (x0, y0).
+fn near_touchdown(x0, y0) {
+  for a in CENTRES {
+    let dx = Math.max(0.0, x0 - a.x, a.x - x0 - TILE)
+    let dy = Math.max(0.0, y0 - a.y, a.y - y0 - TILE)
+    return true if dx * dx + dy * dy < RADIUS * RADIUS
+  }
+  false
+}
+
+# Whether each cell is in the area: a disc comes nearer to it than RADIUS,
+# or OUTLINE covers more than a square metre of it (a side of OUTLINE along
+# the cell's edge does not make it a tile). OUTLINE is cut to each column
+# once, then the column's piece to each cell.
+fn inside_cells() {
+  let out = repeat(NX * NY, false)
+  for i in 0..NX {
+    let x0 = X0 + to_float(i) * TILE
+    let column = poly.clip_slab(OUTLINE, 0, x0, x0 + TILE)
+    for j in 0..NY {
+      let y0 = Y0 + to_float(j) * TILE
+      out[j * NX +
+        i] = near_touchdown(x0, y0) ||
+        Math.abs(poly.area2(poly.clip_slab(column, 1, y0, y0 + TILE))) > 2.0
+    }
+  }
+  out
+}
+let INSIDE = inside_cells()
+
+# The tiles, south row first.
+let TILES = range(NX * NY).filter(|k| INSIDE[k]).collect()
+
+# What an asset laid on the area follows (the grid and its tiles), as a short
+# hash: tools/lib/common.cul writes it into every asset's notes, and
+# tests/world/test_data.cul fails on notes of another area. A disc added
+# inside the grid keeps NX and NY, so an asset made before would still load.
+# A file with no notes of its own (streams.bin, cut_cells.bin) is written in the
+# same run as a sibling's notes.
+let GRID_KEY = "{TILE} {LATTICE} {X0} {Y0} {NX} {NY} {TILES.join(',')}"
+let FINGERPRINT = Hash.sha256(GRID_KEY).slice(0, 12)
+
+# Whether `k` is a tile of the area.
+fn has(k) {
+  k >= 0 && k < INSIDE.size() && INSIDE[k]
+}
+
+# The tile in column `i` and row `j` of the grid; nil outside the area.
+fn tile_at(i, j) {
+  return nil if i < 0 || j < 0 || i >= NX || j >= NY
+  let k = j * NX + i
+  INSIDE[k] ? k : nil
+}
+
+# Index of the tile that holds (x, y); nil outside the area.
+fn tile_of(x, y) {
+  tile_at(Math.floor((x - X0) / TILE), Math.floor((y - Y0) / TILE))
+}
+
+fn contains(x, y) {
+  tile_of(x, y) != nil
+}
+
+# --- the edge -------------------------------------------------------------------
+
+# The band inside the area's edge where the haze thickens and the HUD tells
+# the pilot to turn back: metres in from the
+# edge. RADIUS keeps it off every final approach.
+let EDGE_BAND = 5000.0
+let EDGE_CELLS = to_long(Math.ceil(EDGE_BAND / TILE))
+
+# How far plane point (x, y) is inside the area's edge (m): the distance to
+# the nearest point of a cell of the grid's lattice that is no tile (the
+# grid's own cells and those past it), 0 outside the area, and EDGE_BAND
+# where none is nearer than that. It makes nothing (a frame's lookup).
+fn edge_m(x, y) {
+  let i = to_long(Math.floor((x - X0) / TILE))
+  let j = to_long(Math.floor((y - Y0) / TILE))
+  return 0.0 if tile_at(i, j) == nil
+  mut best = EDGE_BAND * EDGE_BAND
+  for dj in -EDGE_CELLS..=EDGE_CELLS {
+    for di in -EDGE_CELLS..=EDGE_CELLS {
+      continue if tile_at(i + di, j + dj) != nil
+      let cx = X0 + to_float(i + di) * TILE
+      let cy = Y0 + to_float(j + dj) * TILE
+      let dx = Math.max(0.0, cx - x, x - cx - TILE)
+      let dy = Math.max(0.0, cy - y, y - cy - TILE)
+      best = Math.min(best, dx * dx + dy * dy)
+    }
+  }
+  Math.sqrt(best)
+}
+
+# The tiles of the columns i0..=i1 and rows j0..=j1 of the grid, in tile order.
+fn tiles_in(i0, i1, j0, j1) {
+  mut out = []
+  for j in Math.max(j0, 0)..=Math.min(j1, NY - 1) {
+    for i in Math.max(i0, 0)..=Math.min(i1, NX - 1) {
+      let k = tile_at(i, j)
+      out.push(k) if k != nil
+    }
+  }
+  out
+}
+
+# The tiles whose cells meet the box x0..x1, y0..y1, in tile order.
+fn tiles_over(x0, x1, y0, y1) {
+  tiles_in(
+    Math.floor((x0 - X0) / TILE),
+    Math.floor((x1 - X0) / TILE),
+    Math.floor((y0 - Y0) / TILE),
+    Math.floor((y1 - Y0) / TILE),
+  )
+}
+
+# The tiles of the 3 x 3 block round tile `k` (itself and the eight that
+# touch it), in tile order.
+fn around(k) {
+  let (i, j) = (k % NX, k / NX)
+  tiles_in(i - 1, i + 1, j - 1, j + 1)
+}
+
+# --- the ground images ----------------------------------------------------------
+
+# A ground image (data/ground/<tile>.png) is GROUND_PX pixels a side, north
+# up: row 0 is the tile's north edge.
+let GROUND_PX = 512
+
+# The ground seen from afar is each tile's ground image shrunk by the mean of
+# its blocks, at levels 1 to FAR_LEVELS: level `f` holds a tile in far_px(f)
+# pixels a side (a quarter of GROUND_PX at level 1, half as many each level
+# up), the tiles where they lie on the grid, north up. A level is cut into
+# nodes of far_node(f) tiles each way, NODE_PX pixels a side below the top,
+# the node in column I and row J (south first, as the tiles) in the image
+# far_name(f, I, J) under data/; the top level is one node, the whole grid.
+# So what is held of the ground afar follows the eye, as the tiles' own
+# images do, not the size of the area.
+let FAR_LEVELS = 4
+let NODE_PX = 256
+
+fn far_px(f) {
+  GROUND_PX / 4 >> f - 1
+}
+
+# the tiles (each way) of a node of level `f`
+fn far_node(f) {
+  f == FAR_LEVELS ? (NX, NY) : (NODE_PX / far_px(f), NODE_PX / far_px(f))
+}
+
+fn far_name(f, ni, nj) {
+  f == FAR_LEVELS ? 'ground_far.png' : "ground_far/{f}_{ni}_{nj}.png"
+}
+
+# Where tile `k` lies at level `f`: {name, ni, nj, w, h, col, row, px}, its
+# node's image and place on the grid, the image's size, and the pixel (col,
+# row) of the tile's top-left corner, px pixels a side.
+fn far_place(k, f) {
+  let (i, j) = (k % NX, k / NX)
+  let px = far_px(f)
+  let (nw, nh) = far_node(f)
+  let (ni, nj) = (i / nw, j / nh)
+  {
+    name: far_name(f, ni, nj),
+    ni,
+    nj,
+    w: nw * px,
+    h: nh * px,
+    col: i % nw * px,
+    row: (nh - 1 - j % nh) * px,
+    px,
+  }
+}
+
+# The plane point at the centre of pixel (col, row) of tile `k`'s ground image.
+fn ground_pixel_centre(k, col, row) {
+  let (ox, oy) = tile_origin(k)
+  let res = TILE / to_float(GROUND_PX)
+  (ox + (to_float(col) + 0.5) * res, oy + TILE - (to_float(row) + 0.5) * res)
+}
+
+# The tile and the pixel (k, col, row) of the ground images that plane point
+# (x, y) is in: the inverse of ground_pixel_centre.
+fn ground_pixel(x, y) {
+  let k = tile_of(x, y)
+  let (ox, oy) = tile_origin(k)
+  let res = TILE / to_float(GROUND_PX)
+  (
+    k,
+    to_long(Math.floor((x - ox) / res)),
+    to_long(Math.floor((oy + TILE - y) / res)),
+  )
+}
+
+# The lat/lon box that holds the grid, grown by `margin` metres on every
+# side. Downloads ask for this box; the conversions then keep what is
+# inside the tiles.
+fn latlon_box(margin = 0.0) {
+  mut (south, north, west, east) = (90.0, -90.0, 180.0, -180.0)
+  let steps = 40
+  for k in 0..=steps {
+    let u = to_float(k) / to_float(steps)
+    let (xa, ya) = (X0 - margin + u * (X1 - X0 + 2.0 * margin), Y0 - margin)
+    let (xb, yb) = (xa, Y1 + margin)
+    let (xc, yc) = (X0 - margin, Y0 - margin + u * (Y1 - Y0 + 2.0 * margin))
+    let (xd, yd) = (X1 + margin, yc)
+    for (x, y) in [(xa, ya), (xb, yb), (xc, yc), (xd, yd)] {
+      let (la, lo) = geo.to_latlon(x, y)
+      south = Math.min(south, la)
+      north = Math.max(north, la)
+      west = Math.min(west, lo)
+      east = Math.max(east, lo)
+    }
+  }
+  {south, north, west, east}
+}
+
+export {X0, Y0, X1, Y1, TILE, NX, NY, TILES, touchdown_m, CENTRES, EDGE_BAND, edge_m, FINGERPRINT, LATTICE, lattice_grid, GROUND_PX, FAR_LEVELS, NODE_PX, far_px, far_node, far_name, far_place, has, tile_at, tile_of, contains, tiles_over, around, tile_origin, tile_x0, tile_y0, ground_pixel_centre, ground_pixel, latlon_box}

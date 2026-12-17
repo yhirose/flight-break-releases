@@ -1,0 +1,196 @@
+# The water whose surface is flat, from surfaces.bin
+# (tools/surfaces.cul): the sea at 0 m, which the tide reaches up the Hudson
+# and into its coves, and the lakes and reservoirs the amphibian lands on,
+# each at one surface. A body is the sea or one lake, a
+# piece its water in one tile. Inside one, the ground is its surface
+# (world/terrain.cul), so the water is flat however the grid of heights runs
+# round its shore, and the terrain meshes have its shore as their edges
+# (tools/mesh.cul).
+
+import area from './area.cul'
+import data from './data.cul'
+import poly from './polygon.cul'
+
+# The sea's body number; the lakes' follow it.
+let SEA = 0
+
+# Metres up (or down, below a dam) a metre from a body's shore the land
+# round it may go at most: the terrain meshes cut a cell along the shore
+# (world/shore.cul), and a node or a cell's side a few metres from it on
+# ground the grid cannot tell from the bank would stand a wall over the
+# water. tools/heights.cul holds the nodes to it, world/shore.cul the sides.
+let BANK_SLOPE = 1.0
+# how far from a body's shore its bank is looked at: further than the
+# highest bank the grid has over its water needs
+let BANK_REACH_M = 200.0
+
+# The height of a strip of the index below: an edge is filed in every strip
+# its height spans, so a lookup tests the few edges that cross its strip.
+let STRIP_M = 10.0
+
+# One body's piece in tile `k`: its rings, cut to the tile and filled
+# even-odd, and the body's number and surface. `shared`: the edges (world/
+# polygon.cul seams) that this piece has with another piece of its body in
+# the tile (a county line across water): no shore.
+class Piece {
+  new(rec, k, shared = nil) {
+    @body = rec.body
+    @level = rec.level
+    @rings = rec.rings
+    (@x0, @x1, @y0, @y1) = poly.extent(rec.rings.flat_map(|r| r))
+    # the edges of the rings filed by strip: [xi, yi, xj, yj, ...]; and of
+    # them the shore's, the edges along the tile's border left out (the cut
+    # to the tile, not the water's edge)
+    let count = to_long(Math.floor((@y1 - @y0) / STRIP_M)) + 1
+    @strips = range(count).map(|_| []).collect()
+    @shores = range(count).map(|_| []).collect()
+    @seams = range(count).map(|_| []).collect()
+    # the shore's edges, each once: [(xi, yi, xj, yj)]
+    @shore_edges = []
+    let (ox, oy) = area.tile_origin(k)
+    let border = |a, b, lo| Math.abs(a - lo) < 1.0e-6 && Math.abs(b - lo) < 1.0e-6 ||
+      Math.abs(a - lo - area.TILE) < 1.0e-6 && Math.abs(b - lo - area.TILE) < 1.0e-6
+    let shared = shared ?? Set()
+    for ring in rec.rings {
+      let n = ring.size() / 2
+      for i in 0..n {
+        let j = (i + n - 1) % n
+        let edge = [ring[2 * i], ring[2 * i + 1], ring[2 * j], ring[2 * j + 1]]
+        let (lo, hi) = (Math.min(edge[1], edge[3]), Math.max(edge[1], edge[3]))
+        let inner = !border(edge[0], edge[2], ox) && !border(edge[1], edge[3], oy)
+        let seam = inner && !shared.empty() && shared.contains(poly.edge_key(edge[0], edge[1], edge[2], edge[3]))
+        @shore_edges.push((edge[0], edge[1], edge[2], edge[3])) if inner && !seam
+        for s in self.strip(lo)..=self.strip(hi) {
+          @strips[s].extend(edge)
+          @shores[s].extend(edge) if inner && !seam
+          @seams[s].extend(edge) if seam
+        }
+      }
+    }
+  }
+
+  # The distance from (x, y) to the piece's shore, when it is within
+  # `reach`, else nil.
+  shore_distance(x, y, reach) {
+    return nil if x < @x0 - reach || x > @x1 + reach || y < @y0 - reach ||
+      y > @y1 + reach
+    mut best = Math.inf
+    for s in self.strip(y - reach)..=self.strip(y + reach) {
+      let e = @shores[s]
+      for at in range(e.size(), step: 4) {
+        best = Math.min(
+          best,
+          poly.seg_dist(x, y, e[at], e[at + 1], e[at + 2], e[at + 3]),
+        )
+      }
+    }
+    best <= reach ? best : nil
+  }
+
+  strip(y) {
+    Math.clamp(
+      to_long(Math.floor((y - @y0) / STRIP_M)),
+      0,
+      @strips.size() - 1,
+    )
+  }
+
+  # Whether (x, y) is inside the piece or on its shore: data.inside's
+  # even-odd rule, on the edges of the strip of y alone (an edge the rule
+  # counts spans y). A point on the shore is at the surface: the rule alone
+  # leaves it to chance, and the terrain meshes cut there (world/shore.cul)
+  # put it at the surface. An edge along the tile's border is no shore
+  # (`Surfaces.piece_at` looks inside the tiles either side of it).
+  contains(x, y) {
+    return false if x < @x0 || x > @x1 || y < @y0 || y > @y1
+    let s = self.strip(y)
+    # a point on a seam (an edge shared with another piece of the body, no
+    # shore) is as much on the water as one on a shore
+    for edges in [@shores[s], @seams[s]] {
+      for at in range(edges.size(), step: 4) {
+        return true if poly.seg_dist(x, y, edges[at], edges[at + 1], edges[at + 2], edges[at + 3]) < 1.0e-6
+      }
+    }
+    let e = @strips[s]
+    mut odd = false
+    for at in range(e.size(), step: 4) {
+      let (xi, yi, xj, yj) = (e[at], e[at + 1], e[at + 2], e[at + 3])
+      if (yi > y) != (yj > y) && x < xi + (y - yi) * (xj - xi) / (yj - yi) {
+        odd = !odd
+      }
+    }
+    odd
+  }
+}
+
+class Surfaces {
+  new(@bytes) {
+    @tiles = repeat(area.NX * area.NY, nil)
+  }
+
+  # The pieces of tile `k` (Piece), read on the first ask.
+  pieces(k) {
+    if @tiles[k] == nil {
+      let recs = data.surfaces(@bytes, k)
+      # the seams between the pieces of one body (a county line across water)
+      let shared = poly.seams_by(recs)
+      @tiles[k] = range(recs.size()).map(|i| Piece(recs[i], k, shared[i])).collect()
+    }
+    @tiles[k]
+  }
+
+  # The piece (x, y) is in, or nil. A point on a tile's border is looked for
+  # a hair inside each tile round it as well: a piece cut there has its edge
+  # on that line, which the even-odd rule leaves to chance, and at the area's
+  # edge there is no tile beyond to hold it. With `tile`, a point on its
+  # border is that tile's first: two bodies at different surfaces can meet
+  # along a tile's border, and its mesh is the side of it the tile holds.
+  piece_at(x, y, tile = nil) {
+    let e = 1.0e-3
+    for (qx, qy) in [(x, y), (x + e, y + e), (x - e, y + e), (x + e, y - e), (x - e, y - e)] {
+      let k = area.tile_of(qx, qy)
+      continue if k == nil || tile != nil && k != tile
+      for p in self.pieces(k) {
+        return p if p.contains(qx, qy)
+      }
+    }
+    tile == nil ? nil : self.piece_at(x, y)
+  }
+
+  # The surface of the body (x, y) is in, or nil; `tile` as `piece_at`'s.
+  level_at(x, y, tile = nil) {
+    self.piece_at(x, y, tile)?.level
+  }
+
+  # The height `h` at (x, y) held to the bank of the nearest body's shore:
+  # within BANK_SLOPE a metre of its surface, the metres counted from `tol`
+  # nearer than the shore (a mesh's shore strays as far from it). BANK_REACH_M
+  # is as far from a shore as that is looked at.
+  bank(x, y, h, *, tol = 0.0) {
+    let shore = self.shore_near(x, y, BANK_REACH_M)
+    return h if shore == nil
+    let (d, level) = shore
+    let rise = BANK_SLOPE * Math.max(d - tol, 0.0)
+    Math.clamp(h, level - rise, level + rise)
+  }
+
+  # The nearest body's shore within `reach` of (x, y): (its distance, the
+  # body's surface), or nil.
+  shore_near(x, y, reach) {
+    mut best = nil
+    for k in area.tiles_over(x - reach, x + reach, y - reach, y + reach) {
+      for p in self.pieces(k) {
+        let d = p.shore_distance(x, y, reach)
+        best = (d, p.level) if d != nil && (best == nil || d < best[0])
+      }
+    }
+    best
+  }
+}
+
+# The bodies of surfaces.bin.
+fn load() {
+  Surfaces(data.load('surfaces.bin'))
+}
+
+export {SEA, BANK_SLOPE, Surfaces, Piece, load}

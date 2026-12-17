@@ -1,0 +1,265 @@
+name: Build
+
+# The folders the game is handed out as, for macOS arm64, Linux x64, Linux
+# arm64 and Windows x64, made in the public repository it is copied to
+# and put in a draft Release: one named as the version's tag when this runs
+# on a release's tag, else the draft named dev (a build to try). It runs by
+# hand alone (the copy's maker starts it), never on a push or a pull request,
+# a fork's included.
+#
+#   package   the ny package, once, on Linux x64: the ground images and the
+#             boxes afar (which git does not keep) taken from the cache of
+#             bakes or baked, then laid out (dev/ny_package.sh --copy)
+#   build     each OS's executable alone (dev/aot_build.sh), meanwhile
+#   folder    each OS's folder (dev/assemble.sh), zipped, and the game started
+#             from it once to its first frame and out (--startup)
+#   release   the four zips put in the draft, only when every OS's is made:
+#             one that fails leaves the draft as it was
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# one run of a ref at a time, and a run of another ref (a release's tag
+# beside main's) neither waits for it nor takes its place
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # The culebra every OS builds with: a release's own executable, none built.
+  # Raised to a newer release when the game comes to use what this one has
+  # not (a build stops on a name it does not know), and before a release.
+  CULEBRA_VERSION: v0.10.1
+  # Mesa's software OpenGL for the Windows runner, which has no GPU: only to
+  # start the game there, never in what is handed out.
+  MESA_VERSION: 26.3.1
+  MESA_SHA256: c7d8c39f43a248a06debb5523d39facb58d0e029e0334ed49bfd23273e4809cf
+
+jobs:
+  package:
+    # the public repository's alone: run where it is developed, it would
+    # spend that repository's minutes and make a Release there
+    if: github.event.repository.name == 'flight-break-releases'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      # a tool's last bake alone in the store the cache keeps
+      FLIGHT_STORE_SETS: 1
+    steps:
+      - uses: actions/checkout@v5
+      # the store of bakes (tools/lib/bakes.cul), outside the checkout
+      - name: The store's place
+        run: echo "FLIGHT_CACHE=$RUNNER_TEMP/flight-cache" >> "$GITHUB_ENV"
+      - name: culebra
+        run: dev/culebra_release.sh "$CULEBRA_VERSION" build/culebra >> "$GITHUB_PATH"
+      - name: just
+        run: sudo dev/install_just.sh
+      # The store finds a bake by what it was made of (id_of), so the newest
+      # store is restored and a bake it holds is taken, whatever this run's
+      # key; one it does not is baked, and the store saved again.
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.FLIGHT_CACHE }}/store
+          key: store-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: store-
+      - name: The ground images and the boxes afar
+        run: |
+          find "$FLIGHT_CACHE/store" -name '*.toml' 2>/dev/null | sort > "$RUNNER_TEMP/stored-before"
+          just ground
+          just boxes
+      # what was baked is kept even when a bake after it failed
+      - name: What was baked
+        id: baked
+        if: always()
+        run: |
+          find "$FLIGHT_CACHE/store" -name '*.toml' 2>/dev/null | sort > "$RUNNER_TEMP/stored-after"
+          cmp -s "$RUNNER_TEMP/stored-before" "$RUNNER_TEMP/stored-after" || echo "new=true" >> "$GITHUB_OUTPUT"
+      - if: always() && steps.baked.outputs.new == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.FLIGHT_CACHE }}/store
+          key: store-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: The ny package
+        run: |
+          dev/ny_package.sh build/pkg --copy
+          tar -C build/pkg -cf ny.tar ny
+          ls -l ny.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ny
+          path: ny.tar
+          compression-level: 0
+          retention-days: 1
+
+  build:
+    if: github.event.repository.name == 'flight-break-releases'
+    strategy:
+      # each OS's result seen, though the Release waits for all of them
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-arm64, runner: macos-15 }
+          - { target: linux-x64, runner: ubuntu-24.04 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+          - { target: windows-x64, runner: windows-2025 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: culebra
+        run: dev/culebra_release.sh "$CULEBRA_VERSION" build/culebra >> "$GITHUB_PATH"
+      # what culebra build links with: on Linux a C++ compiler and zlib (the
+      # Arm image is not GitHub's own), on Windows the release's kit; macOS's
+      # Xcode has what it needs
+      - name: The linker's needs
+        run: |
+          case "${{ matrix.target }}" in
+            linux-*) sudo apt-get update -q && sudo apt-get install -y -q g++ zlib1g-dev ;;
+            windows-*) culebra toolchain install ;;
+          esac
+      - name: The executable
+        run: dev/aot_build.sh main.cul build/flight-break
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exe-${{ matrix.target }}
+          path: |
+            build/flight-break
+            build/flight-break.exe
+            build/flight-break.from
+          if-no-files-found: error
+          retention-days: 1
+
+  folder:
+    needs: [package, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-arm64, runner: macos-15 }
+          - { target: linux-x64, runner: ubuntu-24.04 }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm }
+          - { target: windows-x64, runner: windows-2025 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: culebra
+        run: dev/culebra_release.sh "$CULEBRA_VERSION" build/culebra >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with:
+          name: ny
+          path: build
+      - uses: actions/download-artifact@v4
+        with:
+          name: exe-${{ matrix.target }}
+          path: build
+      - name: The folder
+        id: folder
+        run: |
+          tar -C build -xf build/ny.tar && rm build/ny.tar
+          chmod +x build/flight-break* || true
+          exe=build/flight-break
+          [ -f "$exe.exe" ] && exe=$exe.exe
+          out=$(dev/assemble.sh "${{ matrix.target }}" "$exe" build/ny)
+          echo "dir=$out" >> "$GITHUB_OUTPUT"
+      - name: OpenGL without a GPU, and zip (Linux)
+        if: startsWith(matrix.target, 'linux-')
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q xvfb libgl1-mesa-dri libglx-mesa0 zip
+      # zipped before the game first runs, so nothing it leaves goes out
+      - name: The zip
+        run: |
+          dir=${{ steps.folder.outputs.dir }}
+          zip=$PWD/flight-break-${{ matrix.target }}.zip
+          case "${{ matrix.target }}" in
+            macos-*) ditto -c -k --keepParent "$dir" "$zip" ;;
+            windows-*) (cd "$(dirname "$dir")" && 7z a -tzip -bd -mx=5 "$zip" "$(basename "$dir")" > /dev/null) ;;
+            *) (cd "$(dirname "$dir")" && zip -qry -6 "$zip" "$(basename "$dir")") ;;
+          esac
+          size=$(wc -c < "$zip" | tr -d ' ')
+          echo "$(basename "$zip"): $size bytes"
+          # a Release takes a file under 2 GiB
+          [ "$size" -lt $((2 * 1024 * 1024 * 1024)) ] || { echo "::error::$(basename "$zip") is $size bytes, past a Release's 2 GiB a file"; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zip-${{ matrix.target }}
+          path: flight-break-${{ matrix.target }}.zip
+          compression-level: 0
+          retention-days: 1
+      - name: OpenGL without a GPU (Windows)
+        if: startsWith(matrix.target, 'windows-')
+        run: |
+          a=build/mesa3d-$MESA_VERSION-release-mingw.7z
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o "$a" \
+            "https://github.com/pal1000/mesa-dist-win/releases/download/$MESA_VERSION/$(basename "$a")"
+          echo "$MESA_SHA256  $a" | sha256sum -c -
+          7z e -bd -y "$a" 'x64/*.dll' -o"${{ steps.folder.outputs.dir }}" > /dev/null
+      # The game from its folder, as a player starts it: from another
+      # folder, in the air over JFK (--startup needs a start that waits for no
+      # choice), to its first frame, and out, saying how long each step took.
+      - name: Start the game
+        timeout-minutes: 5
+        env:
+          GALLIUM_DRIVER: llvmpipe
+        run: |
+          dir=$(cd "${{ steps.folder.outputs.dir }}" && pwd)
+          case "${{ matrix.target }}" in
+            macos-*) exe=$(ls -d "$dir"/*.app)/Contents/MacOS/flight-break ;;
+            windows-*) exe=$dir/flight-break.exe ;;
+            *) exe=$dir/flight-break ;;
+          esac
+          cd "$(mktemp -d)"
+          run=("$exe" --startup --mute --seed 0 --at 40.6413,-73.7781 --alt 1500 --heading 40)
+          case "${{ matrix.target }}" in
+            linux-*) run=(xvfb-run -a -s '-screen 0 1280x720x24' "${run[@]}") ;;
+          esac
+          "${run[@]}"
+
+  release:
+    needs: folder
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NAME: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: zip-*
+          path: zips
+          merge-multiple: true
+      # A draft: only who can write here downloads it; making it public is
+      # the owner's to do by hand, a -beta or -rc as a pre-release. The dev
+      # draft is made again each time, of the copy built; a release's is
+      # added to while a draft, and one published is never changed.
+      - name: The draft Release
+        run: |
+          ls -l zips
+          draft=$(gh release view "$NAME" -R "$GITHUB_REPOSITORY" --json isDraft -q .isDraft 2>/dev/null || echo none)
+          if [ "$draft" = false ]; then
+            echo "::error::$NAME is published: its files are not changed"
+            exit 1
+          fi
+          if [ "$draft" = true ] && [ "$NAME" = dev ]; then
+            gh release delete dev -R "$GITHUB_REPOSITORY" --yes
+            draft=none
+          fi
+          if [ "$draft" = none ]; then
+            pre=
+            case "$NAME" in *-beta* | *-rc*) pre=--prerelease ;; esac
+            gh release create "$NAME" -R "$GITHUB_REPOSITORY" --draft $pre \
+              --target "$GITHUB_SHA" --title "$NAME" \
+              --notes "Flight Break in NY $NAME: unzip the folder for your machine and start the game in it (README.md)."
+          fi
+          gh release upload "$NAME" -R "$GITHUB_REPOSITORY" --clobber zips/*.zip

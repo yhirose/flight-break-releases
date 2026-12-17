@@ -1,0 +1,3 @@
+# tools/<this name>.cul bakes what git does not keep: its ledger is each
+# checkout's, in tools/bakes/here/, and its bakes are in the store of bakes
+# (tools/lib/bakes.cul).

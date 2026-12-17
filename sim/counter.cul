@@ -1,0 +1,58 @@
+# A counter-based generator: SplitMix64 used as a hash of (key, n), so every
+# value is drawn on its own and nothing is shared between draws. Same key, same
+# stream, on any machine and either engine. The wind's turbulence
+# (sim/wind.cul), the clouds (render/cloudscape.cul, render/cumulus.cul) and
+# the ground's noise (world/noise.cul) draw from it; it is a module of its
+# own so that each follows the generator, not the others.
+
+# SplitMix64's constants, as signed 64-bit Longs (the literals overflow)
+let GOLDEN = -7046029254386353131  # 0x9e3779b97f4a7c15
+let MIX1 = -4658895280553007687    # 0xbf58476d1ce4e5b9
+let MIX2 = -7723592293110705685    # 0x94d049bb133111eb
+let LOW32 = (1 << 32) - 1
+
+# SplitMix64's finaliser; Longs wrap at 64 bits. `>>` keeps the sign, so
+# each shift is masked to the bits a logical shift would keep.
+fn mix(z) {
+  mut x = z
+  x = (x ^ x >> 30 & (1 << 34) - 1) * MIX1
+  x = (x ^ x >> 27 & (1 << 37) - 1) * MIX2
+  x ^ x >> 31 & (1 << 33) - 1
+}
+
+# The n-th value of the stream `key`: SplitMix64 used as a counter.
+fn draw(key, n) {
+  mix(key + n * GOLDEN)
+}
+
+# The n-th value of the stream `key` as a number uniform in [0, 1), from its
+# low 32 bits.
+fn uniform(key, n) {
+  to_float(draw(key, n) & LOW32) / 4294967296.0
+}
+
+# Two independent standard normal values from the n-th value of the stream
+# `key` (Box-Muller on its two halves: the radius from the high 32 bits, in
+# (0, 1], so no value passes 6.7 sigma; the angle from the low 32).
+fn normals(key, n) {
+  let h = draw(key, n)
+  let u1 = to_float((h >> 32 & LOW32) + 1) * 2.3283064365386963e-10
+  let t = to_float(h & LOW32) * (2.0 * Math.pi * 2.3283064365386963e-10)
+  let r = Math.sqrt(-2.0 * Math.log(u1))
+  (r * Math.cos(t), r * Math.sin(t))
+}
+
+# One of `items` drawn by their weights (`weight_of` of each) from the
+# stream `key`: what a flight's kind of sky and its time of day are drawn by.
+fn weighted(key, items, weight_of) {
+  let total = items.map(weight_of).sum()
+  mut at = uniform(key, 0) * total
+  for it in items {
+    let w = weight_of(it)
+    return it if at < w
+    at -= w
+  }
+  items[-1]
+}
+
+export {draw, uniform, normals, weighted}

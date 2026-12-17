@@ -1,0 +1,45 @@
+# USGS GNIS domestic names (public domain) of the states the area touches,
+# one file a state, fetched once into the cache: what tools/gazetteer.cul
+# names places by, and the islands tools/water.cul takes out of the water.
+
+import common from './common.cul'
+import tiger from './tiger.cul'
+
+let URL = 'https://prd-tnm.s3.amazonaws.com/StagedProducts/GeographicNames/DomesticNames'
+# GNIS's files are by the states' postal codes; TIGER's by their FIPS codes
+let POSTAL = {'09': 'CT', '34': 'NJ', '36': 'NY'}
+# the postal codes of the states the area touches
+let STATES = tiger.STATES.map(|s| POSTAL[s])
+
+# Calls `f(name, feature_class, lat, lon)` for each name of those states that
+# has a place (its primary point).
+fn each(f) {
+  for code in STATES {
+    let name = "DomesticNames_{code}_Text"
+    let path = "{common.CACHE}/raw/gnis/{name}.zip"
+    common.fetch("{URL}/{name}.zip", path, valid: common.zip_ok)
+    let rows = Dir.zip(path).read("Text/DomesticNames_{code}.txt").lines()
+    let head = rows[0].trim_start("\uFEFF").split('|')
+    let col = |n| head.index_of(n)
+    let (
+      cn,
+      cc,
+      clat,
+      clon,
+    ) = (
+      col('feature_name'),
+      col('feature_class'),
+      col('prim_lat_dec'),
+      col('prim_long_dec'),
+    )
+    for line in rows.slice(1, rows.size()) {
+      let r = line.split('|')
+      continue if r.size() <= clon
+      let (lat, lon) = (to_float(r[clat]), to_float(r[clon]))
+      continue if lat == 0.0
+      f(r[cn], r[cc].to_string(), lat, lon)
+    }
+  }
+}
+
+export {URL, STATES, each}

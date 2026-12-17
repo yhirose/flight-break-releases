@@ -1,0 +1,27 @@
+# The record of a building in buildings.bin and buildings_out.bin (the
+# layout world/data/README.md gives and world/data.cul `building` reads), for
+# the tools that write them: tools/buildings.cul and tools/overture.cul make
+# them, tools/footings.cul sets their grounds.
+
+# One building's record: its number, feature code and year, its ground and
+# height (dm; height 0 unknown), MapPLUTO's land use, its floors, its
+# building class (a String of up to two characters), and its outline `pts`
+# (flat [x, y, ...], dm about the tile, i16 each).
+fn record(bin, code, year, ground, height, use, floors, class, pts) {
+  let c = class.bytes().collect()
+  String.pack('u32', [bin]) +
+    String.pack('u16', [code, year]) +
+    String.pack('i16', [ground]) +
+    String.pack('u16', [height]) +
+    String.pack('u8', [use, Math.min(floors, 255), c.get(0, 0), c.get(1, 0)]) +
+    String.pack('u16', [pts.size() / 2]) +
+    String.pack('i16', pts)
+}
+
+# The record `rec` (its bytes, as `record` packs them) with its ground
+# `ground` (dm).
+fn with_ground(rec, ground) {
+  rec.slice(0, 8) + String.pack('i16', [ground]) + rec.slice(10, rec.size())
+}
+
+export {record, with_ground}

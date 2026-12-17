@@ -1,0 +1,1483 @@
+# The sky's clouds as values (they decorate the sky and
+# never matter to the flight): which kind of sky a flight
+# has (render/art/clouds.toml), and the images of its clouds.
+# render/clouds.cul puts them on screen. Makes values only: nothing here
+# draws.
+#
+# A cumulus is a body of spheres grown as the heap's bubbles grow
+# (render/cumulus.cul), pictured on a card, an upright image standing where
+# the heap stands, its base on the kind's common base, as the eye sees it:
+# along the line from the eye, from the eye's height over the base. Its
+# texels are squares a degree's TEXELS-th wide seen at its distance, so the
+# dots are the same size everywhere in the sky, but for the heaps nearer
+# than NEAR_TEXEL_M, which keep the texels they have there. The heaps within
+# the far plane stand in the air the wind at their base carries, made a cell
+# of it at a time (CELL_M) from the flight's seed and the cell, so the same
+# flight has the same heaps in the same place (cell_heaps); each is pictured
+# as the eye sees it from where it is (look_card), and pictured again as
+# the eye goes (render/cloud_field.cul). Past the far plane the heaps go on
+# round the eye, on rings, to where the earth's curve takes them under the
+# horizon (FAR_M, RINGS), pictured once with the sky (bake): they stay with
+# the eye as the sky does. Standing in the scene, the cards take the eye's
+# height as the scenery does: the far ones crowd toward the horizon on one
+# base line, and an eye above the base sees them below the horizon, over the
+# ground behind them; the haze is the scene's own.
+#
+# The high sheet is an image wrapped round the eye on a sphere: its columns
+# are azimuth (from grid north, clockwise), its rows elevation (the top row
+# highest), TEXELS of each a degree. What is drawn on it is where the sheet
+# would be seen from near the ground: a sheet `h` up is seen at elevation `e`
+# where it is `h / tan(e)` away, its pattern shrinking toward the horizon,
+# each texel taking it averaged over the stretch it sees, so that it thins
+# away where it grows too fine for a texel (mipmapped), and hazed by the
+# scenery's law (render/sky.cul), integrated from the ground. It stands
+# higher than the flights go, so they see it only from below.
+#
+# Their light is the time of day's the scenery is baked with
+# (render/daytime.cul; `lighting`), on a few pale tones
+# (render/art/clouds.toml): their shade in the sky's light, the brighter the
+# more in the sun's, so the day leaves the tones as they are, and with no
+# sun the sky's alone. A heap's light is the whole heap's
+# (render/cumulus.cul's Shine), the same on its card, its plate and its
+# body, mottled where a texel takes it (render/cumulus.cul's mottled), so
+# its tones shade into each other in blotches of dots, never in stairs or a
+# grid. The dots stay hard: each texel is one
+# colour, point sampled, opaque or empty. The high sheet's are the
+# altocumulus' cloudlets (a cellular texture) or the cirrus' fibres (fine
+# seeds drawn out down the wind), thinned away toward the edges of patches a
+# fractal Perlin noise lays out (a field made once a flight from its seed);
+# where it is thin, its texel takes in the colour of the sky behind it as
+# seen from the ground, the dome's band of that degree (with the glow, toward
+# its azimuth).
+#
+#   let kind = cloudscape.pick(seed)      # a kind's name, by its weight
+#   let sky = cloudscape.bake(kind, seed, daytime.of('day'))  # {high, cards}: the rings'
+#   cloudscape.atlas(sky.cards.map(|c| c.pic))  # the pictures in one image
+#   pngw.image(image)                     # an image ({w, h, px}) as a PNG (render/png.cul)
+#   cloudscape.cell_heaps(c, key, i, j)   # the heaps of the air's cell (i, j)
+#   cloudscape.look_card(heap, c, lt, eddies, look)  # a heap as the eye sees it
+
+import cumulus from './cumulus.cul'
+import geo from '../world/geo.cul'
+import lens from './lens.cul'
+import pal from './palette.cul'
+import sky from './sky.cul'
+import space from './space.cul'
+import units from '../sim/units.cul'
+import counter from '../sim/counter.cul'
+
+let ART = TOML.parse(Dir.embedded('art').read('clouds.toml'))
+let KINDS = ART.kind
+let NAMES = KINDS.map(|k| k.name)
+
+# texels a degree of azimuth and of elevation: a pixel of the frame (9 for
+# its 540 rows over 60 degrees)
+let TEXELS = to_long(Math.round(lens.H / lens.FOV))
+# The texels' size, in metres, of a heap `d` metres out: a degree's
+# TEXELS-th seen from the ground there.
+fn texel_m(d) {
+  d * units.D2R / TEXELS
+}
+
+# the high sheet's columns, and its rows from the zenith down to E0 degrees,
+# below which the haze has taken it
+let COLUMNS = 360 * TEXELS
+let E0 = 0.5
+let ROWS = to_long((90.0 - E0) * TEXELS)
+
+# the sun's light is a little warm: the colour it tints the clouds toward,
+# and how far it tints the whitest of them
+let SUN_TINT = pal.colour(ART.tone.sun.colour)
+let SUN_WARMTH = ART.tone.sun.t
+# a cumulus's tones, from its deepest shade to where the sun lights it whole,
+# each tinted by the sun by how far along it is (the shade, which the sky
+# lights, none), and the light (render/cumulus.cul's `lit`) each after the
+# first begins at, rising: the first takes all below the second's
+let TONE_COUNT = ART.tone.cumulus.size()
+let TONES = range(TONE_COUNT).map(fn (k) {
+  pal.mix(
+    pal.colour(ART.tone.cumulus[k].colour),
+    SUN_TINT,
+    SUN_WARMTH * k / (TONE_COUNT - 1),
+  )
+}).collect()
+let TONE_FROM = ART
+  .tone
+  .cumulus
+  .slice(1, ART.tone.cumulus.size())
+  .map(|t| t.from)
+for k in 1..TONE_FROM.size() {
+  throw "cloudscape: a cumulus tone begins at {TONE_FROM[k]}, below the one before it at {TONE_FROM[k - 1]}" if TONE_FROM[k] <=
+    TONE_FROM[k - 1]
+}
+# the sky's light on a cumulus over its light on the scenery's faces
+# (render/art/clouds.toml's [light] sky)
+let SKY_GAIN = ART.light.sky
+# without the sun, how much less of the sky's light the deepest tone takes
+# than the whitest (render/art/clouds.toml's [light] sky_depth): the sky
+# lights a heap from above, so its top is the brightest and its base the
+# deepest, a heap as round at twilight and night as by day, gently
+let SKY_DEPTH = ART.light.sky_depth
+# without the sun, the sky's light on a heap this many times what it is by
+# day (render/art/clouds.toml's [light] sky_dark), so a heap at twilight
+# and night is as bright as the sky round it, not darker
+let SKY_DARK = ART.light.sky_dark
+# how far toward the sky's glow (render/art/daytime.toml's [[sky]] glow) the
+# side of a heap facing the sun's horizon goes while the sun is down, of
+# the way the glow takes the sky there (render/art/clouds.toml's [light]
+# glow)
+let GLOW_STRENGTH = ART.light.glow
+# the high sheet's white (its shade is the cumulus's deepest)
+let HIGH_LIT = pal.mix(pal.colour(ART.tone.high_lit), SUN_TINT, SUN_WARMTH)
+# the steps a cumulus's tones are hazed in, from none to whole (a step
+# changes a colour by under a byte)
+let HAZE_STEPS = 64
+
+# The clouds' light at time `t` (render/daytime.cul's of): the sun the
+# scenery is baked with, {x, y, z} toward it (east, north, up), its azimuth
+# (degrees clockwise from north) and elevation (radians), and the share of
+# the light that is the sun's (share: its strongest channel, none with the
+# sun under the horizon); the cumulus's tones (TONES, the shade in the sky's
+# light, the brighter the more in the sun's, by its share: with no sun every
+# tone is in the sky's light alone, the deeper the less of it (SKY_DEPTH),
+# the cloud a grey blue near the sky's brightness), the high sheet's white
+# (in the sun's) and shade (the cumulus's deepest); whether the lamps are lit (lamps: the city's light
+# under the heaps); the sky behind them and its horizon, which the haze
+# fades them toward.
+fn lighting(t) {
+  let l = t.light
+  let share = Math.min(Math.max(l.sun[0], l.sun[1], l.sun[2]), 1.0)
+  let tones = TONES.enumerate().map(fn ((k, c)) {
+    let up = k / (TONE_COUNT - 1.0)
+    l.tinted(
+      c,
+      share * up,
+      SKY_GAIN *
+        (1.0 + (SKY_DARK - 1.0) * (1.0 - share)) *
+        (1.0 - SKY_DEPTH * (1.0 - share) * (1.0 - up)),
+    )
+  }).collect()
+  let horizon = sky.horizon(t.sky)
+  # the sky's glow over the sun's horizon, as much as the sun is down
+  let glow = GLOW_STRENGTH * t.sky.glow.t * (1.0 - share)
+  {
+    x: l.x,
+    y: l.y,
+    z: l.z,
+    az: Math.atan2(l.x, l.y) * units.R2D,
+    el: Math.asin(l.z),
+    share,
+    lamps: l.lamps,
+    # the warm light a heap takes besides (Shine's warm, painted): the
+    # glow's toward the sun's horizon while it is down, else the city's from
+    # below
+    warm: glow > 0.0
+      ? {colour: t.sky.glow.colour, strength: glow, glow: true}
+      : {colour: UNDER_COLOUR, strength: UNDER_STRENGTH, glow: false},
+    tones,
+    high_lit: l.tinted(HIGH_LIT, 1.0),
+    high_shade: tones[0],
+    sky: t.sky,
+    horizon,
+    # the tones packed, hazed in HAZE_STEPS steps from none to whole (a step
+    # changes a colour by under a byte)
+    hazed: range(HAZE_STEPS + 1).map(fn (k) {
+      tones.map(|c| fogged(c, k / to_float(HAZE_STEPS), horizon))
+    }).collect(),
+  }
+}
+
+# A heap's edges (render/art/clouds.toml's edge): the facing (0 edge-on to 1
+# head on) its outline is gone at and whole from, and its rim's
+let EDGE = ART.edge
+
+# The rim a heap's card's edge is lit with where the eye looks toward the
+# sun behind it (render/clouds.cul), in the light `l` (render/daytime.cul's
+# of's light, facade.Light): {way (the sun's light's, from it into Scene's
+# axes), rgb (EDGE.rim of the sun's light: none with it down), k (the most
+# of an edge's pixels it takes, EDGE.rim_k)}
+fn rim(l) {
+  let add = |c| to_long(Math.round(Math.clamp(c, 0.0, 1.0) * 255.0 * EDGE.rim))
+  let (r, g, b) = l.sun
+  {
+    way: space.scene(-l.x, -l.y, -l.z),
+    rgb: (add(r), add(g), add(b)),
+    k: EDGE.rim_k,
+  }
+}
+
+# --- the kind ------------------------------------------------------------------
+
+# The kind of sky of a flight with `seed`: a kind's name, drawn by the kinds'
+# weights.
+fn pick(seed) {
+  counter.weighted(counter.draw(seed, 101), KINDS, |k| k.weight).name
+}
+
+# --- grids and noise ----------------------------------------------------------------
+
+# An n x n grid of values `v` (rows first) that wraps at its edges, sampled
+# straight between its texels' centres. n is a power of two, so a texel
+# wraps by a mask.
+class Grid {
+  new(@n, @v) {
+    throw "cloudscape: a grid {@n} texels wide, not a power of two" if @n < 1 ||
+      @n & @n - 1 != 0
+    @mask = @n - 1
+  }
+
+  # the value at (x, y), in texels (any values: it wraps)
+  at(x, y) {
+    let (n, m, v) = (@n, @mask, @v)
+    let (xs, ys) = (x - 0.5, y - 0.5)
+    let (fx, fy) = (Math.floor(xs), Math.floor(ys))
+    let (tx, ty) = (xs - fx, ys - fy)
+    let (x0, x1) = (fx & m, fx + 1 & m)
+    let (r0, r1) = ((fy & m) * n, (fy + 1 & m) * n)
+    let a = v[r0 + x0] + tx * (v[r0 + x1] - v[r0 + x0])
+    let b = v[r1 + x0] + tx * (v[r1 + x1] - v[r1 + x0])
+    a + ty * (b - a)
+  }
+
+  # the grid box-filtered to half its texels each way
+  halved() {
+    let (n, h, v) = (@n, @n / 2, @v)
+    let out = repeat(h * h, 0.0)
+    for j in range(h) {
+      let (r0, r1) = (2 * j * n, (2 * j + 1) * n)
+      for i in range(h) {
+        let (a, b) = (r0 + 2 * i, r1 + 2 * i)
+        out[j * h + i] = 0.25 * (v[a] + v[a + 1] + v[b] + v[b + 1])
+      }
+    }
+    Grid(h, out)
+  }
+}
+
+# the most samples a footprint is averaged from along its long side
+let ANISO = 4
+
+# A Grid and its levels, each box-filtered to half the last's texels each
+# way, down to one texel, its mean (Williams, "Pyramidal Parametrics",
+# 1983). A texel of the screen sees a stretch of the grid, its footprint,
+# which is averaged as GPUs filter a texture seen aslant (anisotropic
+# filtering): from as many samples along its long side as it is longer than
+# its short side (rounded, ANISO at most; a side under a texel counts as one,
+# which a sample spans), at the level whose texels are as wide as the long
+# side's share each, straight between the two levels round (trilinear).
+# Where the pattern is finer than a screen texel it thins away to its mean
+# instead of breaking into dots, and where a texel's footprint lies along a
+# fine line the line stays.
+class Mip {
+  new(grid) {
+    @levels = [grid]
+    while @levels[-1].n > 1 {
+      @levels.push(@levels[-1].halved())
+    }
+    # the most of each level: no coarser level holds more (each texel is a
+    # mean of the finer's), so a footprint at a level averages no more
+    @tops = @levels.map(|g| g.v.max())
+  }
+
+  # How a footprint `long` by `short` texels (of level 0's) is sampled: a
+  # Foot.
+  footprint(long, short) {
+    throw "cloudscape: a footprint {long} by {short} texels, its long side the shorter" if long <
+      short
+    let n = Math.clamp(Math.round(long / Math.max(short, 1.0)), 1, ANISO)
+    let lod = Math.clamp(
+      Math.log(Math.max(long / n, 1.0)) / Math.log(2.0),
+      0.0,
+      @levels.size() - 1.0,
+    )
+    let l0 = to_long(lod)
+    Foot(
+      n,
+      @levels[l0],
+      @levels[Math.min(l0 + 1, @levels.size() - 1)],
+      1.0 / (1 << l0),
+      lod - l0,
+      @tops[l0],
+    )
+  }
+
+  # The most any footprint whose short side is `short` texels or more can
+  # average: the top of the finest level such a footprint reads. Its long
+  # side's share (long over n, n rounded half to even) is never under three
+  # quarters of the short side (1.5 rounding to 2), or of a texel; two thirds
+  # keeps clear of that edge in floating point.
+  most(short) {
+    let lod = Math.log(Math.max(short * 2.0 / 3.0, 1.0)) / Math.log(2.0)
+    @tops[Math.min(to_long(lod), @levels.size() - 1)]
+  }
+}
+
+# A footprint's sampling (Mip's footprint): `n` samples along its long
+# side, each straight between the levels `fine` and `coarse` (`t` of the way
+# to the coarse; the coarse's texels twice the fine's), the fine's texels
+# `k` of level 0's; and the most it can average, `top`.
+class Foot {
+  new(@n, @fine, @coarse, @k, @t, @top) {}
+
+  # The mean over the footprint at (x, y) whose long side is (sx, sy), in
+  # level 0's texels.
+  over(x, y, sx, sy) {
+    let (n, k, t, fine, coarse) = (@n, @k, @t, @fine, @coarse)
+    # (most of the sky: a footprint within a texel, one sample)
+    return fine.at(x * k, y * k) if n == 1 && t == 0.0
+    # from one end of the long side to the other, a sample in the middle of
+    # each n-th of it, in the fine level's texels
+    let dx = sx * k / n
+    let dy = sy * k / n
+    mut px = (x - 0.5 * sx) * k + 0.5 * dx
+    mut py = (y - 0.5 * sy) * k + 0.5 * dy
+    mut a = 0.0
+    mut b = 0.0
+    for _ in range(n) {
+      a += fine.at(px, py)
+      # (most footprints are a level's own: the coarse goes unread)
+      b += t == 0.0 ? 0.0 : coarse.at(px * 0.5, py * 0.5)
+      px += dx
+      py += dy
+    }
+    (a + t * (b - a)) / n
+  }
+}
+
+# the noise field: N x N texels, OCTAVES of gradient noise from CELLS
+# lattice cells across it, each octave twice the cells and half the
+# amplitude
+let N = 256
+let CELLS = 4
+let OCTAVES = 5
+
+fn fade(t) {
+  t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+# A periodic fractal Perlin field from `key`: a Grid of N x N values, spread
+# evenly over 0 to 1 (each value its rank among them), so that a share `q` of
+# the field lies below `q`, and a value drawn from it between two ends falls
+# anywhere between them. It wraps without a seam: its lattices do.
+fn fractal(key) {
+  let v = repeat(N * N, 0.0)
+  mut amp = 1.0
+  for o in range(OCTAVES) {
+    let p = CELLS << o
+    # a unit gradient at each lattice point
+    let angles = range(p * p)
+      .map(|i| counter.uniform(key + o, i) * 2.0 * Math.pi)
+      .collect()
+    let gx = angles.map(Math.cos)
+    let gy = angles.map(Math.sin)
+    # a texel's cell, the next one round, its place in the cell and the
+    # fade there: the same along both axes, worked out once
+    let s = to_float(p) / N
+    let c0s = range(N).map(|x| to_long((x + 0.5) * s)).collect()
+    let c1s = c0s.map(|c| (c + 1) % p)
+    let ts = range(N).map(|x| (x + 0.5) * s - c0s[x]).collect()
+    let ws = ts.map(fade)
+    for y in range(N) {
+      let (j0, j1, ty, wy) = (c0s[y], c1s[y], ts[y], ws[y])
+      for x in range(N) {
+        let (i0, i1, tx) = (c0s[x], c1s[x], ts[x])
+        let a = j0 * p + i0
+        let b = j0 * p + i1
+        let c = j1 * p + i0
+        let d = j1 * p + i1
+        let n00 = gx[a] * tx + gy[a] * ty
+        let n10 = gx[b] * (tx - 1.0) + gy[b] * ty
+        let n01 = gx[c] * tx + gy[c] * (ty - 1.0)
+        let n11 = gx[d] * (tx - 1.0) + gy[d] * (ty - 1.0)
+        let wx = ws[x]
+        let lo = n00 + wx * (n10 - n00)
+        let hi = n01 + wx * (n11 - n01)
+        v[y * N + x] += amp * (lo + wy * (hi - lo))
+      }
+    }
+    amp *= 0.5
+  }
+  # each value its rank: the sum of the octaves gathers round its middle
+  let order = range(N * N).collect().sorted_by(|i| v[i])
+  let even = repeat(N * N, 0.0)
+  for r in range(N * N) {
+    even[order[r]] = (r + 0.5) / (N * N)
+  }
+  Grid(N, even)
+}
+
+# --- colour -----------------------------------------------------------------------
+
+fn smooth(e0, e1, x) {
+  let t = Math.clamp((x - e0) / (e1 - e0), 0.0, 1.0)
+  t * t * (3.0 - 2.0 * t)
+}
+
+# The share of a colour the haze takes on the line from the eye (near the
+# ground) to a point `h` metres up, `l` metres away: render/sky.cul's height
+# fog integrated along the line, as Scene does it for the scenery.
+fn haze(l, h) {
+  let f = 1.0 / sky.HAZE_SCALE_HEIGHT_M
+  let mean = h * f < 1e-6 ? 1.0 : (1.0 - Math.exp(-f * h)) / (f * h)
+  1.0 - Math.exp(-l / sky.HAZE_VISIBILITY_M * mean)
+}
+
+fn packed((r, g, b)) {
+  r << 24 | g << 16 | b << 8 | 255
+}
+
+# The colour `c` hazed a share `a` of the way to the horizon's `horizon`,
+# packed.
+fn fogged(c, a, horizon) {
+  packed(pal.mix(c, horizon, a))
+}
+
+# A colour in linear light, (r, g, b) each 0 to 1
+fn linear(c) {
+  (pal.to_linear(c[0]), pal.to_linear(c[1]), pal.to_linear(c[2]))
+}
+
+# The colour a share `f` of the way from `lo` to `hi`, hazed a share `a` of
+# the way to `horizon`, packed: all three in linear light (linear), as a row
+# of the high sheet blends the two rings of the dome either side of it.
+fn blend_fogged(lo, hi, f, a, horizon) {
+  let ch = |i| {
+    let v = lo[i] + (hi[i] - lo[i]) * f
+    pal.from_linear(v + (horizon[i] - v) * a)
+  }
+  ch(0) << 24 | ch(1) << 16 | ch(2) << 8 | 255
+}
+
+# --- cumulus ------------------------------------------------------------------------
+
+# The heaps within FAR_M of the eye stand in the air where they are; past
+# it, out to where the earth's curve takes a heap's base down to sea level,
+# they stand on rings at FAR_M round the eye, each the size it would be seen
+# at where it is (shrunk by FAR_M over its distance), so they go on to the
+# horizon and sink into it as the earth curves away (the widest heap at FAR_M
+# stays within the far plane, below). A heap's height as seen from the eye
+# depends on the eye's height and its distance, so each of RINGS rings holds
+# the heaps of a band of distance and rises and falls with the eye by its
+# own share (its `rise`, render/clouds.cul), the bands even in the inverse of
+# the distance: an eye 3 km up sees a heap a pixel at most from where it
+# would be. The air past the ring, which the eye does not see through, hazes
+# a far heap's tones.
+let FAR_M = 0.95 * lens.FAR
+let RINGS = 8
+# the earth's radius, curved the more by the air's standard refraction (the
+# light bends a seventh as much as the earth: 7/6 of the radius), and how far
+# its curve takes a point `d` metres out below the eye's level
+let EARTH_M = geo.A * 7.0 / 6.0
+fn sink(d) {
+  d * d / (2.0 * EARTH_M)
+}
+# how far out a base `base` metres up goes down to sea level
+fn horizon_m(base) {
+  Math.sqrt(2.0 * EARTH_M * base)
+}
+# The ring of a heap `d` metres out on a base `base` up (-1 within FAR_M), and
+# the share of the eye's height the ring rises by: 1 less FAR_M over the
+# distance in the middle of its band, the bands even in the inverse of the
+# distance from FAR_M to the horizon.
+fn ring_of(d, base) {
+  return (-1, 0.0) if d <= FAR_M
+  let (a, b) = (1.0 / FAR_M, 1.0 / horizon_m(base))
+  let k = Math.clamp(
+    to_long(Math.floor((1.0 / d - a) / (b - a) * RINGS)),
+    0,
+    RINGS - 1,
+  )
+  (k, 1.0 - FAR_M * (a + (b - a) * (k + 0.5) / RINGS))
+}
+
+# A heap nearer than this keeps the texels it has here: a texel a degree's
+# TEXELS-th seen this far out, a few pixels on screen as the eye comes under
+# the heap. Its picture costs as its texels do: finer, the heap's picture at
+# a kilometre or two would be millions of texels, seconds to make.
+let NEAR_TEXEL_M = 6000.0
+
+# The texels' size, metres, of a heap `d` metres out (texel_m, no finer than
+# at NEAR_TEXEL_M)
+fn look_texel_m(d) {
+  texel_m(Math.max(d, NEAR_TEXEL_M))
+}
+
+# Every kind's widest, tallest heap at FAR_M, with three texels round its
+# picture (cumulus.picture keeps up to two and a half), stays inside the far
+# plane, which is the eye's: seen from sea level, and from as high as the
+# flights go, under the lowest high sheet. A farther heap stands there
+# shrunk, its texels the same size: texel_m(d) FAR_M / d.
+let FAR_TEXEL = texel_m(FAR_M)
+let EYE_MAX_M = KINDS.filter(|k| k.has('high')).map(|k| k.high.height_m).min()
+for k in KINDS.filter(|k| k.has('cumulus')) {
+  let c = k.cumulus
+  let (side, up) = cumulus.extent(c.width_m[1], c.width_m[1] * c.depth[1])
+  let x = side + 3.0 * FAR_TEXEL
+  let y = Math.max(c.base_m + up + 3.0 * FAR_TEXEL, EYE_MAX_M - c.base_m)
+  let corner = Math.sqrt(FAR_M * FAR_M + x * x + y * y)
+  throw "cloudscape: {k.name}'s widest heap reaches {corner:.0f} m, past the far plane at {lens.FAR:.0f} m" if corner >
+    lens.FAR
+}
+
+# The index in TONES of the tone a texel lit `light` takes: the last whose
+# light it has reached.
+fn tone_of(light) {
+  mut t = 0
+  while t < TONE_FROM.size() && light >= TONE_FROM[t] {
+    t += 1
+  }
+  t
+}
+
+# At night the city's light warms a heap from below (render/art/clouds.toml's
+# [light] under): how far the warmest of its tones is mixed toward its
+# colour; and in how many steps either warm light is
+let UNDER_COLOUR = pal.colour(ART.light.under.colour)
+let UNDER_STRENGTH = ART.light.under.strength
+let WARM_STEPS = ART.light.warm_steps
+
+# The share of the city's light under the heap `cu` (its `under`, 0 to 1:
+# how lit the ground under it is, none if it has none) its lowest surfaces
+# take in the light `lt` (lighting): none with the lamps off
+fn under_of(cu, lt) {
+  lt.lamps ? Math.clamp(cu.get('under', 0.0), 0.0, 1.0) : 0.0
+}
+
+# The tones a heap is drawn in, in the light `lt` (lighting), hazed a share
+# `haze`, and, if it `warms` (Shine's), warmed toward the time's warm light
+# (lighting's warm) in steps: [packed tones for each step of the warm light
+# from none (tones_hazed's), one if none]
+fn tone_sets(lt, haze, warms) {
+  let none = tones_hazed(haze, lt)
+  return [none] unless warms
+  let w = lt.warm
+  [none] + range(1, WARM_STEPS + 1).map(fn (k) {
+    let s = w.strength * k / WARM_STEPS
+    lt.tones.map(|c| fogged(pal.mix(c, w.colour, s), haze, lt.horizon))
+  }).collect()
+}
+
+# The packed colour of a texel lit `light` (mottled) and warmed `warm` (0 to
+# 1, mottled, or nil for none) in the tone sets `sets` (tone_sets'): its
+# tone (tone_of), in the set of the nearest step of the warm light
+# (lighting's warm)
+fn painted(light, warm, sets) {
+  let tones = warm == nil || sets.size() == 1
+    ? sets[0]
+    : sets[Math.clamp(Math.round(warm * (sets.size() - 1)), 0, sets.size() - 1)]
+  tones[tone_of(light)]
+}
+
+# The heaps of `c` (a kind's `cumulus`) a square metre: widths are drawn
+# evenly on a log scale (many small heaps, few large), and a heap `w` wide
+# shades a disc a quarter of w squared pi, so that they shade the share
+# `cover` of the ground. (log of the widths' ratio, mean square width, heaps
+# a square metre)
+fn spread(c) {
+  let (w0, w1) = (c.width_m[0], c.width_m[1])
+  let lr = Math.log(w1 / w0)
+  let mean_w2 = (w1 * w1 - w0 * w0) / (2.0 * lr)
+  (lr, 4.0 * c.cover / (Math.pi * mean_w2))
+}
+
+# A heap of `c` drawn from `u` (the m-th uniform value of its stream: 0 its
+# width, 1 its depth): {w, h}
+fn sized(c, lr, u) {
+  let w = c.width_m[0] * Math.exp(u(0) * lr)
+  let depth = c.depth[0] + u(1) * (c.depth[1] - c.depth[0])
+  {w, h: w * depth}
+}
+
+# The heaps of `c` (a kind's `cumulus`) past the far plane, out to the
+# horizon, round the eye: {az (degrees), d, w, h (metres), key (its own
+# stream)}.
+fn far_heaps(c, key) {
+  let (near, far) = (FAR_M, horizon_m(c.base_m))
+  let (lr, density) = spread(c)
+  let count = to_long(density * Math.pi * (far * far - near * near))
+  range(count).map(fn (i) {
+    let n = i * 8
+    let u = |m| counter.uniform(key, n + m)
+    let d = Math.sqrt(near * near + u(0) * (far * far - near * near))
+    {
+      az: u(3) * 360.0,
+      d,
+      key: counter.draw(key, n + 4),
+      ...sized(c, lr, |m| u(m + 1)),
+    }
+  }).collect()
+}
+
+# The air's cells, CELL_M square, the heaps are made a cell at a time in: a
+# few of the widest across, so the heaps the eye wants come and go by the
+# few, and enough heaps in each that a cell is no single heap's.
+let CELL_M = 4000.0
+
+# The cell (i, j) of the air the point (x, y) is in (cell_heaps')
+fn cell_of(x, y) {
+  (to_long(Math.floor(x / CELL_M)), to_long(Math.floor(y / CELL_M)))
+}
+
+# The heaps of `c` (a kind's `cumulus`) whose middles lie in the air's cell
+# (i, j), the square from (i, j) CELL_M on (x east, y north, metres in the
+# air the wind carries), drawn from the stream `key` and the cell's place:
+# [{id ("i:j:n"), x, y, w, h, key}]. As many as `cover` asks for on average,
+# whatever the cell.
+fn cell_heaps(c, key, i, j) {
+  let (lr, density) = spread(c)
+  let own = counter.draw(counter.draw(key, i), j)
+  let mean = density * CELL_M * CELL_M
+  let count = to_long(Math.floor(mean + counter.uniform(own, 0)))
+  range(count).map(fn (n) {
+    let u = |m| counter.uniform(own, 1 + n * 8 + m)
+    {
+      id: "{i}:{j}:{n}",
+      x: (i + u(0)) * CELL_M,
+      y: (j + u(1)) * CELL_M,
+      key: counter.draw(own, 1 + n * 8 + 4),
+      ...sized(c, lr, |m| u(m + 2)),
+    }
+  }).collect()
+}
+
+# The light of the heap `cu` (and its `under`: under_of) grown in texels of
+# `s` metres, in the light `lt` (lighting), in the axes of an eye that sees
+# it along azimuth `az` (degrees clockwise from grid north; 0, the air's: x
+# east, y up, z south): render/cumulus.cul's Shine, the sun turned with the
+# heap, so its card from any side and its body are lit alike
+fn shine_of(cu, lt, s, az) {
+  let rel = (lt.az - az) * units.D2R
+  let ce = Math.cos(lt.el)
+  let sun = (ce * Math.sin(rel), Math.sin(lt.el), -ce * Math.cos(rel))
+  cumulus.Shine(
+    cumulus.turned(cumulus.shape(cu, s), az),
+    sun,
+    lt.share,
+    # (one warm light a time: while the glow is up, its alone)
+    lt.warm.glow ? 0.0 : under_of(cu, lt),
+    lt.warm.glow,
+    az:,
+  )
+}
+
+# The heap `cu` ({w, h, key, and its `under`: under_of}) of `c` (a kind's
+# `cumulus`), grown in texels of `s` metres and pictured on an upright card
+# from `pitch` radians above its base (negative: from below), seen along
+# azimuth `az` (degrees clockwise from grid north), lit by the light `lt`
+# (lighting) as its body is (render/cumulus.cul's Shine), its tones hazed a
+# share `haze` (tones_hazed), each texel's light mottled (painted), the
+# turbulence under its base read from `eddies` (fractal: render/cumulus.cul's
+# base): {w, h (texels), lo (metres from the base to its foot), px (rows from
+# the top, packed colours, 0 for no cloud, each's alpha its facing: faced)}.
+fn picture_of(cu, c, lt, eddies, s, az, pitch, haze) {
+  # the heap in the eye's axes: right as it sees it, up, toward it
+  let air = cumulus.spheres(cu, s)
+  let body = cumulus.turned(air, az)
+  let shine = shine_of(cu, lt, s, az)
+  let base = cumulus.base(cu, air, s, eddies, az)
+  let sets = tone_sets(lt, haze, shine.warms)
+  let pic = cumulus.picture(body, s, pitch, shine, base)
+  let w = pic.w
+  let px = range(pic.light.size()).map(fn (k) {
+    let l = pic.light[k]
+    l == nil
+      ? 0
+      : faced(
+        painted(l, pic.warm == nil ? nil : pic.warm[k], sets),
+        pic.facing[k],
+      )
+  }).collect()
+  {w, h: pic.h, lo: pic.lo, px}
+}
+
+# The packed colour `px` whose alpha is the facing `c` (0 to 1,
+# render/cumulus.cul's picture's) of what it shows: the materials of cards
+# read it so (render/clouds.cul's material), a texel of cloud at 1 or more
+# however edge-on, 0 left for none.
+fn faced(px, c) {
+  px & ~255 | Math.clamp(to_long(Math.round(c * 255.0)), 1, 255)
+}
+
+# A heap past the far plane's card: the heap `cu` of `c` (a kind's `cumulus`,
+# far_heaps') pictured on an upright card where it stands, `cu.d` metres out
+# at azimuth `cu.az` on the base `c.base_m` up, seen level (from as high as
+# the flights go, a heap past the far plane is seen within a few degrees of
+# its level), lit by the sun the scenery is baked with. Its texels are
+# squares of `s` metres (texel_m), so the dots are the size they are
+# everywhere in the sky. It stands on its ring, shrunk, its tones hazed by
+# the air past the ring. {az, d, base, s, pic (picture_of's), ring, place:
+# {d (metres out), scale (its size on screen, a share of its own), foot (its
+# base's height over the node it stands on), rise (the share of the eye's
+# height its node rises by)}, haze}. `lt` is the light (lighting); `eddies`
+# the turbulence under the bases (fractal: render/cumulus.cul's base).
+fn card(cu, c, lt, eddies) {
+  let s = texel_m(cu.d)
+  let (ring, rise) = ring_of(cu.d, c.base_m)
+  throw "cloudscape: a heap {cu.d:.0f} m out, within the far plane: a card is a ring's" if ring <
+    0
+  let scale = FAR_M / cu.d
+  # the haze on the line to where the heap is that the line to where it
+  # stands, which Scene hazes, leaves
+  let haze = 1.0 -
+    (1.0 - haze(cu.d, c.base_m)) / (1.0 - haze(FAR_M, c.base_m * scale))
+  {
+    az: cu.az,
+    d: cu.d,
+    base: c.base_m,
+    s,
+    pic: picture_of(cu, c, lt, eddies, s, cu.az, 0.0, haze),
+    ring,
+    place: {d: FAR_M, scale, foot: (c.base_m - sink(cu.d)) * scale, rise},
+    haze,
+  }
+}
+
+# How the eye sees a heap at (x, y) of `c` (a kind's `cumulus`) from (ex, ey,
+# ez) (metres: east, north in the same frame, and up): {d (metres out), az
+# (degrees clockwise from grid north), pitch (radians above its base, which
+# the earth's curve takes down by `sink`), base (that base's height)}. The
+# pitch stops short of straight up or down, where an upright card shows
+# nothing.
+let PITCH_MOST = 60.0 * units.D2R
+fn look_at(c, x, y, ex, ey, ez) {
+  let (dx, dy) = (x - ex, y - ey)
+  let d = Math.max(Math.sqrt(dx * dx + dy * dy), 1.0)
+  let base = c.base_m - sink(d)
+  {
+    d,
+    az: Math.atan2(dx, dy) * units.R2D,
+    pitch: Math.clamp(Math.atan2(ez - base, d), -PITCH_MOST, PITCH_MOST),
+    base,
+  }
+}
+
+# A heap within the far plane as the eye sees it: `cu` ({w, h, key}) of `c` (a
+# kind's `cumulus`) pictured as `look` (look_at) has it, in texels of
+# look_texel_m, lit by `lt` (lighting), its base's eddies read from `eddies`:
+# picture_of's {w, h, lo, px}, and its texels' size `s`.
+fn look_card(cu, c, lt, eddies, look) {
+  let s = look_texel_m(look.d)
+  {...picture_of(cu, c, lt, eddies, s, look.az, look.pitch, 0.0), s}
+}
+
+# a plate's mesh is a grid of squares this wide, metres, or a texel
+let PLATE_SQUARE_M = 20.0
+# the light inside a heap, lit through it from every side: the tone of
+# its shaded base's (render/cumulus.cul's lit)
+let INSIDE_LIGHT = 0.4
+
+# The base of the heap `cu` (and its `under`: under_of) of `c` (a kind's
+# `cumulus`) where its spheres are cut by it (render/cumulus.cul's plate),
+# in the texels of a heap near the eye, lit by `lt`, its texels' light
+# mottled (painted), its eddies read from `eddies`, and what is needed to
+# put it where it is and weigh an eye under it or in it: {w, h, px (rows
+# from the north, packed colours, 0 for no cloud), mesh ({positions, uvs,
+# indices}, packed, about the heap's middle at its 0, the squares with
+# cloud, facing down), shine (its light, render/cumulus.cul's Shine, in the
+# air's axes), sets (the tones it is drawn in, tone_sets'), and
+# plate_map's: x0, z0 (the texel (0, 0)'s
+# corner), s; g (texels a square of its mesh), nx, nz (the mesh's corners
+# each way), heights (its base's, cumulus.base_at's, at each corner, metres
+# up from the heap's 0, rows from the north), top (the most its base
+# rises), body (its spheres in its texels, but those wholly within another:
+# cumulus.seen, drawn as its body by render/cloud_body.cul)}.
+fn plate_of(cu, lt, eddies) {
+  let s = look_texel_m(0.0)
+  # its light in the air's axes (x east, y up, z south)
+  let shine = shine_of(cu, lt, s, 0.0)
+  let under = shine.under
+  let p = cumulus.plate(cu, s, shine, eddies)
+  let sets = tone_sets(lt, 0.0, shine.warms)
+  # (the base faces straight down: all of the city's light under it, none
+  # of the glow round the horizon)
+  let warm = shine.warms ? under : nil
+  let px = p.light.map(|l| l == nil ? 0 : painted(l, warm, sets))
+  let g = Math.max(1, to_long(Math.round(PLATE_SQUARE_M / s)))
+  let nx = to_long(Math.ceil(p.w / g)) + 1
+  let nz = to_long(Math.ceil(p.h / g)) + 1
+  # each corner's height: the base's, read on its table's edge where the
+  # corner is past it (base_at's top there would lean the squares round it)
+  let tb = p.base.table
+  # (its last corners' far sides off it)
+  let edge = |o, n| o + (n - 1 - 1e-6) * tb.cell
+  let (x1, z1) = (edge(tb.x0, tb.nx), edge(tb.z0, tb.nz))
+  let heights = range(nx * nz).map(fn (v) {
+    let (x, z) = (p.x0 + (v % nx) * g * s, p.z0 + (v / nx) * g * s)
+    cumulus.base_at(p.base, Math.clamp(x, tb.x0, x1), Math.clamp(z, tb.z0, z1))
+  }).collect()
+  let (pos, uv, idx) = ([], [], [])
+  for v in range(nx * nz) {
+    # (past the image's last texel, which has no cloud, its edge read on)
+    let (ci, ck) = ((v % nx) * g, (v / nx) * g)
+    pos.extend([p.x0 + ci * s, heights[v], p.z0 + ck * s])
+    uv.extend([ci / to_float(p.w), ck / to_float(p.h)])
+  }
+  for q in range((nx - 1) * (nz - 1)) {
+    let (qi, qk) = (q % (nx - 1), q / (nx - 1))
+    let any = range(qi * g, Math.min(p.w, (qi + 1) * g)).any(fn (i) {
+      range(qk * g, Math.min(p.h, (qk + 1) * g)).any(|k| px[i + p.w * k] != 0)
+    })
+    # its corners north-west, north-east, south-east, south-west, wound to
+    # face down
+    let nw = qi + nx * qk
+    idx.extend([nw, nw + 1, nw + 1 + nx, nw, nw + 1 + nx, nw + nx]) if any
+  }
+  {
+    w: p.w,
+    h: p.h,
+    px,
+    mesh: {
+      positions: String.pack('f32', pos),
+      uvs: String.pack('f32', uv),
+      indices: String.pack('u16', idx),
+    },
+    x0: p.x0,
+    z0: p.z0,
+    s,
+    g,
+    nx,
+    nz,
+    heights,
+    top: p.base.top,
+    body: p.body,
+    shine,
+    sets,
+  }
+}
+
+# What of the plate `p` (plate_of's) is kept to weigh an eye in it
+# (plate_height, plate_depth), its image and mesh once on screen let go
+fn plate_map(p) {
+  {
+    x0: p.x0,
+    z0: p.z0,
+    s: p.s,
+    g: p.g,
+    nx: p.nx,
+    nz: p.nz,
+    heights: p.heights,
+    top: p.top,
+    body: p.body,
+  }
+}
+
+# The square of the plate `p`'s mesh (x, z) is in, metres east and south of
+# its heap's middle: (i, k) from the north-west, and where in it (0 to 1
+# each way)
+fn square_of(p, x, z) {
+  let gs = p.g * p.s
+  let (u, w) = ((x - p.x0) / gs, (z - p.z0) / gs)
+  let (i, k) = (to_long(Math.floor(u)), to_long(Math.floor(w)))
+  (i, k, u - i, w - k)
+}
+
+# Where the heap of the plate `p` (plate_of's or plate_map's) begins over
+# (x, z), metres east and south of its middle, metres up from its 0: its
+# base (cumulus.base_at's) as its mesh lies on it, between the corners
+# round the place; off its mesh, the most its base rises (as base_at off its
+# table), so what of it is over that is in it, and what is under is not. A
+# surface with no step, so its body is cut where its plate lies.
+fn plate_height(p, x, z) {
+  let (i, k, fu, fw) = square_of(p, x, z)
+  return p.top if i < 0 || k < 0 || i >= p.nx - 1 || k >= p.nz - 1
+  let a = i + p.nx * k
+  let (b, n) = (p.heights, p.nx)
+  let low = b[a] + (b[a + 1] - b[a]) * fu
+  let high = b[a + n] + (b[a + n + 1] - b[a + n]) * fu
+  low + (high - low) * fw
+}
+
+# How deep the eye at (x, y, z) (the heap's axes: east, up from its 0,
+# south) is in the heap of the plate `p` (plate_of's or plate_map's): its
+# body over its underside (cumulus.depth)
+fn plate_depth(p, (x, y, z)) {
+  cumulus.depth(p.body, |px, pz| plate_height(p, px, pz), (x, y, z))
+}
+
+# How far an eye in a heap sees, metres: a cumulus's inside is a fog this
+# thick (what is this far through it keeps 1/20 of its contrast)
+let INSIDE_SEEN_M = 30.0
+
+# The share of the picture an eye `deep` metres in a heap (cumulus.depth's)
+# sees white: the light that comes through its shortest way out, as through
+# fog (Beer-Lambert), the rest the cloud's
+fn whiteness(deep) {
+  1.0 - Math.exp(-3.0 * Math.max(deep, 0.0) / INSIDE_SEEN_M)
+}
+
+# The colour (r, g, b) an eye in a heap sees, in the light `lt` (lighting)
+fn inside_colour(lt) {
+  lt.tones[tone_of(INSIDE_LIGHT)]
+}
+
+# The packed tones of a heap in the light `lt` (lighting) hazed a share
+# `haze`: the step nearest it.
+fn tones_hazed(haze, lt) {
+  lt.hazed[to_long(Math.round(haze * HAZE_STEPS))]
+}
+
+# --- the atlas -----------------------------------------------------------------------
+
+# the atlas's widest, in texels, and the empty texels round each card, so a
+# texel sampled at a card's edge is never its neighbour's
+let ATLAS_W = 4096
+let GUTTER = 1
+
+# The cards packed into one image, tallest first along shelves, as wide as
+# the widest card or the square of their texels, a power of two, ATLAS_W at
+# most, and no taller: {w, h, px (rows from the top), at: [(x, y) of each
+# card's top left]}.
+fn atlas(cs) {
+  let widest = cs.empty() ? 1 : cs.map(|c| c.w + 2 * GUTTER).max()
+  throw "cloudscape: a card {widest - 2 * GUTTER} texels wide, the atlas {ATLAS_W}" if widest >
+    ATLAS_W
+  let area = cs.map(|c| (c.w + GUTTER) * (c.h + GUTTER)).sum()
+  mut w = 64
+  while w < ATLAS_W && (w < widest || w * w < area) {
+    w *= 2
+  }
+  let order = range(cs.size()).collect().sorted_by(|i| -cs[i].h)
+  let at = repeat(cs.size(), (0, 0))
+  mut (x, y, shelf) = (GUTTER, GUTTER, 0)
+  for i in order {
+    let c = cs[i]
+    if x + c.w + GUTTER > w {
+      (x, y, shelf) = (GUTTER, y + shelf + GUTTER, 0)
+    }
+    at[i] = (x, y)
+    x += c.w + GUTTER
+    shelf = Math.max(shelf, c.h)
+  }
+  let h = y + shelf + GUTTER
+  # (a texture's side: the atlas no taller than wide at its widest)
+  throw "cloudscape: an atlas {h} texels tall, at most {ATLAS_W}" if h > ATLAS_W
+  let px = repeat(w * h, 0)
+  for i in range(cs.size()) {
+    let (c, (ax, ay)) = (cs[i], at[i])
+    for j in range(c.h) {
+      let row = (ay + j) * w + ax
+      for k in range(c.w) {
+        px[row + k] = c.px[j * c.w + k]
+      }
+    }
+  }
+  {w, h, px, at}
+}
+
+# a mesh's vertices at most (Scene's 16-bit index buffer)
+let MAX_VERTICES = 65535
+
+# One card's quad pushed on `positions` and `uvs`: upright at (x, z) (Scene's
+# axes, about its mesh's origin), facing the eye along azimuth `az` degrees
+# (clockwise from grid north; Scene's z is south), `half` metres either
+# side, from `foot` up to `top` metres; its picture the w x h texels whose
+# top left is `at` in an atlas aw x ah. Corners top left, top right,
+# bottom right, bottom left.
+fn card_quad(
+  positions,
+  uvs,
+  (x, z),
+  az,
+  half,
+  foot,
+  top,
+  (ax, ay),
+  (w, h),
+  (aw, ah),
+) {
+  # right along the card
+  let r = az * units.D2R
+  let (rx, rz) = (Math.cos(r), Math.sin(r))
+  positions.extend([
+    x - rx * half,
+    top,
+    z - rz * half,
+    x + rx * half,
+    top,
+    z + rz * half,
+    x + rx * half,
+    foot,
+    z + rz * half,
+    x - rx * half,
+    foot,
+    z - rz * half,
+  ])
+  let (u0, u1) = (ax / aw, (ax + w) / aw)
+  let (v0, v1) = (ay / ah, (ay + h) / ah)
+  uvs.extend([u0, v0, u1, v0, u1, v1, u0, v1])
+}
+
+# The triangles of `n` quads card_quad pushed, two each; past one mesh's
+# MAX_VERTICES, an error
+fn card_indices(n) {
+  throw "clouds: {n} cards, a mesh holds {MAX_VERTICES / 4}" if n * 4 >
+    MAX_VERTICES
+  range(n)
+    .flat_map(|k| [4 * k, 4 * k + 1, 4 * k + 2, 4 * k, 4 * k + 2, 4 * k + 3])
+    .collect()
+}
+
+# --- the high sheet ------------------------------------------------------------------
+
+# A sheet's pattern is baked once over a period of it, SHEET x SHEET texels:
+# the form's density, 0 to 1, from the noise field sampled at whole multiples
+# of its own period, so the pattern wraps too.
+let SHEET = 256
+# a period of the pattern across the wind, in the sheet's elements (cell_m)
+let PERIOD = 16
+# the sheet fades in over these degrees above E0
+let HIGH_FADE = 5.0
+# the patches' cover is looked up once a stretch of a row about a texel of
+# the field long, and every BLOCK columns at least (see bake_high); it goes
+# from none to whole over this much of the field's values (uniform, 0 to 1)
+# on either side of the patches' edge: a wide edge, over which the pattern
+# thins away (cover_remap)
+let BLOCK = 4
+let COVER_EDGE = 0.3
+# the share of white over the sky behind in the sheet's tones, from its
+# thinnest to where it is whole: it is thin cloud, the sky's colour through
+# it even where it is whole
+let VEILS = [0.15, 0.3, 0.45, 0.7]
+# a step of a form's ladder (from the densest down) that is a cloudlet's
+# body: the whole veil where the sun lights it, its shade where it does not
+let BODY = -1
+# no step of a ladder
+let NO_TONE = -2
+# the least share of the way to its colour the sun's glow tints a row of the
+# sheet by, under the sun, for the row to take its colour round the eye: less
+# changes no byte
+let GLOW_LEAST = 1.0 / 512.0
+
+# The index `(x, y)` stands at in a wrapping n x n grid of texels, rows first.
+fn wrapped(x, y, n) {
+  Math.wrap(to_long(Math.floor(y)), n) * n +
+    Math.wrap(to_long(Math.floor(x)), n)
+}
+
+# The pattern's density `v` (0 to 1) where the patches' cover is `c` (0 to
+# 1): what of it stands above a floor that rises as the cover falls, spread
+# again over 0 to 1 (Schneider's coverage remap, "The Real-Time Volumetric
+# Cloudscapes of Horizon Zero Dawn", 2015). Where the cover is whole the
+# pattern shows whole; toward a patch's edge only its densest stays, and
+# none at the edge itself.
+fn cover_remap(v, c) {
+  c <= 0.0 ? 0.0 : Math.clamp((v - (1.0 - c)) / c, 0.0, 1.0)
+}
+
+# altocumulus: cells a period along the wind and across it (a cell 1.3
+# times as long along the wind as across: its cloudlet a little longer
+# that way), how far the noise pushes the
+# lattice, in cells, and each cell's cloudlet (Worley's cellular texture, no
+# two alike): its middle somewhere in the middle of the cell, its radius,
+# and its height, the densest it is (from and to; the thinner ones go first
+# toward a patch's edge)
+let LATTICE = (12, 16)
+let PUSH = 0.3
+let CLOUDLET_AT = (0.2, 0.8)
+let CLOUDLET_R = (0.2, 0.42)
+let CLOUDLET_PEAK = (0.5, 1.0)
+
+# A cloudlet reaches no farther than the cells round its own: the search
+# of a texel's cell and the eight round it finds every cloudlet over it.
+throw "cloudscape: a cloudlet reaches {CLOUDLET_AT[1] + CLOUDLET_R[1]:.2f} cells, past the cells round its own" if CLOUDLET_AT[0] -
+  CLOUDLET_R[1] <
+  -1.0 ||
+  CLOUDLET_AT[1] + CLOUDLET_R[1] > 2.0
+
+# The value a share `t` of the way from `lo` to `hi` of the pair.
+fn between((lo, hi), t) {
+  lo + (hi - lo) * t
+}
+
+# Altocumulus over a period of the sheet, its cloudlets drawn from the stream
+# `key`: {grid (each texel how deep in a cloudlet it is: its height at its
+# middle, 0 at its edge), lit (1 where a texel is on its cloudlet's sun
+# side, 0 where not), along (the pattern's metres a period along the wind;
+# across it, a period is PERIOD `cell_m`),
+# ladder (its tones from its density, from the densest: [(at least, a
+# VEILS index or BODY)])}, lit by the light `lt` (lighting).
+fn cloudlets(s, field, key, lt) {
+  let n = SHEET * SHEET
+  let v = repeat(n, 0.0)
+  let lit = repeat(n, 0.0)
+  let wd = s.wind_deg * units.D2R
+  let (ux, uy) = (Math.sin(wd), Math.cos(wd))
+  # the sun's way across the lattice, along the wind and across it
+  let (sa, sc) = (lt.x * ux + lt.y * uy, lt.x * uy - lt.y * ux)
+  # each cell's cloudlet: (middle along, across, radius (cells), height)
+  let cells = range(LATTICE[0] * LATTICE[1]).map(fn (id) {
+    let u = |m| counter.uniform(key, id * 4 + m)
+    (
+      between(CLOUDLET_AT, u(0)),
+      between(CLOUDLET_AT, u(1)),
+      between(CLOUDLET_R, u(2)),
+      between(CLOUDLET_PEAK, u(3)),
+    )
+  }).collect()
+  for j in range(SHEET) {
+    let gy = (j + 0.5) / SHEET
+    for i in range(SHEET) {
+      let gx = (i + 0.5) / SHEET
+      # the lattice, bent and pushed by the noise
+      let p = gx * LATTICE[0] +
+        (field.at(gx * N * 3.0 + 33.0, gy * N * 4.0 + 23.1) - 0.5) * 2.0 * PUSH
+      let q = gy * LATTICE[1] +
+        (field.at(gx * N * 3.0 + 71.0, gy * N * 4.0 + 49.7) - 0.5) * 2.0 * PUSH
+      # the deepest of the cloudlets of its cell and the eight round it (the
+      # lattice wraps each period), and which side of its middle it is on
+      let (ia, ic) = (to_long(Math.floor(p)), to_long(Math.floor(q)))
+      mut (best, side) = (0.0, 0.0)
+      for c in ic - 1..ic + 2 {
+        let row = Math.wrap(c, LATTICE[1]) * LATTICE[0]
+        for a in ia - 1..ia + 2 {
+          let (ma, mc, r, peak) = cells[row + Math.wrap(a, LATTICE[0])]
+          let (dx, dy) = (p - a - ma, q - c - mc)
+          let depth = peak * (1.0 - Math.sqrt(dx * dx + dy * dy) / r)
+          if depth > best {
+            (best, side) = (depth, dx * sa + dy * sc)
+          }
+        }
+      }
+      v[j * SHEET + i] = best
+      lit[j * SHEET + i] = side > 0.0 ? 1.0 : 0.0
+    }
+  }
+  {
+    grid: Grid(SHEET, v),
+    lit: Grid(SHEET, lit),
+    along: 1.3 * s.cell_m * LATTICE[0],
+    ladder: [(0.5, BODY), (0.3, 3), (0.2, 2), (0.12, 0)],
+  }
+}
+
+# cirrus: its fibres' seeds, where the noise at SEED_FREQ times its own
+# frequency along the wind and three times that across it stands within
+# SEED_BAND; the angle the wind's line bends by at most, in radians; their
+# tails, the texels over which a fibre fades by e from its seed (from and
+# to, as a slow noise picks), drawn on for TAIL_REACH of them, past which a
+# seed's light is too little to tell; and the share of the fibres' values
+# a fibre's brightest stands at (the rest are as bright)
+let SEED_FREQ = 4.0
+let SEED_BAND = (0.87, 0.97)
+let BEND = 0.35
+let TAIL = (8.0, 24.0)
+let TAIL_REACH = 2.0
+let FIBRE_TOP = 0.99
+# The pattern's texels are this many times as long along the wind as across,
+# and a fibre that runs straight down the wind as many times as long as it
+# would be on square texels (one bent from the wind less: a step on the
+# pattern is a texel whichever way it goes): on the
+# cirrus kind's sheet (render/art/clouds.toml) it fades by e over 0.9 to
+# 2.7 km, longer than the stretch of the sheet a texel of the sky sees
+# outward down to some 5 degrees, so it stays a streak toward the horizon.
+# The seeds stretch with it; the bend is the sheet's, in metres.
+let FIBRE_STRETCH = 3.0
+
+# Cirrus over a period of the sheet, SHEET x SHEET texels, along the wind
+# (x) and across it (y): fine seeds, each drawn out down the wind's line,
+# which a slow noise bends, into a fibre bright at its seed and fading on
+# over its tail, the tails' lengths and so the fibres' as a slow noise has
+# them (line integral convolution, Cabral and Leedom 1993, with a kernel
+# that falls away from the seed, spread from the seeds), as shares of the
+# brightest (FIBRE_TOP). {grid, lit (nil), along, ladder} as cloudlets'.
+fn fibres(s, field) {
+  let n = SHEET * SHEET
+  let seed = repeat(n, 0.0)
+  # the step down the wind's line, along and across, and each seed's tail
+  let (ax, ay) = (repeat(n, 0.0), repeat(n, 0.0))
+  let tail = repeat(n, 0.0)
+  let k = to_float(N) / SHEET
+  for j in range(SHEET) {
+    for i in range(SHEET) {
+      let (x, y) = (i * k + 0.5, j * k + 0.5)
+      let at = j * SHEET + i
+      seed[at] = smooth(
+        SEED_BAND[0],
+        SEED_BAND[1],
+        field.at(x * SEED_FREQ + 13.0, y * SEED_FREQ * 3.0 + 41.0),
+      )
+      # the bend, on the pattern: its texels FIBRE_STRETCH times as long
+      # along the wind, the sheet's bend is that much steeper there
+      let angle = Math.atan(FIBRE_STRETCH *
+        Math.tan((field.at(x + 77.0, y + 5.0) - 0.5) * 2.0 * BEND))
+      (ax[at], ay[at]) = (Math.cos(angle), Math.sin(angle))
+      tail[at] = between(TAIL, field.at(x * 2.0 + 29.0, y * 2.0 + 61.0))
+    }
+  }
+  let out = repeat(n, 0.0)
+  for j in range(SHEET) {
+    for i in range(SHEET) {
+      let at0 = j * SHEET + i
+      continue if seed[at0] == 0.0
+      let keep = Math.exp(-1.0 / tail[at0])
+      mut (x, y) = (i + 0.5, j + 0.5)
+      mut weight = seed[at0]
+      for _ in range(to_long(Math.ceil(TAIL_REACH * tail[at0]))) {
+        let at = wrapped(x, y, SHEET)
+        out[at] += weight
+        weight *= keep
+        # a texel down the wind's line, as it bends there
+        x += ax[at]
+        y += ay[at]
+      }
+    }
+  }
+  let lit_values = out.filter(|v| v > 0.0).sorted()
+  let top = lit_values.empty()
+    ? 1.0
+    : lit_values[to_long(FIBRE_TOP * (lit_values.size() - 1))]
+  {
+    grid: Grid(SHEET, out.map(|v| Math.min(v / top, 1.0))),
+    lit: nil,
+    along: FIBRE_STRETCH * PERIOD * s.cell_m,
+    ladder: [(0.55, 2), (0.33, 1), (0.1, 0)],
+  }
+}
+
+# A form's ladder goes down the density, each step a VEILS index or BODY.
+fn check_ladder(form, ladder) {
+  for k in range(ladder.size()) {
+    let (at_least, tone) = ladder[k]
+    throw "cloudscape: {form}'s ladder steps up at {at_least}" if k > 0 &&
+      at_least >= ladder[k - 1][0]
+    throw "cloudscape: {form}'s ladder names tone {tone}" if tone != BODY &&
+      (tone < 0 || tone >= VEILS.size())
+  }
+}
+
+# Bake the sheet `s` (a kind's `high`), its noise `field` and its cloudlets
+# drawn from the stream `key`, into `px` (rows from 90 degrees down to E0).
+# Each texel takes the pattern averaged over the stretch of the sheet it
+# sees (Mip), and the patches of cover the sheet lies in. Toward the horizon
+# the sheet is foreshortened, a texel's stretch longer outward than across,
+# and the pattern thins away as it grows finer than the texels. Near the
+# zenith a column spans less sky than a texel's width, so a row works out
+# only as many columns as span its circle and repeats each. The patches change slowly: their cover is looked up
+# about once a texel of the field along the row, and drawn straight
+# between, and a stretch with none is skipped. `lt` is the light (lighting).
+fn bake_high(s, field, key, px, lt) {
+  let form = s.form == 'cirrus'
+    ? fibres(s, field)
+    : cloudlets(s, field, key, lt)
+  # Each of the dome's rings' colours over the sky behind it before the
+  # haze, in linear light: the sheet's white at shares of it (`veil`), and
+  # its shade. One set for a ring, or where the sun's glow tints it, the sky
+  # behind changing round the eye, a set a degree of azimuth; each made when
+  # first wanted. A row between two rings blends their sets as the dome
+  # blends the rings' colours (sky.ring_of), and hazes the blend by its own.
+  # The set for ring `ring` at `d` degrees of azimuth.
+  let clear = sky.RINGS.map(fn (e) {
+    sky.glow_at(lt.sky, e, lt.sky.azimuth) >= GLOW_LEAST
+      ? repeat(360, nil)
+      : [nil]
+  })
+  let horizon = linear(lt.horizon)
+  let clear_of = fn (ring, d) {
+    let sets = clear[ring]
+    let at = sets.size() == 1 ? 0 : d
+    if sets[at] == nil {
+      let e = sky.RINGS[ring]
+      let back = sets.size() == 1
+        ? sky.colour_at(lt.sky, e)
+        : sky.colour_toward(lt.sky, e, d + 0.5)
+      sets[at] = {
+        veil: VEILS.map(|t| linear(pal.mix(back, lt.high_lit, t))),
+        shade: linear(pal.mix(lt.high_shade, back, 0.2)),
+      }
+    }
+    sets[at]
+  }
+  let grid = Mip(form.grid)
+  let lit = form.lit == nil ? nil : Mip(form.lit)
+  let ladder = form.ladder
+  check_ladder(s.form, ladder)
+  let thinnest = ladder[-1][0]
+  let wd = s.wind_deg * units.D2R
+  let (ux, uy) = (Math.sin(wd), Math.cos(wd))
+  # the pattern's texels a metre, along the wind and across it
+  let (ka, kc) = (SHEET / form.along, SHEET / (PERIOD * s.cell_m))
+  # and the field's for the patches
+  let kp = (N / CELLS) / s.patch_m
+  # where a metre out along each column's azimuth is, along the wind and
+  # across it
+  let az = range(COLUMNS).map(|c| (c + 0.5) / TEXELS * units.D2R).collect()
+  let along = az.map(|a| Math.sin(a) * ux + Math.cos(a) * uy)
+  let side = az.map(|a| Math.sin(a) * uy - Math.cos(a) * ux)
+  # Where a metre of the sheet goes on the pattern, its texels longer along
+  # the wind than across (the fibres') or as long: outward along each
+  # column's azimuth, and round the eye there; and how many texels long it
+  # is, a texel's footprint measured along each of the two
+  let o_at = range(COLUMNS).map(|c| (along[c] * ka, side[c] * kc)).collect()
+  let r_at = range(COLUMNS).map(|c| (-side[c] * ka, along[c] * kc)).collect()
+  let norm = |(x, y)| Math.sqrt(x * x + y * y)
+  let k_out = o_at.map(norm)
+  let k_round = r_at.map(norm)
+  # the patches: the share `cover` of the field (uniform) lies above the
+  # middle of their edge
+  # (the edge no wider than the room on either side of it)
+  let edge = Math.min(COVER_EDGE, s.cover, 1.0 - s.cover)
+  let (q0, q1) = (1.0 - s.cover - edge, 1.0 - s.cover + edge)
+  # the patches' cover `dist` metres out along column `c`'s azimuth
+  let cover_at = |dist, c| smooth(
+    q0,
+    q1,
+    field.at(dist * along[c] * kp + 91.0, dist * side[c] * kp + 17.0),
+  )
+  for r in range(ROWS) {
+    let e = 90.0 - (r + 0.5) / TEXELS
+    let er = e * units.D2R
+    let fade_in = smooth(E0, E0 + HIGH_FADE, e)
+    # how far along the sheet the row's sky is, and the haze on the way,
+    # which hazes the sheet's colour and thins it: its density is taken down
+    # by the share of light the haze lets through, so the far sheet goes
+    # into the haze from its thinnest first
+    let dist = s.height_m / Math.tan(er)
+    let a = haze(s.height_m / Math.sin(er), s.height_m)
+    let through = 1.0 - a
+    let step = Math.max(1, to_long(1.0 / Math.max(Math.cos(er), 1e-3)))
+    # the metres of sheet a texel sees: across (its columns, round the eye)
+    # and outward (a row, toward the horizon)
+    let across = dist * units.D2R / TEXELS * step
+    let outward = s.height_m / Math.sin(er) ** 2 * units.D2R / TEXELS
+    # the most any texel of the row averages (its footprint's short side is
+    # never shorter on the pattern than the shorter of the two on the
+    # shorter axis): where it is under the ladder's thinnest step, the row
+    # stays empty
+    let top = grid.most(Math.min(across, outward) * Math.min(ka, kc))
+    continue if top * through < thinnest
+    # the row's colours: the two rings' either side of it (clear_of),
+    # blended, hazed, each set made when first wanted
+    let (ring, f) = sky.ring_of(e)
+    let round = clear[ring].size() > 1 || clear[ring + 1].size() > 1
+    let hazed = repeat(round ? 360 : 1, nil)
+    let set_of = fn (c) {
+      let d = c / TEXELS
+      let at = round ? d : 0
+      if hazed[at] == nil {
+        let (lo, hi) = (clear_of(ring, d), clear_of(ring + 1, d))
+        hazed[at] = {
+          veil: range(VEILS.size())
+            .map(|i| blend_fogged(lo.veil[i], hi.veil[i], f, a, horizon))
+            .collect(),
+          shade: blend_fogged(lo.shade, hi.shade, f, a, horizon),
+        }
+      }
+      hazed[at]
+    }
+    let row = r * COLUMNS
+    # the columns a stretch about a texel of the field long spans, BLOCK at
+    # least
+    let column_m = dist * 2.0 * Math.pi / COLUMNS
+    let span = step * Math.max(BLOCK, to_long(1.0 / (kp * column_m * step)))
+    mut c_hi = cover_at(dist, 0) * fade_in
+    for b in range(COLUMNS, step: span) {
+      # the cover at the block's ends: the last block ends where the row
+      # began, at north, so the row closes on itself
+      let end = Math.min(b + span, COLUMNS)
+      let c_lo = c_hi
+      c_hi = cover_at(dist, end % COLUMNS) * fade_in
+      # The texels' footprint on the pattern, measured along each of its
+      # axes: outward (the way from the point under the eye to a texel's)
+      # and round the eye, square to it, averaged along the longer of the
+      # two. Its size changes slowly round the eye: it is measured once a
+      # block, in its middle.
+      let m = b + (end - b) / 2
+      let (lo, lr) = (outward * k_out[m], across * k_round[m])
+      let outwards = lo >= lr
+      let (long, short) = outwards ? (lo, lr) : (lr, lo)
+      let foot = grid.footprint(long, short)
+      # the most the block's densest texel can reach: the cover grows the
+      # density, and no footprint of the block averages more than its top
+      continue if cover_remap(foot.top, Math.max(c_lo, c_hi)) * through <
+        thinnest
+      let lit_foot = lit == nil ? nil : lit.footprint(long, short)
+      for col in range(b, end, step:) {
+        let cover = c_lo + (c_hi - c_lo) * (col - b) / (end - b)
+        let c = Math.min(col + step / 2, COLUMNS - 1)
+        let (ox, oy) = o_at[c]
+        let (rx, ry) = r_at[c]
+        let (gx, gy) = (dist * ox, dist * oy)
+        # (two scalars: a tuple made a column by a choice costs a second)
+        let sx = outwards ? ox * outward : rx * across
+        let sy = outwards ? oy * outward : ry * across
+        let dens = cover_remap(foot.over(gx, gy, sx, sy), cover) * through
+        # the ladder's first step the density reaches
+        mut tone = NO_TONE
+        for (at_least, t) in ladder {
+          if dens >= at_least {
+            tone = t
+            break
+          }
+        }
+        continue if tone == NO_TONE
+        let set = set_of(c)
+        let value = tone == BODY
+          ? lit_foot.over(gx, gy, sx, sy) >= 0.5 ? set.veil[3] : set.shade
+          : set.veil[tone]
+        for t in col..Math.min(col + step, COLUMNS) {
+          px[row + t] = value
+        }
+      }
+    }
+  }
+}
+
+# The kind of sky `name`'s row of render/art/clouds.toml
+fn kind_of(name) {
+  KINDS.find(|k| k.name == name) ??
+    (throw "cloudscape: no kind of sky '{name}' (one of {NAMES})")
+}
+
+# The streams a flight's sky draws from, by its `seed`: the high sheet's
+# noise (high) and cloudlets, the heaps past the far plane (rings), the
+# air's cells (cells) and the turbulence under every heap's base (eddies),
+# each heap reading its own part of it.
+fn streams(seed) {
+  let key = counter.draw(seed, 202)
+  {
+    high: key,
+    cloudlets: counter.draw(key, 5),
+    rings: counter.draw(key, 1),
+    cells: counter.draw(key, 3),
+    eddies: counter.draw(key, 7),
+  }
+}
+
+# The sky `name` for a flight with `seed` at time `t` (render/daytime.cul's
+# of), in its light, but for the heaps within the far plane (cell_heaps):
+# {high, cards}. `high` is the high sheet, or nil: {e0, e1, w, h, px}, from
+# elevation e0 to e1 (degrees) round the eye, w x h texels, `px` their
+# packed colours (0xRRGGBBAA, 0 for no cloud), rows from the top. `cards` are
+# the heaps past the far plane's (`card`), farthest first: the order they
+# are drawn in (render/clouds.cul). A clear sky has neither. `eddies`: the
+# turbulence under the bases, when made already (fractal of its stream).
+fn bake(name, seed, t, *, eddies = nil) {
+  let lt = lighting(t)
+  let kind = kind_of(name)
+  let keys = streams(seed)
+  mut high = nil
+  if kind.has('high') {
+    let px = repeat(COLUMNS * ROWS, 0)
+    bake_high(kind.high, fractal(keys.high), keys.cloudlets, px, lt)
+    high = {e0: E0, e1: 90.0, w: COLUMNS, h: ROWS, px}
+  }
+  let c = kind.get('cumulus', nil)
+  let under = c == nil ? nil : eddies ?? fractal(keys.eddies)
+  let cards = c == nil
+    ? []
+    # each heap pictured on a core of its own, answered in the order sent,
+    # so the same sky whatever the cores
+    : Parallel
+      .map(
+        far_heaps(c, keys.rings)
+          # a heap narrower than a texel would be under a pixel
+          .filter(|cu| cu.w >= texel_m(cu.d)),
+        |cu| card(cu, c, lt, under),
+      )
+      # one that still meets no texel's middle draws nothing
+      .filter(|cd| cd.pic.px.any(|x| x != 0))
+      .sorted_by(|cd| cd.d, reverse: true)
+  {high, cards}
+}
+
+export {MAX_VERTICES, TONE_FROM, EDGE, rim, faced, Grid, Mip, fractal, far_heaps, cell_of, cell_heaps, card, look_at, look_card, look_texel_m, plate_of, plate_map, plate_height, plate_depth, inside_colour, whiteness, INSIDE_SEEN_M, picture_of, tones_hazed, texel_m, KINDS, TONES, TEXELS, lighting, FAR_M, CELL_M, NEAR_TEXEL_M, horizon_m, sink, pick, shine_of, tone_of, tone_sets, under_of, painted, bake, atlas, card_quad, card_indices, kind_of, streams}

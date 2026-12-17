@@ -1,0 +1,39 @@
+# The instructor's voice: the recordings of
+# audio/data/voice/ (tools/voice.cul bakes them from the text table), one
+# said at a time, at the voice's volume.
+#
+#   let voice = Voice(volume: cockpit.VOLUMES.voice)
+#   voice.say('stopped.gentle_touchdown.0.wav')   over any it is saying: its seconds
+#   voice.stop()
+
+let DIR = Dir.embedded('data/voice')
+
+# The seconds of the WAV `data`
+fn seconds(data) {
+  let d = Audio.decode(data)
+  d.channels[0].size() / to_float(d.rate)
+}
+
+class Voice {
+  new(*, @volume = 1.0) {
+    @sound = nil
+  }
+
+  # Say the recording `file`, cutting off the one before: its seconds
+  say(file) {
+    self.stop()
+    let data = DIR.read(file)
+    @sound = Audio.Sound.new(data)
+    @sound.volume(@volume)
+    @sound.play()
+    seconds(data)
+  }
+
+  stop() {
+    @sound?.stop()
+    # the Sound is its voice: let it go
+    @sound = nil
+  }
+}
+
+export {Voice, seconds}

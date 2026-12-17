@@ -1,0 +1,189 @@
+# The filled paths of a PDF's page: as much of the format as the FAA's airport
+# diagrams need (tools/pavement.cul). The page's content streams are found by
+# the object numbers its /Contents lists and inflated; their operators are
+# walked with the graphics state (q, Q, cm, the fill colour), and each fill
+# gives its rings in the page's points, the transform applied. Text (BT to
+# ET), strokes and form XObjects are skipped; curves are cut into CURVE_STEPS
+# lines, so the same file always gives the same rings.
+
+# the lines a Bezier curve is cut into
+let CURVE_STEPS = 8
+# the operators that fill the path they end
+let FILLS = Set('f', 'F', 'f*', 'B', 'B*', 'b', 'b*')
+# the operators that end a path without filling it
+let ENDS = Set('S', 's', 'n')
+# the operators that set the fill colour but by g or rg
+let FILL_COLOURS = Set('cs', 'sc', 'scn', 'k')
+
+# The offset of object `n`'s last definition in `bytes` (a file updated in
+# place appends the new one), at the start of its line.
+fn object_at(bytes, n) {
+  let at = ["\n", "\r"].map(|eol| bytes.last_index_of("{eol}{n} 0 obj")).max()
+  throw "PDF: object {n} not found" if at < 0
+  at + 1
+}
+
+# The bytes of stream object `n`, inflated when it is FlateDecode.
+fn stream(bytes, n) {
+  let at = object_at(bytes, n)
+  let start = bytes.index_of('stream', at)
+  let dict = bytes.slice(at, start)
+  let m = Regex.find('/Length\s+(\d+)(\s+0\s+R)?', dict)
+  throw "PDF: object {n} is not a stream" if m == nil
+  # the length, or the object that holds it
+  let len = m[2] == nil
+    ? to_long(m[1])
+    : to_long(Regex.find(
+      'obj\s+(\d+)',
+      bytes.slice(object_at(bytes, to_long(m[1])), bytes.size()),
+    )[1])
+  # the data starts after the keyword's end of line (CR LF or LF)
+  let data_at = start + 6 + (bytes.slice(start + 6, start + 7) == "\r" ? 2 : 1)
+  let data = bytes.slice(data_at, data_at + len).to_string()
+  dict.contains('/FlateDecode') ? Compress.gunzip(data) : data
+}
+
+# The content of the document's first page: its content streams joined.
+fn page_content(bytes) {
+  let m = Regex.find('/Contents\s*(\[[^\]]*\]|\d+ 0 R)', bytes)
+  throw 'PDF: no page contents' if m == nil
+  Regex
+    .compile('(\d+) 0 R')
+    .find_all(m[1])
+    .map(|r| stream(bytes, to_long(r[1])))
+    .join("\n")
+}
+
+let NUMBER = re'^[-+]?(\d+\.?\d*|\.\d+)$'
+let ARRAY = re'[\[\]()<>]'
+
+# (a, b, c, d, e, f) of the matrix product m1 m2, PDF's row-vector order: a
+# point goes through m1 first.
+fn mul((a1, b1, c1, d1, e1, f1), (a2, b2, c2, d2, e2, f2)) {
+  (
+    a1 * a2 + b1 * c2,
+    a1 * b2 + b1 * d2,
+    c1 * a2 + d1 * c2,
+    c1 * b2 + d1 * d2,
+    e1 * a2 + f1 * c2 + e2,
+    e1 * b2 + f1 * d2 + f2,
+  )
+}
+
+# The fills of the first page of the PDF `bytes`: [{fill, rings}], `fill` the
+# (r, g, b) the path was filled with (a grey's three equal), each ring
+# [x0, y0, x1, y1, ...] in page points, y up, as the path gave it (the
+# closing point dropped).
+fn fills(bytes) {
+  let out = []
+  # the graphics state and the states saved; the path being made and the
+  # pen's place on it; whether in a text object; the operands since the last
+  # operator
+  mut (ctm, fill, saved) = ((1.0, 0.0, 0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 0.0), [])
+  mut (path, ring, px, py) = ([], [], 0.0, 0.0)
+  mut (text, nums) = (false, [])
+  let put = |x, y| {
+    let (a, b, c, d, e, f) = ctm
+    ring.push(a * x + c * y + e)
+    ring.push(b * x + d * y + f)
+    (px, py) = (x, y)
+  }
+  let start = |x, y| {
+    ring = []
+    path.push(ring)
+    put(x, y)
+  }
+  let curve = |x1, y1, x2, y2, x3, y3| {
+    let (x0, y0) = (px, py)
+    for k in 1..=CURVE_STEPS {
+      let t = to_float(k) / to_float(CURVE_STEPS)
+      let s = 1.0 - t
+      let w = (s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t)
+      put(
+        w[0] * x0 + w[1] * x1 + w[2] * x2 + w[3] * x3,
+        w[0] * y0 + w[1] * y1 + w[2] * y2 + w[3] * y3,
+      )
+    }
+  }
+  for t in page_content(bytes).split_whitespace() {
+    if text {
+      text = false if t == 'ET'
+      continue
+    }
+    if NUMBER.test(t) {
+      nums.push(to_float(t.to_string()))
+      continue
+    }
+    # a piece of an array ('[2.16]0' of a dash pattern) or a string: the
+    # operators this reads take numbers alone
+    continue if ARRAY.test(t)
+    let at = |k| nums[-k]
+    match t {
+      'BT' => {
+        text = true
+      },
+      'q' => {
+        saved.push((ctm, fill))
+      },
+      'Q' => {
+        # the diagrams close one more state than they open, at the very end
+        (ctm, fill) = saved.pop() unless saved.empty()
+      },
+      'cm' => {
+        ctm = mul((at(6), at(5), at(4), at(3), at(2), at(1)), ctm)
+      },
+      'g' => {
+        fill = (at(1), at(1), at(1))
+      },
+      'rg' => {
+        fill = (at(3), at(2), at(1))
+      },
+      # a fill colour set any other way (a colour space, CMYK) is none this
+      # reads: no fill matches it, rather than the one before
+      k if FILL_COLOURS.contains(k) => {
+        fill = nil
+      },
+      'm' => {
+        start(at(2), at(1))
+      },
+      'l' => {
+        put(at(2), at(1))
+      },
+      'c' => {
+        curve(at(6), at(5), at(4), at(3), at(2), at(1))
+      },
+      'v' => {
+        curve(px, py, at(4), at(3), at(2), at(1))
+      },
+      'y' => {
+        curve(at(4), at(3), at(2), at(1), at(2), at(1))
+      },
+      're' => {
+        let (x, y, w, h) = (at(4), at(3), at(2), at(1))
+        start(x, y)
+        put(x + w, y)
+        put(x + w, y + h)
+        put(x, y + h)
+        (px, py) = (x, y)
+      },
+      k if FILLS.contains(k) => {
+        # a ring that comes back to its start: its closing point dropped
+        let rings = path.map(fn (r) {
+          let m = r.size()
+          m >= 4 && r[0] == r[m - 2] && r[1] == r[m - 1] ? r.slice(0, m - 2) : r
+        }).filter(|r| r.size() >= 6)
+        # `even_odd`: the fill's rule, f* (or B*, b*) against nonzero
+        out.push({fill, rings, even_odd: k.ends_with('*')})
+        path = []
+      },
+      k if ENDS.contains(k) => {
+        path = []
+      },
+      _ => {},
+    }
+    nums = []
+  }
+  out
+}
+
+export {CURVE_STEPS, fills}

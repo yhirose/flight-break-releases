@@ -1,0 +1,32 @@
+# The Bank of America Tower: a podium over the block from Broadway to Sixth
+# Avenue (east), the glass tower near the avenue tapering in facets to its
+# 288 m roof, and the spire to 366 m.
+name = "Bank of America Tower"
+at = [40.75557, -73.98471]
+bins = [1087268]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 30]
+look = "glass"
+tint = 2
+
+[[part]]
+kind = "tapers"
+rings = [
+  { rect = [72, 56], at = [22, 0] },
+  { rect = [62, 50], at = [22, 0] },
+  { rect = [46, 40], at = [22, 2] },
+  { rect = [26, 22], at = [22, 4] },
+]
+z = [30, 200, 262, 288]
+look = "glass"
+tint = 2
+
+[[part]]
+kind = "mast"
+at = [22, 4]
+radius = [2.0, 0.4]
+z = [288, 366]
+look = "white"

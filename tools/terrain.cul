@@ -1,0 +1,81 @@
+# Terrain heights of the whole area (world/area.cul): AWS Terrain Tiles
+# (USGS 3DEP in the US, public domain), terrarium encoding, sampled onto
+# the game's grids. Written to world/data/terrain.bin.
+#
+#   culebra --jit tools/terrain.cul [--refresh]
+#
+# terrain.bin, little-endian: u32 grid count, then per grid
+#   u32 nx, u32 ny, f32 x0, f32 y0, f32 step, nx * ny f32 heights
+# in metres above mean sea level. Row j is y = y0 + j * step (south first),
+# column i is x = x0 + i * step. The first grid is the 100 m grid of the whole
+# area; the others are 30 m grids around the airports.
+# Water is whatever the tiles say (0 to 2 m, with some channel depths): the
+# terrain alone cannot tell water from low land, the water polygons do.
+
+import geo from '../world/geo.cul'
+import area from '../world/area.cul'
+import runways from '../world/runways.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import grids_file from './lib/grids.cul'
+import terrarium from './lib/terrarium.cul'
+
+let STEP = 100.0
+let INSET_STEP = 30.0
+let INSET_HALF = 3000.0
+# The reference points (lat, lon) of the airports one can land at
+# (world/runways.cul ENDS): each gets a finer grid, and
+# the tool stops at one without. JFK's, TEB's and 4N1's are as their grids
+# were first laid; the others are the FAA's (NASR of 2026-11-26).
+let AIRPORTS = [
+  ('JFK', 40.6398, -73.7789),
+  ('LGA', 40.7772, -73.8726),
+  ('EWR', 40.6925, -74.1687),
+  ('TEB', 40.8501, -74.0608),
+  ('4N1', 41.1306, -74.3425),
+  ('SWF', 41.5041, -74.1048),
+  ('N89', 41.7289, -74.3768),
+]
+for e in runways.ENDS.values() {
+  throw "{e.airport}: no finer grid" if !AIRPORTS.any(|a| a[0] == e.airport)
+}
+let t0 = Time.monotonic()
+let grids = []
+
+let z12 = terrarium.Tiles(12)
+# the nodes are the corners of the area's STEP cells
+let cells = area.lattice_grid(STEP)
+let (x0, y0, nx, ny) = (cells.x0, cells.y0, cells.nx + 1, cells.ny + 1)
+let base = terrarium.grid(z12, x0, y0, nx, ny, STEP)
+grids.push({nx, ny, x0, y0, step: STEP, values: base.h})
+println("100 m grid: {nx} x {ny}, {base.h.min():.1f}..{base.h.max():.1f} m, {base.fixed} grid nodes despiked")
+
+let z13 = terrarium.Tiles(13)
+let insets = []
+for (name, lat, lon) in AIRPORTS {
+  let (cx, cy) = geo.to_xy(lat, lon)
+  let x0 = Math.round((cx - INSET_HALF) / INSET_STEP) * INSET_STEP
+  let y0 = Math.round((cy - INSET_HALF) / INSET_STEP) * INSET_STEP
+  let n = to_long(2.0 * INSET_HALF / INSET_STEP) + 1
+  let g = terrarium.grid(z13, x0, y0, n, n, INSET_STEP)
+  grids.push({nx: n, ny: n, x0, y0, step: INSET_STEP, values: g.h})
+  insets.push({airport: name, x0, y0, nodes: n})
+  println("{name}: {n} x {n} nodes at {INSET_STEP} m, {g.h.min():.1f}..{g.h.max():.1f} m")
+}
+
+FS.write("{common.DATA}/terrain.bin", grids_file.pack(grids))
+notes.write(
+  'terrain',
+  {
+    source: 'AWS Terrain Tiles (terrarium encoding); USGS 3DEP, GMTED2010, SRTM; NOAA ETOPO1 for bathymetry',
+    url: 'https://registry.opendata.aws/terrain-tiles/',
+    tiles_z12: z12.files.size(),
+    tiles_z13: z13.files.size(),
+    despiked_tile_pixels: z12.despiked + z13.despiked,
+    min_m: base.h.min(),
+    max_m: base.h.max(),
+    base: {nx, ny, x0, y0, step: STEP},
+    insets,
+  },
+)
+println("terrain.bin: {FS.stat("{common.DATA}/terrain.bin").size} bytes, {Time.monotonic() - t0:.1f} s")

@@ -1,0 +1,19 @@
+# All that the ground images take of the landmarks: the plan of every bridge
+# built as one (render/landmarks.cul), where tools/ground.cul paints no road
+# (the deck is the road there). Each ring is the flat
+# [x0, y0, x1, y1, ...] of the bridges' parts.
+#
+# tools/keepouts.cul bakes these rings into world/data/keepouts.bin, which
+# the ground reads (tools/lib/keepouts.cul): a change to a landmark that moves
+# no deck bakes them to the same bytes, and the ground not at all. The rings
+# are in the order of their values, not of the landmarks' files, so a file
+# renamed moves nothing either.
+
+import landmarks from '../../render/landmarks.cul'
+import keepouts from './keepouts.cul'
+
+fn rings() {
+  keepouts.in_order(landmarks.deck_rings())
+}
+
+export {rings}

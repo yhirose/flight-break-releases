@@ -1,0 +1,282 @@
+# Runway ends the aircraft lands on or departs from, on the local plane
+# of geo.cul. The ends are data/runways.toml, converted from OurAirports by
+# tools/runways.cul.
+
+import data_dir from './data_dir.cul'
+import geo from './geo.cul'
+import units from '../sim/units.cul'
+
+# A runway end the aircraft lands on or departs from: the threshold it
+# starts at, the far end, and the touchdown aim point. `marking` is the FAA's
+# marking type of the end (NASR: PIR precision, NPI non-precision, NONE for
+# none). `water`: a lane on the water (a lake's or the river's), which an
+# aircraft that floats lands on with its gear up; its `elevation_m` is the
+# water's surface. `lights` are the FAA's lights of the end (NASR,
+# tools/runways.cul), which world/airport_lights.cul lays out: {approach (the
+# approach lighting system: ALSF2, MALSR, ...; '' none), vgsi (P4L a four-box
+# PAPI left of the runway, P2R a two-box one right; '' none), glide_deg and
+# tch_m (the angle and the threshold crossing height it is set to), reil,
+# centreline, tdz (whether it has them), edge (its runway's edge lights: HIGH,
+# MED; '' none)}; nil for none (a lane on the water).
+class RunwayEnd {
+  new(
+    @ident,
+    lat,
+    lon,
+    far_lat,
+    far_lon,
+    *,
+    @displaced_m = 0.0,
+    @width_m = 45.0,
+    @airport = '',
+    @elevation_m = 0.0,
+    @marking,
+    @water = false,
+    @lights = nil,
+  ) {
+    let (x0, y0) = geo.to_xy(lat, lon)
+    let (x1, y1) = geo.to_xy(far_lat, far_lon)
+    @x = x0
+    @y = y0
+    @len = Math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2)
+    @ux = (x1 - x0) / @len  # unit vector along the landing direction
+    @uy = (y1 - y0) / @len
+    @course = geo.wrap_deg(Math.atan2(@ux, @uy) / units.D2R)
+    # the approach path: the angle and the threshold crossing height the
+    # end's lights are set to (`path_set`), else PATH_DEG to AIM_M past the
+    # threshold; `aim_past_m` is how far past the landing threshold it
+    # meets the runway, `aim_m` the same from the physical end
+    @path_set = @lights != nil && @lights.glide_deg > 0.0 && @lights.tch_m > 0.0
+    @path_deg = @path_set ? @lights.glide_deg : PATH_DEG
+    @tan_path = @path_set ? Math.tan(@path_deg * units.D2R) : TAN_PATH
+    @aim_past_m = @path_set ? @lights.tch_m / @tan_path : AIM_M
+    @aim_m = @displaced_m + @aim_past_m
+  }
+
+  # Point `d` metres along the centreline from the physical end (negative is before it).
+  along(d) {
+    (@x + @ux * d, @y + @uy * d)
+  }
+
+  # The landing threshold (x, y): where a landing's runway begins, past a
+  # displaced part
+  threshold() {
+    self.along(@displaced_m)
+  }
+
+  # Whether the gear is down to land on this end and to take off from it:
+  # on a runway the wheels carry the aircraft; on a lane on the water, the
+  # hull
+  get gear_down() {
+    !@water
+  }
+
+  # How far the landing can roll: the runway less the displaced threshold.
+  get landing_m() {
+    @len - @displaced_m
+  }
+
+  # The height (m) of the wheels on the approach path over the field, `d`
+  # metres along the centreline from the physical end; negative past the
+  # aim point (`aim_m`, where it meets the field). The gates stand on it,
+  # the bot flies it and a start on final is placed on it (sim/guide.cul),
+  # the PAPI shows it (world/airport_lights.cul) and the debrief draws it
+  # (render/landing_plot.cul): one line, from the field's height
+  path_height(d) {
+    (@aim_m - d) * @tan_path
+  }
+
+  # Where a takeoff starts: on the centreline, 20 m past the landing threshold.
+  get lineup_m() {
+    @displaced_m + 20.0
+  }
+
+  # The point `d` metres along the centreline from the physical end and `c`
+  # right of it: the inverse of frame.
+  point(d, c) {
+    let (x, y) = self.along(d)
+    (x + @uy * c, y - @ux * c)
+  }
+
+  # (along, cross) of a point: cross is positive right of the centreline.
+  frame(x, y) {
+    let dx = x - @x
+    let dy = y - @y
+    (dx * @ux + dy * @uy, dx * @uy - dy * @ux)
+  }
+
+  # Whether (x, y) is in the rectangle from `before` m short of this end to
+  # `after` m past the far one, `half` m either side of the centre line
+  # (the runway's own pavement with the defaults; edges included). Makes
+  # nothing, for the flight model's step.
+  covers(x, y, *, before = 0.0, after = 0.0, half = nil) {
+    let dx = x - @x
+    let dy = y - @y
+    let along = dx * @ux + dy * @uy
+    along >= -before &&
+      along <= @len + after &&
+      Math.abs(dx * @uy - dy * @ux) <= (half ?? @width_m / 2.0)
+  }
+
+  # That rectangle as a ring, [x0, y0, ...], counter-clockwise.
+  ring(*, before = 0.0, after = 0.0, half = nil) {
+    let h = half ?? @width_m / 2.0
+    [
+      (-before, h),
+      (-before, -h),
+      (@len + after, -h),
+      (@len + after, h),
+    ].flat_map(fn ((a, c)) {
+      let (x, y) = self.point(a, c)
+      [x, y]
+    })
+  }
+}
+
+# The rows of data/rofa.toml (FAA AC 150/5300-13B's Runway Object Free
+# Area by the design code a runway's width tells, and the Taxiway Object
+# Free Area's half width of its design group), in metres.
+let ROFA = TOML
+  .parse(data_dir.DATA.read('rofa.toml'))
+  .rofa
+  .map(|r| {
+    code: r.code,
+    max_width: r.max_runway_ft * units.FT,
+    half: r.width_ft * units.FT / 2.0,
+    beyond: r.beyond_ft * units.FT,
+    taxiway_half: r.taxiway_ofa_ft * units.FT / 2.0,
+  })
+
+# The Runway Object Free Area of a runway `width_m` wide: {code, half,
+# beyond, taxiway_half}, the first row of ROFA as wide or wider; round a
+# RunwayEnd it is its rectangle `covers` and `ring` with (before: beyond,
+# after: beyond, half:).
+fn rofa(width_m) {
+  let row = ROFA.find(|r| width_m <= r.max_width + 1.0e-6)
+  throw "a runway {width_m / units.FT} ft wide is wider than data/rofa.toml's rows" if row ==
+    nil
+  row
+}
+
+# The approach path a final is flown down: the
+# wheels cross the landing threshold at the height the end's PAPI is set
+# to (its lights' tch_m: the eye some 2 m higher, which its two whites
+# show from where a final begins to the threshold) and come down at its
+# angle (glide_deg) to the aim point; an end with neither comes down
+# PATH_DEG to AIM_M past the landing threshold (the middle of the
+# touchdown zone)
+let AIM_M = 300.0
+let PATH_DEG = 3.0
+let TAN_PATH = Math.tan(PATH_DEG * units.D2R)
+# where a final begins, metres before the physical end (about 10 km): a start
+# on final's, and the guide's first gate
+let FINAL_OUT_M = 10000.0
+
+# The airports the game is built at: their runways drawn, the ground flat
+# under them, their landings flown. These are all of data/runways.toml, the
+# airports one can land at (the area reaches round each, world/area.cul).
+let BUILT = ['JFK', 'LGA', 'EWR', 'TEB', '4N1', 'SWF', 'N89']
+
+# Every end of the file keyed 'JFK 31L', in the file's order.
+let ENDS = {}
+for e in TOML.parse(data_dir.DATA.read('runways.toml')).end {
+  let name = "{e.airport} {e.ident}"
+  ENDS[name] = RunwayEnd(
+    name,
+    e.lat,
+    e.lon,
+    e.far_lat,
+    e.far_lon,
+    displaced_m: e.displaced_ft * units.FT,
+    width_m: e.width_ft * units.FT,
+    airport: e.airport,
+    elevation_m: e.elevation_ft * units.FT,
+    marking: e.marking,
+    lights: {
+      approach: e.approach,
+      vgsi: e.vgsi,
+      glide_deg: e.glide_deg,
+      tch_m: e.tch_ft * units.FT,
+      reil: e.reil,
+      centreline: e.centreline,
+      tdz: e.tdz,
+      edge: e.edge,
+    },
+  )
+}
+
+# The ends of the airports built (BUILT), keyed and ordered as ENDS.
+let RUNWAYS = ENDS.iter().filter(|(_, e)| BUILT.contains(e.airport)).to_object()
+
+# The other end of `e`'s runway: the end of its airport at its far end,
+# facing the other way (OurAirports' two points and the length may put it a
+# little off the far end), or nil.
+fn opposite(e) {
+  let (fx, fy) = e.along(e.len)
+  ENDS
+    .values()
+    .find(|o| o.airport == e.airport &&
+      o.ident != e.ident &&
+      o.ux * e.ux + o.uy * e.uy < -0.99 &&
+      Math.abs(o.x - fx) < 50.0 &&
+      Math.abs(o.y - fy) < 50.0)
+}
+
+# The runways of `airport` as pairs of ends (a, b), each the first of the
+# two in the file's order
+fn pairs(airport) {
+  let out = []
+  let taken = Set()
+  for a in ENDS.values().filter(|e| e.airport == airport) {
+    continue if taken.contains(a.ident)
+    let b = opposite(a)
+    throw "no other end for {a.ident}" if b == nil
+    taken.add(a.ident)
+    taken.add(b.ident)
+    out.push((a, b))
+  }
+  out
+}
+
+# The airport's field elevation, metres: the mean of its runway ends'. The
+# ground the wheels touch is world/terrain.cul, which is flat at this height
+# around the runways; an end's own `elevation_m` is the nominal value.
+fn field_elevation_m(airport) {
+  let ends = ENDS.values().filter(|r| r.airport == airport).collect()
+  throw "no runways at {airport}" if ends.empty()
+  ends.map(|r| r.elevation_m).sum() / to_float(ends.size())
+}
+
+# Under this wind the airport reports calm and keeps its calm-wind runway.
+let CALM_KT = 3.0
+
+# The end of `airport` in use: the one that faces the wind most squarely (the
+# largest headwind, `wind_from` in grid degrees like Env). In calm air, or
+# where two ends face it equally (a pure crosswind), the one with the longest
+# landing roll to 10 m, then the lower ident (compared as text): ends a survey
+# puts a few feet apart (TEB 1 and 19) land alike.
+fn in_use(airport, wind_from, wind_kt) {
+  let ends = ENDS.values().filter(|r| r.airport == airport).collect()
+  throw "no runways at {airport}" if ends.empty()
+  let calm = wind_kt < CALM_KT
+  ends.sorted_by(|r| {
+    # tenths of a knot: below that two ends face the wind equally
+    let head = calm
+      ? 0.0
+      : wind_kt * Math.cos((wind_from - r.course) * units.D2R)
+    (-Math.round(head * 10.0), -Math.round(r.landing_m / 10.0), r.ident)
+  })[0]
+}
+
+# The end in use at the airport built nearest (x, y), by the nearest of its
+# runways' thresholds
+fn nearest_in_use(x, y, wind_from, wind_kt) {
+  let off = |e| {
+    let (tx, ty) = e.threshold()
+    (tx - x) ** 2 + (ty - y) ** 2
+  }
+  let near = RUNWAYS.values().min_by(off)
+  in_use(near.airport, wind_from, wind_kt)
+}
+
+export {RunwayEnd, ROFA, rofa, AIM_M, PATH_DEG, TAN_PATH, FINAL_OUT_M, BUILT, ENDS, RUNWAYS, opposite, pairs, field_elevation_m, in_use, nearest_in_use, CALM_KT}

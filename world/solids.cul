@@ -1,0 +1,779 @@
+# The buildings as the aircraft meets them:
+# not the meshes the scenery draws but a simple shape made from the same
+# data, each footprint's box along the way its edges run (world/polygon.cul's
+# edge_sums), from its ground up to its roof as the city draws it (its whole
+# floors, or its height where that is higher: a house's ridge). A box longer
+# than a cell is cut into pieces no longer, so that a piece is filed in the
+# one cell its middle is in and reaches no further than REACH from it.
+# tools/solids.cul makes solids.bin of the buildings' files; this reads it.
+#
+# A cell's pieces are kept highest roof first, so a question about a point
+# reads only the pieces whose roofs are above it, and the highest roof near
+# a point is the first piece of each cell round it. Every question reads the
+# file's bytes as they are (the layout is in data/README.md), into Arrays
+# made once: asking about a tile it holds allocates nothing, and no question
+# changes an answer, so the flight model asks inside its step.
+#
+# Of the file (38 MB) a Solids holds the tables every question may read (the
+# tiles' slots and the blocks' highest roofs, 2 MB) and the tiles lately
+# read, each read when a question first comes to it (its cells' starts and
+# its pieces, 0.1 MB at the most): the pieces are asked for within a
+# kilometre of the aircraft (its own points, and the lee's looks until they
+# widen to the blocks), so a flight reads a tile as it comes to it, some
+# 13 s apart at the fastest, and that question alone allocates.
+#
+# The landmarks and the bridges are met as well: their
+# pieces (world/landmark_solids.cul) are boxes fitted as a building's are,
+# each with a floor too (the air under a deck is open) and flags: whether
+# it is a bridge's, and whether the lee counts it (of a bridge only what
+# stands on its own ground: its towers' legs and its piers, not its deck,
+# its trusses, its approaches or the posts on its trusses, held up). They are few (solids_landmarks.bin,
+# tools/solids_landmarks.cul), all held, by cell, and the blocks' highest
+# roofs take them in.
+
+import area from './area.cul'
+import data from './data.cul'
+import poly from './polygon.cul'
+
+let ASSET = 'solids.bin'
+let MARKS_ASSET = 'solids_landmarks.bin'
+# a landmark's piece's flags: a bridge's, and one the lee counts
+let BRIDGE = 1
+let LEE = 2
+# the values a landmark's piece is kept as (`pack_marks`): its cell (i, j),
+# its floor, its roof, and a building's piece's record's others
+let MARK_VALUES = 10
+let PER_TILE = 32
+let CELL = area.TILE / to_float(PER_TILE)
+let CENTRE_STEP = CELL / 256.0
+let HALF_STEP = 0.125
+let ROOF_STEP = 0.1
+# the most steps of ROOF_STEP a roof or a floor is kept in (u16)
+let TOP_STEPS = 65535
+let WAYS = 256
+let WAY_STEP = Math.pi / 2.0 / to_float(WAYS)
+let BYTES = 7
+# the pieces read at once
+let CHUNK = 16
+# The tiles kept, the last read: what a flight asks about lies within a
+# kilometre of the aircraft, in its own tile and the eight round it at the
+# most, so a tile is read again only by a flight that comes back to it
+# after reading this many others.
+let KEEP = 16
+# How far from its middle a piece reaches: the corner of the largest box a
+# record can hold.
+let REACH = Math.sqrt(2.0) * 255.0 * HALF_STEP
+# no roof
+let NONE = -Math.inf
+
+# the cells of the whole grid of tiles
+let GX = area.NX * PER_TILE
+let GY = area.NY * PER_TILE
+# The levels of blocks the highest roofs are kept for: a block of level L is
+# 2^L cells a side, from two cells up to a tile.
+let LEVELS = 5
+
+let COS = range(WAYS).map(|w| Math.cos(to_float(w) * WAY_STEP)).collect()
+let SIN = range(WAYS).map(|w| Math.sin(to_float(w) * WAY_STEP)).collect()
+
+# The cell of the grid coordinate `v` (x - X0 or y - Y0), clamped to the n
+# cells.
+fn cell_of(v, n) {
+  Math.clamp(to_long(Math.floor(v / CELL)), 0, n - 1)
+}
+
+# The landmarks' pieces `marks` [(cell, record)] (`pack_marks`'s) as a
+# Solids holds them, by cell and highest roof first: each one's floor, roof,
+# middle, half lengths, way and flags in arrays, a cell's run of them by its
+# slot (`slot`: the cell j * GX + i to its slot, from `from` to `to`), and
+# the highest roof (dm) of each block of each level that has any, of every
+# piece (`high`) and of those the lee counts (`lee`): objects by the block,
+# as Solids' `block` reads them. Not changed once made.
+class Marks {
+  new(marks) {
+    @slot = {}
+    @from = []
+    @to = []
+    @floor = []
+    @roof = []
+    @cx = []
+    @cy = []
+    @hu = []
+    @hv = []
+    @way = []
+    @flags = []
+    @high = range(LEVELS + 1).map(|_| {}).collect()
+    @lee = range(LEVELS + 1).map(|_| {}).collect()
+    let sorted = marks.sorted_by(|((i, j), r)| (j * GX + i, -r[1]))
+    for q, (
+      (i, j),
+      (floor, roof, x, y, hu, hv, w, flags),
+    ) in sorted.enumerate() {
+      let c = j * GX + i
+      if !@slot.has(c) {
+        @slot[c] = @from.size()
+        @from.push(q)
+        @to.push(q)
+      }
+      @to[@slot[c]] = q + 1
+      @floor.push(to_float(floor) * ROOF_STEP)
+      @roof.push(to_float(roof) * ROOF_STEP)
+      @cx.push(area.X0 + to_float(i) * CELL + (to_float(x) + 0.5) * CENTRE_STEP)
+      @cy.push(area.Y0 + to_float(j) * CELL + (to_float(y) + 0.5) * CENTRE_STEP)
+      @hu.push(to_float(hu) * HALF_STEP)
+      @hv.push(to_float(hv) * HALF_STEP)
+      @way.push(w)
+      @flags.push(flags)
+      for l in 1..LEVELS + 1 {
+        let b = (j >> l) * (GX >> l) + (i >> l)
+        @high[l][b] = Math.max(@high[l].get(b, 0), roof)
+        @lee[l][b] = Math.max(@lee[l].get(b, 0), roof) if flags & LEE != 0
+      }
+    }
+  }
+}
+
+# solids_landmarks.bin's pieces, held once on this thread and shared by
+# every Solids of the asset after (Marks are not changed)
+mut shared_marks = nil
+
+fn asset_marks() {
+  shared_marks = shared_marks ?? Marks(unpack_marks(data.load(MARKS_ASSET)))
+  shared_marks
+}
+
+class Solids {
+  # `bytes` solids.bin's (what `pack` gives: a test's), or none for the
+  # asset in data/, read a part at a time; `marks` the landmarks' pieces
+  # (world/landmark_solids.cul's), or none: solids_landmarks.bin's with the
+  # asset, none with a test's bytes.
+  new(@bytes = nil, *, marks = nil) {
+    # how many parts of the file were asked for: what a test of what is read
+    # when counts
+    @reads = 0
+    let head = String.unpack('u32', self.part(0, 8))
+    throw "solids.bin has {head[0]} tiles, the area {area.NX * area.NY}: make it again (tools/solids.cul)" if head[0] !=
+      area.NX * area.NY
+    throw "solids.bin has {head[1]} cells a tile's side, {PER_TILE} are read" if head[1] !=
+      PER_TILE
+    let n = head[0]
+    let table = self.part(8, 4 * n + 4)
+    @slots = String.unpack('i32', table, count: n)
+    # how many tiles have pieces, a slot each
+    @filled = String.unpack('u32', table, at: 4 * n, count: 1)[0]
+    @bases = String.unpack('u32', self.part(12 + 4 * n, 4 * @filled))
+    @starts_at = 12 + 4 * n + 4 * @filled
+    @starts_size = 2 * (PER_TILE * PER_TILE + 1)
+    let levels_at = @starts_at + @starts_size * @filled
+    let levels = String.unpack('u32', self.part(levels_at, 4))[0]
+    throw "solids.bin keeps {levels} levels of blocks, {LEVELS} are read" if levels !=
+      LEVELS
+    # each level's blocks' highest roofs, and where a level's start in them
+    mut size = 0
+    @level_at = [0]
+    for l in 1..LEVELS + 1 {
+      @level_at.push(size)
+      size += 2 * (GX >> l) * (GY >> l)
+    }
+    @roofs = self.part(levels_at + 4, size)
+    @pieces_at = levels_at + 4 + size + 4
+    # The tiles read, KEEP at most: the slot of each and its (cells' starts,
+    # pieces); the next read takes the place of the one read longest ago.
+    @kept = repeat(KEEP, -1)
+    @parts = repeat(KEEP, ('', ''))
+    @next = 0
+    # the tile a question reads: its slot, its cells' starts and its pieces
+    @slot = -1
+    @starts = ''
+    @pieces = ''
+    # what a question reads into: one value, a cell's two starts, a chunk of
+    # pieces
+    @one = [0]
+    @two = [0, 0]
+    @chunk = repeat(CHUNK * BYTES, 0)
+    # the cell a question reads, its pieces from @from to @to of its tile's,
+    # its corner
+    @from = 0
+    @to = 0
+    @x0 = 0.0
+    @y0 = 0.0
+    # the one point `about` reads, and the floor a scan has come to
+    @px = [0.0]
+    @py = [0.0]
+    @pz = [0.0]
+    @found = NONE
+    # the last answer `highest` gave: its level, block and blocks round it,
+    # and roof
+    @high_l = -1
+    @high_i = -1
+    @high_j = -1
+    @high_k = -1
+    @high = NONE
+    # the box a scan reads round its points, up to the highest of them, and
+    # the flags of the piece the last point found inside was in (0: a
+    # building's; -1 when none was)
+    @bx0 = 0.0
+    @bx1 = 0.0
+    @by0 = 0.0
+    @by1 = 0.0
+    @bz1 = 0.0
+    @flags = -1
+    @marks = cond {
+      marks != nil => Marks(marks),
+      @bytes == nil => asset_marks(),
+      _ => Marks([]),
+    }
+  }
+
+  # What the last point `first_inside` found was inside: 'bridge' or
+  # 'building' (a landmark that is no bridge's is one), '' when it found
+  # none.
+  get struck() {
+    cond {
+      @flags < 0 => '',
+      @flags & BRIDGE != 0 => 'bridge',
+      _ => 'building',
+    }
+  }
+
+  # The file's `size` bytes from `at`: a view into the bytes it was given, or
+  # read from the asset now. A read past a part's end is an error either way.
+  part(at, size) {
+    @reads += 1
+    @bytes == nil
+      ? data.load_part(ASSET, at, size)
+      : @bytes.slice(at, at + size)
+  }
+
+  # how many of the file's bytes it keeps to read from: the blocks' roofs and
+  # the tiles kept
+  get held() {
+    @roofs.size() +
+      @parts.map(|(starts, pieces)| starts.size() + pieces.size()).sum()
+  }
+
+  # Make the tile of `slot` the one the questions read: one of those kept,
+  # or read now, its cells' starts and then its pieces with a chunk's bytes
+  # past them (the next tile's or the file's zeros, so a read of a chunk
+  # from its last piece stays in what was read).
+  take(slot) {
+    mut k = @kept.index_of(slot)
+    if k < 0 {
+      let starts = self.part(@starts_at + @starts_size * slot, @starts_size)
+      let count = String.unpack(
+        'u16',
+        starts,
+        at: @starts_size - 2,
+        count: 1,
+      )[0]
+      let pieces = self.part(
+        @pieces_at + BYTES * @bases[slot],
+        BYTES * (count + CHUNK),
+      )
+      k = @next
+      @next = (k + 1) % KEEP
+      @kept[k] = slot
+      @parts[k] = (starts, pieces)
+    }
+    let (starts, pieces) = @parts[k]
+    @slot = slot
+    @starts = starts
+    @pieces = pieces
+  }
+
+  # Ready cell (i, j) of the grid for reading: whether it has any pieces.
+  open(i, j) {
+    let slot = @slots[j / PER_TILE * area.NX + i / PER_TILE]
+    return false if slot < 0
+    self.take(slot) if slot != @slot
+    let cell = j % PER_TILE * PER_TILE + i % PER_TILE
+    String.unpack('u16', @starts, at: 2 * cell, into: @two)
+    @from = @two[0]
+    @to = @two[1]
+    @x0 = area.X0 + to_float(i) * CELL
+    @y0 = area.Y0 + to_float(j) * CELL
+    @from < @to
+  }
+
+  # The roof (dm above sea level) of the first piece of the cell opened, the
+  # highest of its pieces.
+  first_roof() {
+    String.unpack('u16', @pieces, at: BYTES * @from, into: @one)
+    @one[0]
+  }
+
+  # Reads the cells round the first `n` points of `xs`, `ys`, `zs` (z m
+  # above sea level), each only as far as its pieces stand higher than the
+  # floor (@found), and of the landmarks' only those with the flags `need`.
+  # With `r` under 0, the floor is the lowest point, and it gives the index
+  # of the first point found inside a piece (a piece is put to the points
+  # only where it can reach the box round them), or -1. With `r` 0 or more,
+  # of one point, the floor rises to the roof of each piece found whose
+  # middle is within `r` of it either way, and it gives -1, the highest such
+  # roof left in @found (the floor it began at, the point's z, when there is
+  # none).
+  scan(xs, ys, zs, n, r, need) {
+    mut x0 = xs[0]
+    mut x1 = x0
+    mut y0 = ys[0]
+    mut y1 = y0
+    mut low = zs[0]
+    mut high = low
+    for k in 1..n {
+      x0 = Math.min(x0, xs[k])
+      x1 = Math.max(x1, xs[k])
+      y0 = Math.min(y0, ys[k])
+      y1 = Math.max(y1, ys[k])
+      low = Math.min(low, zs[k])
+      high = Math.max(high, zs[k])
+    }
+    let middles = r >= 0.0
+    let margin = middles ? r : REACH
+    let i0 = cell_of(x0 - margin - area.X0, GX)
+    let i1 = cell_of(x1 + margin - area.X0, GX)
+    let j0 = cell_of(y0 - margin - area.Y0, GY)
+    let j1 = cell_of(y1 + margin - area.Y0, GY)
+    let buf = @chunk
+    @found = low
+    @bx0 = x0
+    @bx1 = x1
+    @by0 = y0
+    @by1 = y1
+    @bz1 = high
+    @flags = -1
+    for j in j0..j1 + 1 {
+      for i in i0..i1 + 1 {
+        let m = self.scan_marks(j * GX + i, xs, ys, zs, n, r, need)
+        return m if m >= 0
+        continue unless self.open(i, j) &&
+          to_float(self.first_roof()) * ROOF_STEP > @found
+        mut at = @from
+        cell: while at < @to {
+          String.unpack('u8', @pieces, at: BYTES * at, into: buf)
+          for c in 0..Math.min(CHUNK, @to - at) {
+            let o = BYTES * c
+            let roof = to_float(buf[o] + 256 * buf[o + 1]) * ROOF_STEP
+            # the rest of the cell is no higher
+            break cell if roof <= @found
+            let cx = @x0 + (to_float(buf[o + 2]) + 0.5) * CENTRE_STEP
+            let cy = @y0 + (to_float(buf[o + 3]) + 0.5) * CENTRE_STEP
+            if middles {
+              if Math.abs(cx - x0) <= r && Math.abs(cy - y0) <= r {
+                @found = roof
+                break cell
+              }
+              continue
+            }
+            let hu = to_float(buf[o + 4]) * HALF_STEP
+            let hv = to_float(buf[o + 5]) * HALF_STEP
+            let reach = hu + hv
+            continue if cx + reach < x0 ||
+              cx - reach > x1 ||
+              cy + reach < y0 ||
+              cy - reach > y1
+            let cw = COS[buf[o + 6]]
+            let sw = SIN[buf[o + 6]]
+            for k in 0..n {
+              continue if zs[k] >= roof
+              let dx = xs[k] - cx
+              let dy = ys[k] - cy
+              if Math.abs(dx * cw + dy * sw) <= hu &&
+                  Math.abs(dy * cw - dx * sw) <= hv {
+                @flags = 0
+                return k
+              }
+            }
+          }
+          at += CHUNK
+        }
+      }
+    }
+    -1
+  }
+
+  # `scan`'s reading of the landmarks' pieces of cell `c` (j * GX + i) with
+  # the flags `need`, its box and floor as it left them: each piece from its
+  # floor to its roof, one whose floor is over the highest point passed by.
+  scan_marks(c, xs, ys, zs, n, r, need) {
+    let m = @marks
+    let s = m.slot.get(c, -1)
+    return -1 if s < 0
+    for q in m.from[s]..m.to[s] {
+      let roof = m.roof[q]
+      # the rest of the cell is no higher
+      break if roof <= @found
+      continue if m.flags[q] & need != need
+      let cx = m.cx[q]
+      let cy = m.cy[q]
+      if r >= 0.0 {
+        if Math.abs(cx - @bx0) <= r && Math.abs(cy - @by0) <= r {
+          @found = roof
+          break
+        }
+        continue
+      }
+      let floor = m.floor[q]
+      continue if floor > @bz1
+      let hu = m.hu[q]
+      let hv = m.hv[q]
+      let reach = hu + hv
+      continue if cx + reach < @bx0 ||
+        cx - reach > @bx1 ||
+        cy + reach < @by0 ||
+        cy - reach > @by1
+      let cw = COS[m.way[q]]
+      let sw = SIN[m.way[q]]
+      for k in 0..n {
+        continue if zs[k] >= roof || zs[k] < floor
+        let dx = xs[k] - cx
+        let dy = ys[k] - cy
+        if Math.abs(dx * cw + dy * sw) <= hu &&
+            Math.abs(dy * cw - dx * sw) <= hv {
+          @flags = m.flags[q]
+          return k
+        }
+      }
+    }
+    -1
+  }
+
+  # The index of the first of the first `n` points of `xs`, `ys`, `zs` (z m
+  # above sea level) found inside a building, or -1 when none is: the
+  # aircraft's parts, its whole reach read in one pass.
+  first_inside(xs, ys, zs, n) {
+    self.scan(xs, ys, zs, n, -1.0, 0)
+  }
+
+  # The least level whose blocks are `wide` m or more across, the largest's
+  # (a tile's) past that.
+  level_for(wide) {
+    mut l = 1
+    while l < LEVELS && CELL * to_float(1 << l) < wide {
+      l += 1
+    }
+    l
+  }
+
+  # The highest roof (dm above sea level, 0 where none) of block (i, j) of
+  # level l: of the buildings' pieces and of the landmarks' of `marks`
+  # (Marks' `high` or `lee`).
+  block(l, i, j, marks) {
+    let b = j * (GX >> l) + i
+    String.unpack('u16', @roofs, at: @level_at[l] + 2 * b, into: @one)
+    Math.max(@one[0], marks[l].get(b, 0))
+  }
+
+  # How high (m above sea level) the buildings about (x, y) stand, over a
+  # square about `wide` m a side, or NONE where none does: up to two cells
+  # wide, the highest of the pieces whose middles are in the square; wider,
+  # the highest of the block of the least level at least that wide that the
+  # point is in. NONE off the grid of tiles. An estimate of what stands there
+  # (the lee's, sim/lee.cul), not a bound. With `standing` false the
+  # landmarks' pieces held up off the ground (a bridge's deck) count too.
+  about(x, y, wide, *, standing = true) {
+    let gx = x - area.X0
+    let gy = y - area.Y0
+    return NONE if gx < 0.0 ||
+      gy < 0.0 ||
+      gx >= to_float(GX) * CELL ||
+      gy >= to_float(GY) * CELL
+    if wide <= 2.0 * CELL {
+      @px[0] = x
+      @py[0] = y
+      @pz[0] = NONE
+      self.scan(@px, @py, @pz, 1, wide / 2.0, standing ? LEE : 0)
+      return @found
+    }
+    let l = self.level_for(wide)
+    let size = CELL * to_float(1 << l)
+    let top = self.block(
+      l,
+      to_long(Math.floor(gx / size)),
+      to_long(Math.floor(gy / size)),
+      standing ? @marks.lee : @marks.high,
+    )
+    top > 0 ? to_float(top) * ROOF_STEP : NONE
+  }
+
+  # The highest roof (m above sea level) of a building that may stand within
+  # `reach` m of (x, y), or NONE, so no point that near is inside a building
+  # if it is higher: the highest of the blocks round the one (x, y) is in, of
+  # the least level whose blocks are as wide as the reach and a piece's
+  # (REACH), so that nine of them cover it (more of the largest, a tile's,
+  # past that). Kept for that block, which an aircraft asks about for a
+  # second or so on end, so the question is a few comparisons until it
+  # crosses into the next; what is kept is this answer alone, so keeping it
+  # changes no answer.
+  highest(x, y, reach) {
+    let r = reach + REACH
+    let l = self.level_for(r)
+    let size = CELL * to_float(1 << l)
+    let k = to_long(Math.ceil(r / size))
+    let nx = GX >> l
+    let ny = GY >> l
+    let i = Math.clamp(to_long(Math.floor((x - area.X0) / size)), 0, nx - 1)
+    let j = Math.clamp(to_long(Math.floor((y - area.Y0) / size)), 0, ny - 1)
+    return @high if l == @high_l && i == @high_i && j == @high_j && k == @high_k
+    mut best = 0
+    for b in Math.max(j - k, 0)..Math.min(j + k, ny - 1) + 1 {
+      for a in Math.max(i - k, 0)..Math.min(i + k, nx - 1) + 1 {
+        best = Math.max(best, self.block(l, a, b, @marks.high))
+      }
+    }
+    @high_l = l
+    @high_i = i
+    @high_j = j
+    @high_k = k
+    @high = best > 0 ? to_float(best) * ROOF_STEP : NONE
+    @high
+  }
+}
+
+# A piece the outline leaves this much of uncovered, or less, is kept whole:
+# a share of the piece, or a strip along its longer side so many metres wide
+# (as far as the box reaches past the outline, about)
+let SPARE_SHARE = 0.1
+let SPARE_M = 3.0
+# and one no wider than this either way is kept whatever it leaves
+let FINEST_M = 4.0
+# A piece is halved across its longer side; one no more than this longer
+# than wide, m, is halved across its length (u). A square, or a square
+# turned on its corner, is as long as it is wide to the last bits of the
+# sines and cosines that turned it, which the machines' C libraries round
+# apart: so every machine cuts it alike.
+let SAME_M = 1e-6
+
+# The pieces of the box round the footprint `pts` ([x, y, ...]) whose roof
+# is `roof` m above sea level, as solids.bin keeps them: [(cell, record)],
+# `cell` the (i, j) of the grid its middle is in, `record` the 7 bytes'
+# values (roof, x, y, half along, half across, way). The box is along the
+# way the edges run, cut into pieces no longer than a cell either way; a
+# piece the outline leaves more of uncovered than SPARE_SHARE and a strip
+# SPARE_M wide is halved across its longer side, down to FINEST_M, and a
+# piece the outline
+# misses is dropped: a curved terminal or an L-shaped hangar claims its own
+# ground, not the apron round it. A piece whose middle is off the grid of
+# tiles, past the area, is dropped too.
+fn pieces(pts, roof) {
+  let (ec, es) = poly.edge_sums(pts)
+  let w = data.way_steps(ec, es, steps: WAYS)
+  let (c, s) = (COS[w], SIN[w])
+  # the outline along the way (u) and across it (v)
+  let n = pts.size() / 2
+  let uv = repeat(2 * n, 0.0)
+  mut (u0, u1, v0, v1) = (Math.inf, -Math.inf, Math.inf, -Math.inf)
+  for k in 0..n {
+    let (x, y) = (pts[2 * k], pts[2 * k + 1])
+    let u = x * c + y * s
+    let v = y * c - x * s
+    uv[2 * k] = u
+    uv[2 * k + 1] = v
+    u0 = Math.min(u0, u)
+    u1 = Math.max(u1, u)
+    v0 = Math.min(v0, v)
+    v1 = Math.max(v1, v)
+  }
+  let top = Math.clamp(to_long(Math.ceil(roof / ROOF_STEP)), 0, TOP_STEPS)
+  # the half lengths, over the error of the middle's step either way
+  let slack = Math.sqrt(2.0) * CENTRE_STEP / 2.0
+  let half = |d| Math.min(
+    255,
+    to_long(Math.ceil((d / 2.0 + slack) / HALF_STEP)),
+  )
+  let step = |v, o| Math.clamp(
+    to_long(Math.floor((v - o) / CENTRE_STEP)),
+    0,
+    255,
+  )
+  let out = []
+  let keep = fn (ua, ub, va, vb) {
+    let (um, vm) = ((ua + ub) / 2.0, (va + vb) / 2.0)
+    let x = um * c - vm * s
+    let y = um * s + vm * c
+    let i = to_long(Math.floor((x - area.X0) / CELL))
+    let j = to_long(Math.floor((y - area.Y0) / CELL))
+    return if i < 0 || i >= GX || j < 0 || j >= GY
+    out.push((
+      (i, j),
+      (
+        top,
+        step(x, area.X0 + to_float(i) * CELL),
+        step(y, area.Y0 + to_float(j) * CELL),
+        half(ub - ua),
+        half(vb - va),
+        w,
+      ),
+    ))
+  }
+  # pieces no longer than a cell either way, each fitted to the outline
+  let nu = Math.max(1, to_long(Math.ceil((u1 - u0) / CELL)))
+  let nv = Math.max(1, to_long(Math.ceil((v1 - v0) / CELL)))
+  let (du, dv) = ((u1 - u0) / to_float(nu), (v1 - v0) / to_float(nv))
+  for a in 0..nu {
+    for b in 0..nv {
+      let ua = u0 + to_float(a) * du
+      let va = v0 + to_float(b) * dv
+      fit(uv, ua, ua + du, va, va + dv, keep)
+    }
+  }
+  out
+}
+
+# The box (ua..ub, va..vb) of the outline `uv`, given to `keep` whole when the
+# outline covers enough of it (or it is as fine as a piece goes), else in
+# halves across its longer side (SAME_M), each fitted again; none of it where
+# the outline misses it.
+fn fit(uv, ua, ub, va, vb, keep) {
+  let part = poly.clip_slab(poly.clip_slab(uv, 0, ua, ub), 1, va, vb)
+  return if part.size() < 6
+  let covered = Math.abs(poly.area2(part)) / 2.0
+  return if covered <= 0.0
+  let (lu, lv) = (ub - ua, vb - va)
+  let spare = lu * lv - covered
+  if spare <= Math.max(SPARE_SHARE * lu * lv, SPARE_M * Math.max(lu, lv)) ||
+      Math.max(lu, lv) <= FINEST_M {
+    keep(ua, ub, va, vb)
+  } else if lu >= lv - SAME_M {
+    let um = (ua + ub) / 2.0
+    fit(uv, ua, um, va, vb, keep)
+    fit(uv, um, ub, va, vb, keep)
+  } else {
+    let vm = (va + vb) / 2.0
+    fit(uv, ua, ub, va, vm, keep)
+    fit(uv, ua, ub, vm, vb, keep)
+  }
+}
+
+# solids.bin's bytes of the pieces, [(cell, record)] as `pieces` gives them.
+fn pack(all) {
+  let n = area.NX * area.NY
+  # each tile's pieces, by cell and highest roof first
+  let by_tile = range(n).map(|_| []).collect()
+  for ((i, j), rec) in all {
+    let t = j / PER_TILE * area.NX + i / PER_TILE
+    let cell = j % PER_TILE * PER_TILE + i % PER_TILE
+    by_tile[t].push((cell, rec))
+  }
+  let slots = repeat(n, -1)
+  let bases = []
+  let starts = []
+  let records = []
+  for t in 0..n {
+    continue if by_tile[t].empty()
+    let here = by_tile[t].sorted_by(|(
+      cell,
+      r,
+    )| (cell, -r[0], r[1], r[2], r[3], r[4], r[5]))
+    throw "solids: tile {t} has {here.size()} pieces, more than a u16 counts" if here.size() >
+      65535
+    slots[t] = bases.size()
+    bases.push(records.size() / BYTES)
+    mut at = 0
+    for cell in 0..PER_TILE * PER_TILE {
+      starts.push(at)
+      while at < here.size() && here[at][0] == cell {
+        at += 1
+      }
+    }
+    starts.push(at)
+    for (_, (roof, x, y, hu, hv, w)) in here {
+      records.extend([roof & 255, roof >> 8, x, y, hu, hv, w])
+    }
+  }
+  String.pack('u32', [n, PER_TILE]) +
+    String.pack('i32', slots) +
+    String.pack('u32', [bases.size()]) +
+    String.pack('u32', bases) +
+    String.pack('u16', starts) +
+    String.pack('u32', [LEVELS]) +
+    levels(all).map(|v| String.pack('u16', v)).join('') +
+    String.pack('u32', [records.size() / BYTES]) +
+    String.pack('u8', records) +
+    String.pack('u8', repeat(CHUNK * BYTES, 0))
+}
+
+# Each level's blocks' highest roofs (dm above sea level, 0 where there is
+# no piece), of the pieces [(cell, record)]: level 1's of the cells' two by
+# two, each next of the last's two by two, the south row first.
+fn levels(all) {
+  mut last = repeat((GX >> 1) * (GY >> 1), 0)
+  for ((i, j), rec) in all {
+    let k = (j >> 1) * (GX >> 1) + (i >> 1)
+    last[k] = Math.max(last[k], rec[0])
+  }
+  let out = [last]
+  for l in 2..LEVELS + 1 {
+    let (nx, ny) = (GX >> l, GY >> l)
+    let wide = GX >> l - 1
+    let next = repeat(nx * ny, 0)
+    for j in 0..ny {
+      for i in 0..nx {
+        let k = 2 * j * wide + 2 * i
+        next[j * nx +
+          i] = Math.max(
+          Math.max(last[k], last[k + 1]),
+          Math.max(last[k + wide], last[k + wide + 1]),
+        )
+      }
+    }
+    out.push(next)
+    last = next
+  }
+  out
+}
+
+# solids_landmarks.bin's bytes of the landmarks' pieces [(cell, record)]
+# (world/landmark_solids.cul's: record (floor, roof, x, y, half along, half
+# across, way, flags), floor and roof in dm above sea level): their count
+# (u32), then each one's cell (i, j) and record, MARK_VALUES u16 a piece.
+fn pack_marks(all) {
+  String.pack(
+    'u32',
+    [all.size()],
+  ) + String.pack('u16', all.flat_map(fn ((
+    (i, j),
+    (floor, roof, x, y, hu, hv, w, flags),
+  )) {
+    [i, j, floor, roof, x, y, hu, hv, w, flags]
+  }))
+}
+
+# The pieces [(cell, record)] of solids_landmarks.bin's `bytes` (`pack_marks`).
+fn unpack_marks(bytes) {
+  let n = String.unpack('u32', bytes, count: 1)[0]
+  let v = String.unpack('u16', bytes, at: 4, count: MARK_VALUES * n)
+  iota(n).map(|q| {
+    let o = MARK_VALUES * q
+    (
+      (v[o], v[o + 1]),
+      (
+        v[o + 2],
+        v[o + 3],
+        v[o + 4],
+        v[o + 5],
+        v[o + 6],
+        v[o + 7],
+        v[o + 8],
+        v[o + 9],
+      ),
+    )
+  })
+}
+
+# The buildings of the area, read from data/ as they are asked about.
+fn load() {
+  data.check_made_of_buildings('solids', 'tools/solids.cul')
+  Solids()
+}
+
+# The buildings load() reads, made once on this thread when first asked for
+# and shared by every flight after. What a Solids keeps between questions is
+# its last answer and the tiles lately read, so sharing it changes no answer.
+mut shared_solids = nil
+
+fn shared() {
+  shared_solids = shared_solids ?? load()
+  shared_solids
+}
+
+export {ASSET, MARKS_ASSET, BRIDGE, LEE, ROOF_STEP, TOP_STEPS, PER_TILE, CELL, REACH, NONE, KEEP, Solids, pieces, pack, pack_marks, unpack_marks, load, shared}

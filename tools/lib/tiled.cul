@@ -1,0 +1,72 @@
+# The container of every layer that is looked up by tile (world/data.cul reads
+# it, world/data/README.md gives the layout): the area's 2 km tiles
+# (world/area.cul), a record list per cell of the grid round them, empty for
+# a cell outside the area. The tile index is row-major with the south row
+# first (area.tile_of). What a record holds is the layer's own business.
+
+import area from '../../world/area.cul'
+import clip from './clip.cul'
+
+# `buckets`: one array of packed records (Strings) per cell of the grid; a
+# cell outside the area has none.
+fn pack(buckets) {
+  let n = area.NX * area.NY
+  throw "{buckets.size()} tiles, the grid has {n}" if buckets.size() != n
+  let stray = range(n).filter(|k| !area.has(k) && !buckets[k].empty()).collect()
+  throw "records outside the area, in cells {stray}" if !stray.empty()
+  let blobs = buckets.map(|b| b.join(''))
+  mut index = []
+  mut at = 0
+  for i in 0..n {
+    index.push(at)
+    index.push(buckets[i].size())
+    at += blobs[i].size()
+  }
+  String.pack('u32', [n]) + String.pack('u32', index) + blobs.join('')
+}
+
+# an empty record list for each cell of the grid
+fn empty() {
+  range(area.NX * area.NY).map(|k| []).collect()
+}
+
+# The directory `dir` of a layer that is a file per tile ("<tile>.<ext>",
+# the tile as four digits), made if missing, and holding the area's tiles'
+# files only: one left from an earlier area would be built into the game.
+# Returns `dir`.
+fn tile_dir(dir, ext) {
+  FS.mkdir(dir)
+  let names = area.TILES.map(|k| "{k:04}.{ext}").to_set()
+  for f in FS.list_dir(dir) {
+    FS.remove("{dir}/{f}") unless names.contains(f)
+  }
+  dir
+}
+
+# Cut the polyline `pts` (plane coordinates) to the tiles, simplified to `tol`
+# metres and each tile grown by `margin`, and put one record in each tile it
+# touches: `head(n, along, length)` packs the record's fixed fields ending in
+# the vertex count n (`along`, how far along the whole line the piece begins,
+# `length`, the whole line's, both metres), then come the n i16 dm pairs.
+# Returns (records, vertices).
+fn put_line(buckets, pts, tol, margin, head) {
+  # on the grid the records keep (dm), so every tile's piece of the line
+  # measures the same lengths between its points
+  let line = clip.simplify(pts, tol).map(|v| Math.round(v * 10.0) / 10.0)
+  return (0, 0) if line.size() < 4
+  let length = range(line.size() / 2 - 1)
+    .map(|i| Math.sqrt((line[2 * i + 2] - line[2 * i]) ** 2 +
+      (line[2 * i + 3] - line[2 * i + 1]) ** 2))
+    .sum()
+  mut (records, vertices) = (0, 0)
+  for (k, piece, along) in clip.polyline_tiles(line, margin) {
+    let n = piece.size() / 2
+    buckets[k].push(head(n, along, length) +
+      String.pack('i16', clip.rel_dm(k, piece)))
+    records += 1
+    vertices += n
+  }
+  (records, vertices)
+}
+
+export {pack, empty, tile_dir, put_line}

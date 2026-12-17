@@ -1,0 +1,112 @@
+# Which characters a TrueType/OpenType font has a glyph for, read from its
+# cmap table: what picks the font a run of text is drawn in (a language's
+# font, else another's that has the character), and what the tests check a
+# table's characters against. Makes values only: it reads bytes, so the
+# tests read it.
+#
+#   let has = cmap.Coverage(FS.read('render/art/fonts/B612-Bold.ttf'))
+#   has.has(0x41)        # true: 'A'
+#   has.has(0x3042)      # false: U+3042, hiragana a
+#
+# A font maps its characters in a subtable of the cmap: format 12 (groups
+# of code points, any plane) where the font has characters past U+FFFF,
+# else format 4 (the Basic Multilingual Plane in segments). The Unicode
+# subtables (platform 3, encodings 10 and 1; platform 0) are read, the
+# fullest first.
+
+# the subtables read, best first: (platform, encoding, format)
+let WANTED = [(3, 10, 12), (0, 4, 12), (0, 6, 12), (3, 1, 4), (0, 3, 4)]
+
+fn u16(d, at) {
+  String.unpack('u16', d, at:, count: 1, endian: 'big')[0]
+}
+
+fn u32(d, at) {
+  String.unpack('u32', d, at:, count: 1, endian: 'big')[0]
+}
+
+# the offset of the table `tag` in font `d`, nil when it has none
+fn table(d, tag) {
+  for i in 0..u16(d, 4) {
+    let rec = 12 + 16 * i
+    return u32(d, rec + 8) if d.slice(rec, rec + 4) == tag
+  }
+  nil
+}
+
+class Coverage {
+  # `bytes` a font's file
+  new(bytes) {
+    @d = bytes
+    # the ranges, each [first, last, how]: `how` nil when every code point
+    # in it has a glyph (format 12's groups), else the format 4 segment's
+    # (delta, offset of its idRangeOffset word) to look each one up
+    @ranges = []
+    let cmap = table(bytes, 'cmap')
+    throw 'cmap: the font has no cmap table' if cmap == nil
+    mut subs = {}
+    for i in 0..u16(bytes, cmap + 2) {
+      let rec = cmap + 4 + 8 * i
+      let at = cmap + u32(bytes, rec + 4)
+      subs["{u16(bytes, rec)}.{u16(bytes, rec + 2)}.{u16(bytes, at)}"] = at
+    }
+    let pick = WANTED.find(|(pl, en, fo)| subs.has("{pl}.{en}.{fo}"))
+    throw 'cmap: the font has no Unicode subtable' if pick == nil
+    let (p, e, f) = pick
+    let at = subs["{p}.{e}.{f}"]
+    if f == 12 {
+      for g in 0..u32(bytes, at + 12) {
+        let rec = at + 16 + 12 * g
+        @ranges.push([u32(bytes, rec), u32(bytes, rec + 4), nil])
+      }
+    } else {
+      let n = u16(bytes, at + 6) / 2
+      let ends = at + 14
+      let starts = ends + 2 * n + 2
+      let deltas = starts + 2 * n
+      let offsets = deltas + 2 * n
+      for s in 0..n {
+        let first = u16(bytes, starts + 2 * s)
+        let last = u16(bytes, ends + 2 * s)
+        continue if first == 0xFFFF
+        @ranges.push([
+          first,
+          last,
+          (u16(bytes, deltas + 2 * s), offsets + 2 * s),
+        ])
+      }
+    }
+  }
+
+  # the font's file, read once: what a screen loads it from
+  get bytes() {
+    @d
+  }
+
+  # whether the font has a glyph for code point `c`
+  has(c) {
+    # the last range starting at or before c
+    mut (lo, hi) = (0, @ranges.size())
+    while lo < hi {
+      let mid = (lo + hi) / 2
+      if @ranges[mid][0] <= c {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    return false if lo == 0
+    let (first, last, how) = @ranges[lo - 1]
+    return false if c > last
+    return true if how == nil
+    let (delta, word) = how
+    # idRangeOffset 0: the glyph is c + delta; else the word it points to
+    # holds it (0, none), before delta is added
+    let ro = u16(@d, word)
+    let at = ro == 0 ? c : u16(@d, word + ro + 2 * (c - first))
+    return false if ro != 0 && at == 0
+    at + delta & 0xFFFF != 0
+  }
+}
+
+export {Coverage}

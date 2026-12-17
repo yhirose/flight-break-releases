@@ -1,0 +1,205 @@
+# The sky and the haze as values; what puts them
+# on screen is render/backdrop.cul.
+#
+# The sky is a dome around the eye, made once: rings of constant elevation a
+# degree apart, from the horizon up to where the zenith's colour begins, and
+# one at the zenith, with a strip of quads between each two. It follows the
+# eye's place but never its turn, so the rings stay circles of constant
+# elevation however the aircraft pitches, rolls or yaws, and nothing about
+# the camera has to be worked out each frame.
+#
+# Its colours are a time of day's (render/daytime.cul's `sky`, `s` below):
+# the stops' colours up the sky, and on the sun's side the glow of its
+# horizon, which tints the sky toward the glow's colour round the sun's
+# azimuth. Each vertex takes the colour at its own elevation and azimuth and
+# the GPU blends between them, so the sky changes smoothly both up it and
+# round it: no edge between steps of colour, and,
+# as the stops' corners are rounded, no line where the change speeds up or
+# slows down. The day has no glow: its colours are the stops' alone.
+#
+# The haze is Scene's height fog: its density falls off exponentially with
+# height, so the ground seen from high up stays clear and a far horizontal
+# view fades into the horizon's colour (away from the glow).
+
+import pal from './palette.cul'
+import area from '../world/area.cul'
+import units from '../sim/units.cul'
+
+# the elevations (degrees) of the sky's stops: the horizon, the mid sky, and
+# where the zenith's colour begins (render/art/daytime.toml gives each its
+# colour)
+let STOP_ELEVATIONS = [0.0, 12.0, 35.0]
+# the degrees either side of a stop over which the change of colour turns
+# (colour_at): wide enough that it turns by no more than a step a degree,
+# no wider than half the way between two stops, so two turns never overlap
+let ROUND = 4.0
+let GAPS = range(STOP_ELEVATIONS.size() -
+  1).map(|k| STOP_ELEVATIONS[k + 1] - STOP_ELEVATIONS[k])
+throw "sky: two stops closer than twice ROUND" if GAPS.any(|g| g < 2.0 * ROUND)
+# the elevations (degrees) of the dome's rings: from the horizon up one
+# degree at a time to past where the zenith's colour begins, then the zenith.
+# A degree is short enough that the GPU's straight blend between two rings
+# stays within a fraction of a byte of the curve, which bends by no more than
+# a step or two a degree (tests/render/test_sky.cul)
+let RINGS = range(to_long(STOP_ELEVATIONS[-1] + ROUND) + 2)
+  .collect()
+  .map(|k| to_float(k)) +
+  [90.0]
+
+# the haze: sea level sees this far (m) through the air, the density falling
+# by e every scale height (m)
+let HAZE_VISIBILITY_M = 30000.0
+let HAZE_SCALE_HEIGHT_M = 1200.0
+# The air thickens over the band in from the area's edge (world/area.cul): at
+# the edge itself sea level sees EDGE_VISIBILITY_M, the density falling by e
+# every EDGE_SCALE_HEIGHT_M, so the haze reaches the heights one flies at too
+let EDGE_VISIBILITY_M = 2000.0
+let EDGE_SCALE_HEIGHT_M = 3000.0
+
+# quads round the dome: a chord of a band's circle stays within a few
+# hundredths of a degree of it
+let SEGMENTS = 64
+
+# The haze for an eye `edge_m` metres inside the area's edge: (density per
+# metre at sea level, falloff per metre up), Scene's height fog's. The
+# haze of everywhere from the band's inner side on, the edge's at the edge,
+# and between them a smoothstep of the way across, in proportion (each
+# step nearer thickens it by the same share)
+fn haze(edge_m) {
+  let u = 1.0 - Math.clamp(edge_m / area.EDGE_BAND, 0.0, 1.0)
+  let t = u * u * (3.0 - 2.0 * u)
+  let vis = HAZE_VISIBILITY_M * (EDGE_VISIBILITY_M / HAZE_VISIBILITY_M) ** t
+  let scale = HAZE_SCALE_HEIGHT_M *
+    (EDGE_SCALE_HEIGHT_M / HAZE_SCALE_HEIGHT_M) ** t
+  (1.0 / vis, 1.0 / scale)
+}
+
+# the horizon's colour of sky `s`, which the haze fades toward and the
+# view's background is
+fn horizon(s) {
+  s.stops[0][1]
+}
+
+fn zenith(s) {
+  s.stops[-1][1]
+}
+
+# The sky's stops joined as straight mixes in linear light (each channel
+# `ys` at elevations `xs`, flat beyond the ends), at `e` degrees up.
+fn straight(xs, ys, e) {
+  return ys[0] if e <= xs[0]
+  return ys[-1] if e >= xs[-1]
+  mut k = 0
+  while e > xs[k + 1] {
+    k += 1
+  }
+  ys[k] + (ys[k + 1] - ys[k]) * (e - xs[k]) / (xs[k + 1] - xs[k])
+}
+
+# The stops in linear light, a sky's `curve` (render/daytime.cul's sky_at
+# makes it once a sky, as colour_at reads it for every vertex of the dome):
+# the stops' elevations, and each channel's values there.
+fn curve(stops) {
+  let xs = stops.map(|(at, _)| at)
+  let channels = range(3)
+    .map(|i| stops.map(|(_, c)| pal.to_linear(c[i])))
+    .collect()
+  {xs, channels}
+}
+
+# The sky's colour at `e` degrees of elevation, before the glow: each
+# channel mixed straight between the stops in linear light (straight), and
+# round each stop above the horizon, where the mix turns, within ROUND
+# degrees of it, a parabola that leaves the line before and joins the one
+# after at their own slopes (a quadratic Bezier on the corner), so the
+# change never bends at a point; past the last stop's, the zenith's. The
+# horizon's stop keeps its colour, the haze's and the background's.
+fn colour_at(s, e) {
+  let (xs, channels) = (s.curve.xs, s.curve.channels)
+  return s.stops[0][1] if e <= xs[0]
+  return s.stops[-1][1] if e >= xs[-1] + ROUND
+  let ch = |ys| {
+    mut v = straight(xs, ys, e)
+    for k in 1..xs.size() {
+      continue if Math.abs(e - xs[k]) >= ROUND
+      let t = (e - xs[k] + ROUND) / (2.0 * ROUND)
+      let (
+        p0,
+        p2,
+      ) = (straight(xs, ys, xs[k] - ROUND), straight(xs, ys, xs[k] + ROUND))
+      v = (1.0 - t) * (1.0 - t) * p0 + 2.0 * t * (1.0 - t) * ys[k] + t * t * p2
+    }
+    pal.from_linear(v)
+  }
+  (ch(channels[0]), ch(channels[1]), ch(channels[2]))
+}
+
+# The share of the way to the glow's colour the sky goes at `e` degrees up
+# and `az` degrees clockwise from north: the most under the sun, less round
+# the horizon away from it and up the sky.
+fn glow_at(s, e, az) {
+  let g = s.glow
+  return 0.0 if g.t <= 0.0
+  let round = (1.0 + Math.cos((az - s.azimuth) * units.D2R)) / 2.0
+  g.t * round ** g.power * Math.exp(-Math.max(e, 0.0) / g.height)
+}
+
+# The sky's colour at `e` degrees up toward `az`, the glow in it.
+fn colour_toward(s, e, az) {
+  let base = colour_at(s, e)
+  let w = glow_at(s, e, az)
+  w <= 0.0 ? base : pal.mix(base, s.glow.colour, w)
+}
+
+# The rings either side of `e` degrees up, and how far between them it is:
+# (k, f), RINGS[k] <= e <= RINGS[k + 1] and f in [0, 1], as the dome blends
+# the two rings' colours there. Below the horizon the horizon's ring.
+fn ring_of(e) {
+  return (0, 0.0) if e <= RINGS[0]
+  mut k = 0
+  while k < RINGS.size() - 2 && e > RINGS[k + 1] {
+    k += 1
+  }
+  (k, Math.min((e - RINGS[k]) / (RINGS[k + 1] - RINGS[k]), 1.0))
+}
+
+# The dome's mesh of sky `s`, `radius` metres out, `segments` quads round:
+# {positions (x, y, z a vertex, Scene's axes, y up: x east, z south), colours
+# (r, g, b, a bytes a vertex), indices (three a triangle)}, all flat lists,
+# ready to pack. A ring of `segments + 1` vertices each of RINGS, the lowest
+# first, each vertex the colour toward its azimuth at its ring's elevation.
+fn dome(s, radius, segments = SEGMENTS) {
+  let (positions, colours, indices) = ([], [], [])
+  # each quad's corner: its way round (x, z) and its azimuth (degrees
+  # clockwise from north: x east is 90, z south 180)
+  let round = range(segments + 1).collect().map(|i| {
+    let a = i * 2.0 * Math.pi / segments
+    (Math.cos(a), Math.sin(a), 90.0 + a * units.R2D)
+  })
+  for ring in RINGS {
+    let (up, out) = (Math.sin(ring * units.D2R), Math.cos(ring * units.D2R))
+    for (c, sn, az) in round {
+      positions.push(radius * out * c)
+      positions.push(radius * up)
+      positions.push(radius * out * sn)
+      let (r, g, b) = colour_toward(s, ring, az)
+      colours.push(r)
+      colours.push(g)
+      colours.push(b)
+      colours.push(255)
+    }
+  }
+  # the strip between ring k and the one above
+  let per = segments + 1
+  for k in range(RINGS.size() - 1) {
+    for i in range(segments) {
+      let (lo, hi) = (k * per + i, (k + 1) * per + i)
+      for v in [lo, hi, hi + 1, lo, hi + 1, lo + 1] {
+        indices.push(v)
+      }
+    }
+  }
+  {positions, colours, indices}
+}
+
+export {STOP_ELEVATIONS, ROUND, RINGS, HAZE_VISIBILITY_M, HAZE_SCALE_HEIGHT_M, EDGE_VISIBILITY_M, EDGE_SCALE_HEIGHT_M, SEGMENTS, haze, horizon, zenith, curve, colour_at, glow_at, colour_toward, ring_of, dome}

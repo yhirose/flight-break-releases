@@ -1,0 +1,74 @@
+source = "FAA airport diagrams, d-TPP cycle 2612: the pavement's grey fills, fitted to runways.toml"
+cycle = "2612"
+weld_points = 0.035
+overlap_m = 2.0
+edge_m = 3.0
+reach_m = 300.0
+hole_fill_m2 = 1000.0
+curve_steps = 8
+area = "f42bee69a16d"
+
+[[airport]]
+name = "JFK"
+url = "https://aeronav.faa.gov/d-tpp/2612/00610AD.PDF"
+pieces = 487
+corners = 11282
+triangles = 10308
+welded = 869
+inserted = 64
+holes_filled = 0
+metres_per_point = 14.1089501839459
+turn_deg = -90.02760011436001
+worst_end_off_m = 15.69751488860718
+
+[[airport]]
+name = "TEB"
+url = "https://aeronav.faa.gov/d-tpp/2612/00890AD.PDF"
+pieces = 96
+corners = 1734
+triangles = 1542
+welded = 175
+inserted = 36
+holes_filled = 0
+metres_per_point = 5.995356330918223
+turn_deg = -0.18502123079019
+worst_end_off_m = 0.7680609971767846
+
+[[airport]]
+name = "LGA"
+url = "https://aeronav.faa.gov/d-tpp/2612/00289AD.PDF"
+pieces = 208
+corners = 3731
+triangles = 3315
+welded = 449
+inserted = 17
+holes_filled = 0
+metres_per_point = 7.211604214851317
+turn_deg = -90.06469765131509
+worst_end_off_m = 2.945619730708157
+
+[[airport]]
+name = "EWR"
+url = "https://aeronav.faa.gov/d-tpp/2612/00285AD.PDF"
+pieces = 366
+corners = 8852
+triangles = 8120
+welded = 797
+inserted = 46
+holes_filled = 2
+metres_per_point = 9.522265314271186
+turn_deg = -0.2650455896055553
+worst_end_off_m = 3.6050317621196033
+
+[[airport]]
+name = "SWF"
+url = "https://aeronav.faa.gov/d-tpp/2612/00450AD.PDF"
+pieces = 84
+corners = 1991
+triangles = 1823
+welded = 123
+inserted = 0
+holes_filled = 0
+metres_per_point = 9.870807900197788
+turn_deg = -90.21628720249005
+worst_end_off_m = 0.09821465150043582

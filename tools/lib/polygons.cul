@@ -1,0 +1,69 @@
+# Polygons (an outer ring and its holes, or several of them) into the tiles of
+# a tile container, one record per polygon per tile it touches (layout:
+# world/data/README.md, read by world/data.cul).
+
+import clip from './clip.cul'
+
+# Whether an edge of a ring runs between two vertices `pinned` marks (a Bool
+# per vertex of each ring, or nil).
+fn cut_at_pins(pinned) {
+  pinned != nil && pinned.any(fn (p) {
+    let n = p.size()
+    range(n).any(|i| p[i] && p[(i + 1) % n])
+  })
+}
+
+# Put the polygon `rings` (flat plane coordinates, closing point not
+# repeated) of `kind` into `buckets`. Rings are simplified to `tol` metres,
+# keeping the vertices `pinned` marks (a Bool per vertex of each ring,
+# tools/lib/clip.cul simplify); a polygon whose biggest ring is under
+# `min_area` square metres is dropped, unless an edge of it runs between two
+# pinned vertices (it is then a piece of something cut there, which its
+# neighbours meet). `stats` ({mut polygons, mut records, mut rings, mut
+# vertices}) counts what was put in.
+fn emit(buckets, kind, rings, tol, min_area, stats, *, pinned = nil) {
+  let simple = rings
+    .enumerate()
+    .map(|(i, r)| clip.simplify_ring(r, tol, pinned: pinned?[i]))
+    .filter(|r| !r.empty())
+    .collect()
+  return if simple.empty()
+  return if simple.map(|r| Math.abs(clip.area2(r)) / 2.0).max() < min_area &&
+    !cut_at_pins(pinned)
+  mut tiles = {}
+  mut order = []
+  for ring in simple {
+    for (k, cell) in clip.ring_tiles(ring) {
+      let key = to_string(k)
+      if !tiles.has(key) {
+        tiles[key] = []
+        order.push(k)
+      }
+      tiles[key].push(cell)
+    }
+  }
+  stats.polygons += 1
+  for k in order {
+    put(buckets, k, kind, tiles[to_string(k)], stats)
+  }
+}
+
+# Put one record of `kind` into tile `k`: `cells`, its rings already cut to
+# the tile (plane coordinates), filled even-odd.
+fn put(buckets, k, kind, cells, stats) {
+  buckets[k].push(String.pack('u16', [kind, cells.size()]) + rings(k, cells))
+  stats.records += 1
+  stats.rings += cells.size()
+  stats.vertices += cells.map(|c| c.size() / 2).sum()
+}
+
+# The rings of a record of tile `k` (plane coordinates): each a u16 vertex
+# count and its i16 dm pairs (world/data.cul rings_at reads them).
+fn rings(k, cells) {
+  cells
+    .map(|c| String.pack('u16', [c.size() / 2]) +
+      String.pack('i16', clip.rel_dm(k, c)))
+    .join('')
+}
+
+export {emit, put, rings}

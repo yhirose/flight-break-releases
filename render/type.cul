@@ -1,0 +1,94 @@
+# The game's lettering for its screens before a flight:
+# in the language's font (its table's `menus`: B612 Bold for English, IBM
+# Plex Sans JP Bold for Japanese, render/art/fonts/, their sources and
+# licences in render/art/README.md), and a character it lacks in the next
+# font that has it, rasterised at the window's own pixels, so the letters
+# are smooth however large the window. A font a size, made once.
+#
+# A size is B612's: every font is drawn with B612's em at that size and on
+# its baseline, so a size looks the same in every language (a font's size
+# in Scene is its ascent and descent, which differ from font to font) and
+# the layout made for it holds.
+#
+#   let type = Type(view, text.fonts('menus'), text.chars())
+#   let font = type.at(32)
+#   font.text('Fly', x, y, r, g, b)    # its top at y
+#   font.width('Fly')
+#   type.logo(84)                       # B612 alone: the game's name
+
+import lettering from './lettering.cul'
+
+# the font a size is measured in, and the game's name is drawn in
+let FILE = 'B612-Bold.ttf'
+
+# Text at one size in a Type's fonts
+class AtSize {
+  new(@view, @fonts, @n, @ref) {
+    # by run's font: (font, its size, how far it is drawn below the top, 0)
+    @made = {}
+  }
+
+  # the size, B612's
+  size() {
+    to_float(@n)
+  }
+
+  # run font `i`'s (font, size, drop, gap): its em B612's, its baseline on
+  # B612's
+  sized(i) {
+    if !@made.has(i) {
+      let (
+        f,
+        n,
+        drop,
+      ) = @fonts.fit(i, @n * @fonts.em(@ref), @fonts.baseline(@ref, @n))
+      @made[i] = (f, n, drop, 0.0)
+    }
+    @made[i]
+  }
+
+  # how wide `s` is
+  width(s) {
+    @fonts.width(s, |i| self.sized(i))
+  }
+
+  # `s` with its top at (x, y), in (r, g, b)
+  text(s, x, y, r, g, b) {
+    @fonts.draw(s, x, y, r, g, b, |i| self.sized(i))
+  }
+}
+
+# `size` as a whole number of pixels (8 at the least), and `cache`'s
+# `make(n)` at it, made once
+fn sized(cache, size, make) {
+  let n = Math.max(8, to_long(Math.round(size)))
+  cache[n] ??= make(n)
+  cache[n]
+}
+
+class Type {
+  # `fonts` the language's (ui/text.cul's fonts('menus')), `chars` every
+  # character it may draw (ui/text.cul's chars; empty: printable ASCII)
+  new(@view, fonts = [{font: FILE}], chars = '') {
+    let files = fonts.map(|f| f.font)
+    # B612 among them, or after them to measure by
+    let all = files.contains(FILE) ? files : files + [FILE]
+    @fonts = lettering.Fonts(view, all, chars)
+    @ref = @fonts.index(FILE)
+    @logo_fonts = lettering.Fonts(view, [FILE])
+    @sizes = {}
+    @logos = {}
+  }
+
+  # The text at `size` pixels
+  at(size) {
+    sized(@sizes, size, |n| AtSize(@view, @fonts, n, @ref))
+  }
+
+  # B612 alone at `size`, whatever the language: the game's name
+  logo(size) {
+    sized(@logos, size, |n| AtSize(@view, @logo_fonts, n, 0))
+  }
+}
+
+export {Type}

@@ -1,0 +1,22 @@
+args = []
+culebra = "culebra 0.9.0-49-g773b1563 (vm+jit)"
+machine = "Linux x86_64"
+rewrites = []
+tool = "tools/runways.cul"
+
+[cache]
+"ourairports/runways.csv" = "c3615350565be5722f32e798abbbf27af0a67673"
+"raw/faa/nasr/26_Nov_2026_APT_CSV.zip" = "08a074e83d1aa8c83f831e7efc83861343cecf9c"
+
+[code]
+"sim/units.cul" = "081b33347ef3de46fece21f679398de6587c71f2cb2cb616eb79f8c0b26a830e"
+"tools/lib/common.cul" = "e5648b9fe783448c19d8861e4056ec85160f47df6ef250ce8082ed692a70fce0"
+"tools/lib/nasr.cul" = "c3728088506d4b3ea44b736b974cfb4f7db8e0cb64fde094c29f58ad7b0f6d52"
+"tools/runways.cul" = "15712a6f105e5331e5267fe7f23784cca88548fc54ea3e29fa33745418a11777"
+"world/geo.cul" = "0a80a59c10eb65ae394a9940e174cb3db59e6823fde97ca4651270fce7b47815"
+
+[inputs]
+
+[outputs]
+"world/data/airports.toml" = "toml 0d2c089f5bd99ffe5bddc7f7f3b94cb7ac281268b8e360f02226c1cec522af4e"
+"world/data/runways.toml" = "toml 646a734dd304add4a530e66cca323d71f915235ba2bf51dab7a96b7344790ec0"

@@ -1,0 +1,382 @@
+# A flight's recording, its replay, and the comparison of two flights
+# within the regression tolerance (the state checkpoints, and regression
+# tests judged within a tolerance).
+#
+# A Recording holds what the model was given and what to check a second
+# flight against:
+#
+#   setup        what the model is built from (pilots/flight.cul `setup`)
+#   start        the tick of the first step recorded
+#   controls     one column per control; entry i is what the step from
+#                tick start + i received
+#   checkpoints  at the start and every `every` ticks: {tick, phase, state},
+#                the State before that tick's step (State.save()) and the
+#                pilot's phase then
+#   events       {tick, what: 'phase', phase} when the pilot's phase
+#                changes, {tick, what: 'touchdown'}; the tick is the one
+#                the step ended on
+#
+# The step depends on the State and the Controls alone (sim/README.md),
+# so a replay can start from any checkpoint. pilots/flight.cul's `replay`
+# flies one and records it in turn; `compare` checks the two recordings
+# at every checkpoint and event. Written to a file, a recording is gzipped
+# JSON: every Float prints as the shortest decimal that reads back to it,
+# so reading gives the same bits.
+
+import fdm from '../sim/fdm.cul'
+import units from '../sim/units.cul'
+
+let FORMAT = 2
+# a checkpoint every 10 s
+let EVERY = 1200
+# every field of the Controls the model is given
+let CONTROLS = fdm.Controls().keys()
+# how far two flights may part and still be the same
+# flight
+let TOLERANCE = {position: 0.01, velocity: 0.001, attitude: 0.01, ticks: 1}
+
+fn phase_of(pilot) {
+  pilot.phase ?? ''
+}
+
+# An event as the table names it: "phase climb", "touchdown".
+fn label(e) {
+  e.what == 'phase' ? "phase {e.phase}" : e.what
+}
+
+fn check_format(v) {
+  if v.format != FORMAT {
+    throw "recording: format {v.format}, this reads {FORMAT}"
+  }
+}
+
+class Recording {
+  new(@setup, @every, @start, @controls, @checkpoints, @events) {}
+
+  # The tick after the last step recorded.
+  get end() {
+    @start + @controls[CONTROLS[0]].size()
+  }
+
+  # The checkpoint at `tick`.
+  checkpoint(tick) {
+    let cp = @checkpoints.find(|k| k.tick == tick)
+    if cp == nil {
+      throw "no checkpoint at tick {tick} (every {@every} from {@start})"
+    }
+    cp
+  }
+
+  # The part from the checkpoint at `from` to tick `to`, to compare with a
+  # replay of that part. Shares its values with this one.
+  span(from, to) {
+    let inside = @start <= from && from <= to && to <= self.end
+    throw "span {from}..{to} is outside {@start}..{self.end}" unless inside
+    let (i, j) = (from - @start, to - @start)
+    Recording(
+      @setup,
+      @every,
+      from,
+      CONTROLS.map(|n| (n, @controls[n][i..j])).to_object(),
+      [self.checkpoint(from)] +
+        @checkpoints.filter(|cp| cp.tick > from && cp.tick <= to),
+      @events.filter(|e| e.tick > from && e.tick <= to),
+    )
+  }
+
+  # As plain data, and back.
+  to_data() {
+    {
+      format: FORMAT,
+      setup: @setup,
+      every: @every,
+      start: @start,
+      controls: @controls,
+      checkpoints: @checkpoints,
+      events: @events,
+    }
+  }
+
+  # The plain data of a recording made before the Controls or the State
+  # gained a field, in the shape this one writes: a control it lacks holds
+  # a fresh Controls' value every tick, a checkpoint's State a fresh
+  # State's, and the State's fields come in the order State.save() gives
+  # them (so a flight that matches it is identical to the last digit). A
+  # field it has that the model no longer does is an error: what it meant
+  # is not a default's to say. Whether the defaults fly the recorded
+  # flight is for `compare` to find out.
+  static upgrade(v) {
+    check_format(v)
+    let gone = v.controls.keys().find(|k| !CONTROLS.contains(k))
+    throw "recording: control {gone}, which the model no longer takes" if gone !=
+      nil
+    let c0 = fdm.Controls()
+    let n = v.controls[v.controls.keys()[0]].size()
+    let controls = CONTROLS
+      .map(|k| (k, v.controls.has(k) ? v.controls[k] : repeat(n, c0[k])))
+      .to_object()
+    # the spread keeps s0's order: State.save()'s
+    let s0 = fdm.State().save()
+    let checkpoints = v.checkpoints.map(|cp| {
+      let lost = cp.state.keys().find(|k| !s0.has(k))
+      throw "recording: State.{lost}, which the model no longer has" if lost !=
+        nil
+      {...cp, state: {...s0, ...cp.state}}
+    })
+    {...v, controls: controls, checkpoints: checkpoints}
+  }
+
+  static from_data(v) {
+    check_format(v)
+    # a recording made before the Controls changed is a stale reference
+    # (`upgrade` brings one up to date)
+    let have = v.controls.keys()
+    if have.to_set() != CONTROLS.to_set() {
+      throw "recording: controls {have}, the model takes {CONTROLS}"
+    }
+    Recording(v.setup, v.every, v.start, v.controls, v.checkpoints, v.events)
+  }
+
+  encode() {
+    JSON.stringify(self.to_data())
+  }
+
+  static decode(text) {
+    Recording.from_data(JSON.parse(text))
+  }
+
+  write(path) {
+    FS.write(path, Compress.gzip(self.encode()))
+  }
+
+  # A recording file's plain data, as `upgrade` and `from_data` take it.
+  static read_data(path) {
+    JSON.parse(Compress.gunzip(FS.read(path)))
+  }
+
+  static read(path) {
+    Recording.from_data(Recording.read_data(path))
+  }
+}
+
+# Records a Flight: made before its first step, given the Flight after
+# every step.
+class Recorder {
+  new(f, *, @every = EVERY) {
+    @setup = f.setup
+    @start = f.s.tick
+    @controls = CONTROLS.map(|n| (n, [])).to_object()
+    @phase = phase_of(f.pilot)
+    @checkpoints = [{tick: @start, phase: @phase, state: f.s.save()}]
+    @events = []
+  }
+
+  take(f) {
+    let (s, c) = (f.s, f.c)
+    for n in CONTROLS {
+      @controls[n].push(c[n])
+    }
+    let ph = phase_of(f.pilot)
+    if ph != @phase {
+      @phase = ph
+      @events.push({tick: s.tick, what: 'phase', phase: ph})
+    }
+    @events.push({tick: s.tick, what: 'touchdown'}) if f.o.touchdown
+    if s.tick % @every == 0 {
+      @checkpoints.push({tick: s.tick, phase: ph, state: s.save()})
+    }
+  }
+
+  get recording() {
+    Recording(@setup, @every, @start, @controls, @checkpoints, @events)
+  }
+}
+
+# A pilot that plays a recording's controls back from one of its
+# checkpoints, without looking at the aircraft, and keeps the recorded
+# phase so a recording of the replay has the same phase events.
+class Replay {
+  new(@rec, from) {
+    @tick = from
+    @phase = @rec.checkpoint(from).phase
+    @phases = @rec.events.filter(|e| e.what == 'phase')
+    @next = @phases.filter(|e| e.tick <= from).size()
+    @done = @tick >= @rec.end
+    @events = []
+  }
+
+  fly(o, c) {
+    let i = @tick - @rec.start
+    for n in CONTROLS {
+      c[n] = @rec.controls[n][i]
+    }
+    @tick += 1
+    # a phase event is on the tick the step it changed in ended on
+    if @next < @phases.size() && @phases[@next].tick == @tick {
+      @phase = @phases[@next].phase
+      @next += 1
+    }
+    @done = @tick >= @rec.end
+  }
+
+  note(o, msg) {
+    nil
+  }
+
+  # Where it is in the recording; the recording itself is not saved.
+  save() {
+    {tick: @tick, phase: @phase, next: @next, done: @done}
+  }
+
+  restore(v) {
+    @tick = v.tick
+    @phase = v.phase
+    @next = v.next
+    @done = v.done
+  }
+}
+
+fn norm3(x, y, z) {
+  Math.sqrt(x * x + y * y + z * z)
+}
+
+# How far apart two saved States are: position (m), velocity (m/s),
+# attitude (degrees, the angle of the rotation from one to the other).
+fn gap(a, b) {
+  # the vector part of conj(qa) * qb, paired so that equal quaternions
+  # give exactly zero; its length is the sine of half the angle
+  let vx = (a.qw * b.qx - a.qx * b.qw) + (a.qz * b.qy - a.qy * b.qz)
+  let vy = (a.qw * b.qy - a.qy * b.qw) + (a.qx * b.qz - a.qz * b.qx)
+  let vz = (a.qw * b.qz - a.qz * b.qw) + (a.qy * b.qx - a.qx * b.qy)
+  {
+    position: norm3(a.px - b.px, a.py - b.py, a.pz - b.pz),
+    velocity: norm3(a.vx - b.vx, a.vy - b.vy, a.vz - b.vz),
+    attitude: 2.0 * Math.asin(Math.min(1.0, norm3(vx, vy, vz))) * units.R2D,
+  }
+}
+
+let UNITS = {position: 'm', velocity: 'm/s', attitude: 'deg'}
+
+# What `compare` found: `ok` when every checkpoint and event is within the
+# tolerance, `identical` when they are equal to the last digit (which the
+# tolerance does not ask for), the largest gaps (position, velocity,
+# attitude, ticks), and one row per thing outside the tolerance.
+class Comparison {
+  new() {
+    @identical = true
+    @checkpoints = 0
+    @events = 0
+    # the largest gaps
+    @position = 0.0
+    @velocity = 0.0
+    @attitude = 0.0
+    @ticks = 0
+    @faults = []
+  }
+
+  get ok() {
+    @faults.empty()
+  }
+
+  fault(tick, what, detail) {
+    @identical = false
+    @faults.push({tick, what, detail})
+  }
+
+  summary() {
+    let verdict = cond {
+      @identical => 'identical to the last digit',
+      self.ok => 'within the tolerance',
+      _ => "{@faults.size()} outside the tolerance",
+    }
+    "{verdict}: {@checkpoints} checkpoints, {@events} events; largest gap {@position:.2e} m, {@velocity:.2e} m/s, {@attitude:.2e} deg, {@ticks} ticks"
+  }
+
+  # The rows outside the tolerance, one per line, by tick.
+  table() {
+    let head = "{'tick':>8}  {'what':<20}  gap"
+    let rows = @faults
+      .sorted_by(|f| f.tick)
+      .map(|f| "{f.tick:>8}  {f.what:<20}  {f.detail}")
+    ([head] + rows).join("\n")
+  }
+}
+
+# Compare flight `b` with flight `a`, the reference. They must start at
+# the same tick; their ends, like their events, may differ by the
+# tolerance's ticks.
+fn compare(a, b) {
+  let t = TOLERANCE
+  let r = Comparison()
+  if a.start != b.start {
+    r.fault(b.start, 'start', "tick {a.start} in the reference")
+    return r
+  }
+  let d_end = b.end - a.end
+  r.ticks = Math.abs(d_end)
+  if Math.abs(d_end) > t.ticks {
+    r.fault(b.end, 'end', "{d_end:+d} ticks")
+  } else if d_end != 0 {
+    r.identical = false
+  }
+
+  # checkpoints up to the earlier end, matched by tick
+  let last = Math.min(a.end, b.end)
+  let in_b = b
+    .checkpoints
+    .filter(|cp| cp.tick <= last)
+    .map(|cp| (to_string(cp.tick), cp))
+    .to_object()
+  for ca in a.checkpoints.filter(|cp| cp.tick <= last) {
+    let cb = in_b.get(to_string(ca.tick), nil)
+    if cb == nil {
+      r.fault(ca.tick, 'checkpoint', 'missing')
+      continue
+    }
+    r.checkpoints += 1
+    # JSON prints every Float in full (to_string would also print which
+    # keys are mutable)
+    r.identical = false if JSON.stringify(ca.state) != JSON.stringify(cb.state)
+    let g = gap(ca.state, cb.state)
+    let during = ca.phase.empty() ? '' : " ({ca.phase})"
+    for q in ['position', 'velocity', 'attitude'] {
+      r[q] = Math.max(r[q], g[q])
+      if g[q] > t[q] {
+        r.fault(ca.tick, q, "{g[q]:.3e} {UNITS[q]} > {t[q]} {UNITS[q]}{during}")
+      }
+    }
+  }
+  let extra = in_b.size() - r.checkpoints
+  r.fault(last, 'checkpoint', "{extra} not in the reference") if extra > 0
+
+  # events of each kind in order: a touchdown a tick off may fall either
+  # side of a phase change on the same tick (a replay copies the phase
+  # changes and touches down on its own)
+  let ka = a.events.group_by(|e| e.what)
+  let kb = b.events.group_by(|e| e.what)
+  for kind in (ka.keys() + kb.keys()).to_set() {
+    compare_events(r, ka.get(kind, []), kb.get(kind, []))
+  }
+  r
+}
+
+# Pair two lists of events of one kind in order into `r`.
+fn compare_events(r, ea_all, eb_all) {
+  for i in range(Math.max(ea_all.size(), eb_all.size())) {
+    let ea = ea_all.get(i, nil)
+    let eb = eb_all.get(i, nil)
+    let la = ea == nil ? 'none' : label(ea)
+    let lb = eb == nil ? 'none' : label(eb)
+    if la != lb {
+      r.fault((ea ?? eb).tick, 'event', "{lb} where the reference has {la}")
+      return
+    }
+    r.events += 1
+    let dt = eb.tick - ea.tick
+    r.ticks = Math.max(r.ticks, Math.abs(dt))
+    r.identical = false if dt != 0
+    r.fault(ea.tick, la, "{dt:+d} ticks") if Math.abs(dt) > TOLERANCE.ticks
+  }
+}
+
+export {EVERY, CONTROLS, TOLERANCE, Recording, Recorder, Replay, label, gap, compare}

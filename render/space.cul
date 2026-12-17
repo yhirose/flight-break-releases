@@ -1,0 +1,186 @@
+# Where things are on screen: the world in Scene's axes, and the pilot's eye.
+#
+# The world is the game's plane, x east, y grid north, z up, metres
+# (world/geo.cul). Scene's y is up, so a world point (x, y, z) is the Scene
+# point (x, z, -y), which keeps the axes right-handed. The plane's origin,
+# near JFK, is Scene's: no part of the 60 km area is far enough from it to
+# shake.
+
+import attitude from '../sim/attitude.cul'
+import units from '../sim/units.cul'
+
+# the pilot's eye from the centre of gravity, along the body axes (x
+# forward, z down): a little ahead and above it
+let EYE_AHEAD = 0.5
+let EYE_UP = 0.8
+# looking out sideways tips the view down, this far at 90 degrees and on
+# behind, to see under the high wing
+let TIP_AT_90 = 10.0
+
+fn scene(x, y, z) {
+  (x, z, -y)
+}
+
+# The quaternion (x, y, z, w) a Scene node takes to stand as the body of
+# state `s` does in the world: the body's axes turned into the world's by
+# the state's attitude, then the world's into Scene's as scene() takes them
+# (a turn of -90 degrees about x, (w, x) = (h, -h)), one product worked out
+fn turn(s) {
+  let h = Math.sqrt(0.5)
+  (h * (s.qx - s.qw), h * (s.qy + s.qz), h * (s.qz - s.qy), h * (s.qw + s.qx))
+}
+
+# The eye of the pilot of state `s` turned `look` degrees right of the nose,
+# in the world: (eye, forward, right, down), each an (x, y, z), the last
+# three unit vectors.
+fn cockpit(s, look = 0.0) {
+  let (fx0, fx1, fx2) = attitude.rotate(s, 1.0, 0.0, 0.0)
+  let (fy0, fy1, fy2) = attitude.rotate(s, 0.0, 1.0, 0.0)
+  let (fz0, fz1, fz2) = attitude.rotate(s, 0.0, 0.0, 1.0)
+  let yaw = look * units.D2R
+  let tip = Math.min(Math.abs(look), 90.0) / 90.0 * TIP_AT_90 * units.D2R
+  let (cy, sy) = (Math.cos(yaw), Math.sin(yaw))
+  let (ct, st) = (Math.cos(tip), Math.sin(tip))
+  # the nose turned by the look, then tipped down toward the body's z
+  let (
+    n0,
+    n1,
+    n2,
+  ) = (cy * fx0 + sy * fy0, cy * fx1 + sy * fy1, cy * fx2 + sy * fy2)
+  (
+    (
+      s.px + EYE_AHEAD * fx0 - EYE_UP * fz0,
+      s.py + EYE_AHEAD * fx1 - EYE_UP * fz1,
+      s.pz + EYE_AHEAD * fx2 - EYE_UP * fz2,
+    ),
+    (ct * n0 + st * fz0, ct * n1 + st * fz1, ct * n2 + st * fz2),
+    (cy * fy0 - sy * fx0, cy * fy1 - sy * fx1, cy * fy2 - sy * fx2),
+    (ct * fz0 - st * n0, ct * fz1 - st * n1, ct * fz2 - st * n2),
+  )
+}
+
+# The eye outside the aircraft of state `s`: `dist` metres
+# from its centre of gravity, `orbit` degrees clockwise round it from
+# straight behind and `elev` degrees above it, looking at it. It turns with
+# `heading` (grid degrees: the nose's, input/camera.cul's follow()) alone,
+# so the horizon stays level however the aircraft banks or pitches;
+# it stays CHASE_CLEAR_M above `ground` (anything with height(x, y):
+# world/terrain.cul's Terrain). (eye, forward, right, down) as cockpit's.
+fn chase(s, heading, orbit, dist, elev, ground) {
+  let a = (heading + 180.0 + orbit) * units.D2R
+  let e = elev * units.D2R
+  let (tx, ty, tz) = (s.px, s.py, s.pz + CHASE_AIM_M)
+  let ex = tx + dist * Math.cos(e) * Math.sin(a)
+  let ey = ty + dist * Math.cos(e) * Math.cos(a)
+  let ez = Math.max(
+    tz + dist * Math.sin(e),
+    ground.height(ex, ey) + CHASE_CLEAR_M,
+  )
+  let (dx, dy, dz) = (tx - ex, ty - ey, tz - ez)
+  let l = Math.sqrt(dx * dx + dy * dy + dz * dz)
+  let (fx, fy, fz) = (dx / l, dy / l, dz / l)
+  # right: forward across the world's up, level
+  let h = Math.sqrt(fx * fx + fy * fy)
+  let (rx, ry) = h > 1.0e-6 ? (fy / h, -fx / h) : (1.0, 0.0)
+  # down: forward across right
+  (
+    (ex, ey, ez),
+    (fx, fy, fz),
+    (rx, ry, 0.0),
+    (-fz * ry, fz * rx, fx * ry - fy * rx),
+  )
+}
+
+# where the outside eye looks: this far above the centre of gravity (m)
+let CHASE_AIM_M = 0.6
+# the outside eye stays this far above the ground (m)
+let CHASE_CLEAR_M = 1.5
+
+# The pilot's eye as a pinhole camera onto a picture whose centre is
+# (`cx`, `cy`) and whose focal length is `focal`, both in its pixels: where
+# a world direction from the eye lands on it (the wireframe's camera and the
+# HUD's lines on the outside view).
+class Eye {
+  new(@cx, @cy, @focal) {
+    # the eye, then the view's forward, right and down axes (world)
+    @e = (0.0, 0.0, 0.0)
+    @f = (0.0, 0.0, 0.0)
+    @r = (0.0, 0.0, 0.0)
+    @d = (0.0, 0.0, 0.0)
+    @n = (1.0, 0.0, 0.0)  # the nose (world)
+  }
+
+  # The eye of the pilot of `s` (a State, or anything with its position and
+  # attitude), turned `look` degrees right
+  place(s, look = 0.0) {
+    self.place_at(cockpit(s, look), s)
+  }
+
+  # The eye at `frame`, (eye, forward, right, down) as cockpit's or chase's
+  # give it, with the nose of `s`'s body
+  place_at(frame, s) {
+    (@e, @f, @r, @d) = frame
+    # the body's forward, however the eye turns
+    @n = attitude.rotate(s, 1.0, 0.0, 0.0)
+  }
+
+  # The picture's point of the nose, where the HUD's middle goes,
+  # or nil with the nose behind the eye
+  nose() {
+    self.dir(@n[0], @n[1], @n[2])
+  }
+
+  # camera coordinates (right, down, forward) of a world point
+  view(x, y, z) {
+    let (dx, dy, dz) = (x - @e[0], y - @e[1], z - @e[2])
+    (
+      dx * @r[0] + dy * @r[1] + dz * @r[2],
+      dx * @d[0] + dy * @d[1] + dz * @d[2],
+      dx * @f[0] + dy * @f[1] + dz * @f[2],
+    )
+  }
+
+  # the picture's (right, down) components of a world direction, near the
+  # middle of the view
+  screen_dir(x, y, z) {
+    (x * @r[0] + y * @r[1] + z * @r[2], x * @d[0] + y * @d[1] + z * @d[2])
+  }
+
+  # The picture's point of camera coordinates (a, b, c) (view's), `c` ahead
+  # of the eye
+  picture(a, b, c) {
+    (@cx + @focal * a / c, @cy + @focal * b / c)
+  }
+
+  # The picture's point of a direction from the eye, or nil behind it
+  dir(x, y, z) {
+    let (a, b, c) = self.view(@e[0] + x, @e[1] + y, @e[2] + z)
+    c > 1.0e-3 ? self.picture(a, b, c) : nil
+  }
+
+  # The picture's line (x0, y0, x1, y1) of the world's segment from `p` to
+  # `q` (each an (x, y, z)), cut where it passes behind NEAR_M ahead of the
+  # eye; nil where all of it is behind
+  segment((px, py, pz), (qx, qy, qz)) {
+    mut (a0, b0, c0) = self.view(px, py, pz)
+    mut (a1, b1, c1) = self.view(qx, qy, qz)
+    return nil if c0 < NEAR_M && c1 < NEAR_M
+    if c0 < NEAR_M || c1 < NEAR_M {
+      let t = (NEAR_M - c0) / (c1 - c0)
+      let (a, b) = (a0 + t * (a1 - a0), b0 + t * (b1 - b0))
+      if c0 < NEAR_M {
+        (a0, b0, c0) = (a, b, NEAR_M)
+      } else {
+        (a1, b1, c1) = (a, b, NEAR_M)
+      }
+    }
+    let (x0, y0) = self.picture(a0, b0, c0)
+    let (x1, y1) = self.picture(a1, b1, c1)
+    (x0, y0, x1, y1)
+  }
+}
+
+# how far ahead of the eye a segment is cut (m): Eye.segment
+let NEAR_M = 0.5
+
+export {scene, turn, cockpit, chase, Eye, NEAR_M, EYE_UP, CHASE_CLEAR_M}

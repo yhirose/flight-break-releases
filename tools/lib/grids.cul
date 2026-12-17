@@ -1,0 +1,17 @@
+# The height-grid file layout shared by terrain.bin (the source's heights) and
+# heights.bin (the heights the game uses); world/data.cul `terrain` reads it:
+# u32 grid count, then per grid u32 nx, u32 ny, f32 x0, f32 y0, f32 step and
+# nx * ny f32 values, row j at y = y0 + step * j (south first).
+
+# `grids`: objects with nx, ny, x0, y0, step and values (a world/data.cul Grid
+# will do).
+fn pack(grids) {
+  String.pack('u32', [grids.size()]) +
+    grids
+      .map(|g| String.pack('u32', [g.nx, g.ny]) +
+        String.pack('f32', [g.x0, g.y0, g.step]) +
+        String.pack('f32', g.values))
+      .join('')
+}
+
+export {pack}

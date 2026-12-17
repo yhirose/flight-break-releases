@@ -1,0 +1,531 @@
+# Triangles of a simple polygon: the roofs of the buildings (render/city.cul),
+# and anything else that has to fill a ring; and rings cut to a box (the
+# area's tiles, world/area.cul and tools/lib/clip.cul).
+
+# Twice the signed area of the triangle (a, b, c) of the ring `p`
+# ([x0, y0, x1, y1, ...]), positive when counter-clockwise.
+fn cross(p, a, b, c) {
+  (p[2 * b] - p[2 * a]) * (p[2 * c + 1] - p[2 * a + 1]) -
+    (p[2 * b + 1] - p[2 * a + 1]) * (p[2 * c] - p[2 * a])
+}
+
+# Twice the signed area of the ring (positive when counter-clockwise).
+fn area2(p) {
+  let n = p.size() / 2
+  mut s = 0.0
+  for i in 0..n {
+    let j = (i + 1) % n
+    s += p[2 * i] * p[2 * j + 1] - p[2 * j] * p[2 * i + 1]
+  }
+  s
+}
+
+# Whether vertex `q` lies in the triangle (a, b, c) (edges included) without
+# being one of its corners' places.
+fn blocks(p, a, b, c, q) {
+  let (qx, qy) = (p[2 * q], p[2 * q + 1])
+  return false if qx == p[2 * a] && qy == p[2 * a + 1] ||
+    qx == p[2 * b] && qy == p[2 * b + 1] ||
+    qx == p[2 * c] && qy == p[2 * c + 1]
+  cross(p, a, b, q) >= 0.0 &&
+    cross(p, b, c, q) >= 0.0 &&
+    cross(p, c, a, q) >= 0.0
+}
+
+# The ring `p` (counter-clockwise, [x0, y0, x1, y1, ...], the closing point
+# dropped) cut into triangles by ear clipping: a flat array of ring indices,
+# three to a triangle, each counter-clockwise. A ring that is not simple (the
+# data has a few) gets a fan of what is left instead of no roof.
+fn triangulate(p) {
+  let n = p.size() / 2
+  return [] if n < 3
+  let prev = range(n).map(|v| (v + n - 1) % n).collect()
+  let next = range(n).map(|v| (v + 1) % n).collect()
+  mut out = []
+  mut left = n
+  mut i = 0
+  # candidates tried since the last ear, and whether an ear must be strictly
+  # convex (a vertex in line with its neighbours is cut off only when nothing
+  # else can be)
+  mut tried = 0
+  mut strict = true
+  while left > 3 {
+    let (a, c) = (prev[i], next[i])
+    let turn = cross(p, a, i, c)
+    mut ear = strict ? turn > 0.0 : turn >= 0.0
+    if ear {
+      # only a reflex vertex can stand in the way of an ear
+      mut q = next[c]
+      while ear && q != a {
+        ear = false if cross(p, prev[q], q, next[q]) <= 0.0 &&
+          blocks(p, a, i, c, q)
+        q = next[q]
+      }
+    }
+    if ear {
+      out.push(a)
+      out.push(i)
+      out.push(c)
+      next[a] = c
+      prev[c] = a
+      left -= 1
+      i = a
+      tried = 0
+    } else {
+      i = c
+      tried += 1
+      if tried > left {
+        break if !strict
+        strict = false
+        tried = 0
+      }
+    }
+  }
+  if left == 3 {
+    out.push(prev[i])
+    out.push(i)
+    out.push(next[i])
+  } else {
+    # stuck: a fan from `i` over what is left
+    mut v = next[i]
+    while next[v] != i {
+      out.push(i)
+      out.push(v)
+      out.push(next[v])
+      v = next[v]
+    }
+  }
+  out
+}
+
+# Distance from (px, py) to the segment (ax, ay)-(bx, by).
+fn seg_dist(px, py, ax, ay, bx, by) {
+  let (dx, dy) = (bx - ax, by - ay)
+  let len2 = dx * dx + dy * dy
+  let t = Math.clamp(
+    len2 > 0.0 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0.0,
+    0.0,
+    1.0,
+  )
+  let (ex, ey) = (ax + t * dx - px, ay + t * dy - py)
+  Math.sqrt(ex * ex + ey * ey)
+}
+
+# Distance from (px, py) to the open polyline `pts` ([x0, y0, x1, y1, ...]);
+# infinite when it has no segment (a point or nothing).
+fn line_dist(px, py, pts) {
+  mut d = Math.inf
+  for i in 0..pts.size() / 2 - 1 {
+    let at = 2 * i
+    d = Math.min(
+      d,
+      seg_dist(px, py, pts[at], pts[at + 1], pts[at + 2], pts[at + 3]),
+    )
+  }
+  d
+}
+
+# The ring `p` counter-clockwise: itself, or its corners the other way round.
+fn ccw(p) {
+  return p if area2(p) >= 0.0
+  let n = p.size() / 2
+  range(n).flat_map(|k| [p[2 * (n - 1 - k)], p[2 * (n - 1 - k) + 1]]).collect()
+}
+
+# The seams between polygons laid side by side: `pieces` is a list of pieces,
+# each a list of rings (flat [x, y, ...] cycles, filled even-odd); returns,
+# for each piece, the Set of keys ("x,y|x,y", the lesser end first, see
+# `edge_key`) of its edges that another piece has too, with its inside on the
+# other side of it. Such an edge is no edge of the pieces' union. An edge two
+# pieces have with their insides on the same side (they overlap) is.
+fn seams(pieces) {
+  # the edge keys, with who has it: (piece, ring, whether it is walked from
+  # its lesser end)
+  let owners = {}
+  for pi, rings in pieces.enumerate() {
+    for ri, r in rings.enumerate() {
+      let n = r.size() / 2
+      for i in 0..n {
+        let j = (i + 1) % n
+        let (ax, ay, bx, by) = (r[2 * i], r[2 * i + 1], r[2 * j], r[2 * j + 1])
+        owners
+          .get_or_put(edge_key(ax, ay, bx, by), || [])
+          .push((pi, ri, ax < bx || ax == bx && ay < by))
+      }
+    }
+  }
+  # whether a ring has the piece's inside on its left as it is walked: a ring
+  # counter-clockwise has it on the left, a hole (inside an odd number of the
+  # piece's other rings) clockwise
+  let lefts = {}
+  let left = fn (pi, ri) {
+    let at = "{pi},{ri}"
+    if !lefts.has(at) {
+      let r = pieces[pi][ri]
+      let depth = range(pieces[pi].size())
+        .filter(|q| q != ri && inside([pieces[pi][q]], r[0], r[1]))
+        .count()
+      lefts[at] = (area2(r) > 0.0) != (depth % 2 == 1)
+    }
+    lefts[at]
+  }
+  let out = pieces.map(|_| Set())
+  for key, who in owners {
+    continue if who.size() < 2
+    # the inside's side of the edge walked from its lesser end
+    let sides = who.map(|(pi, ri, forward)| left(pi, ri) == forward)
+    continue if sides.all(|v| v) || !sides.any(|v| v)
+    for (pi, _, _) in who {
+      out[pi].add(key)
+    }
+  }
+  out
+}
+
+# Whether (x, y) is inside the ring [x0, y0, x1, y1, ...] by the even-odd
+# rule: a ray from it east crosses its sides an odd number of times. Makes
+# nothing.
+fn inside_ring(ring, x, y) {
+  let n = ring.size() / 2
+  mut odd = false
+  mut j = n - 1
+  for i in 0..n {
+    let yi = ring[2 * i + 1]
+    let yj = ring[2 * j + 1]
+    if (yi > y) != (yj > y) &&
+        x < ring[2 * i] + (y - yi) * (ring[2 * j] - ring[2 * i]) / (yj - yi) {
+      odd = !odd
+    }
+    j = i
+  }
+  odd
+}
+
+# Whether (x, y) is inside the rings, filled even-odd (a polygon of
+# `data.polygons`, or one building outline as [pts]): inside an odd number
+# of them.
+fn inside(rings, x, y) {
+  mut odd = false
+  for ring in rings {
+    odd = odd != inside_ring(ring, x, y)
+  }
+  odd
+}
+
+# A ring [x0, y0, x1, y1, ...] made to be asked inside_ring of many points:
+# its sides filed by the strips `strip` metres high they reach, from the
+# ring's south. A side the ray east from a point crosses reaches the point's
+# strip, so the few sides there give inside_ring's answer, bit for bit.
+# `box` is the ring's extent.
+class Strips {
+  new(ring, @strip) {
+    @box = extent(ring)
+    let (_, _, y0, y1) = @box
+    @y0 = y0
+    # each strip's sides as [xi, yi, xj, yj, ...], j the side's first corner
+    # and i its second, as inside_ring takes them
+    @sides = range(self.at(y1) + 1).map(|_| []).collect()
+    let n = ring.size() / 2
+    mut j = n - 1
+    for i in 0..n {
+      let (yi, yj) = (ring[2 * i + 1], ring[2 * j + 1])
+      if yi != yj {
+        for k in self.at(Math.min(yi, yj))..=self.at(Math.max(yi, yj)) {
+          let s = @sides[k]
+          s.push(ring[2 * i])
+          s.push(yi)
+          s.push(ring[2 * j])
+          s.push(yj)
+        }
+      }
+      j = i
+    }
+  }
+
+  # the strip of height `y` (out of range off the ring's south or north)
+  at(y) {
+    Math.floor((y - @y0) / @strip)
+  }
+
+  # Whether (x, y) is inside the ring: inside_ring's even-odd rule on the
+  # sides of its strip. Makes nothing.
+  inside(x, y) {
+    let k = self.at(y)
+    return false if k < 0 || k >= @sides.size()
+    let s = @sides[k]
+    mut odd = false
+    for at in 0..s.size() / 4 {
+      let yi = s[4 * at + 1]
+      let yj = s[4 * at + 3]
+      if (yi > y) != (yj > y) &&
+          x < s[4 * at] + (y - yi) * (s[4 * at + 2] - s[4 * at]) / (yj - yi) {
+        odd = !odd
+      }
+    }
+    odd
+  }
+}
+
+# The key of the edge between (ax, ay) and (bx, by), either way round: the
+# text of the lesser end first.
+fn edge_key(ax, ay, bx, by) {
+  let (a, b) = ("{ax},{ay}", "{bx},{by}")
+  a < b ? "{a}|{b}" : "{b}|{a}"
+}
+
+# `seams` of the pieces of each body: `items` are objects with a `body` and
+# the `rings` of one piece; returns each item's Set of seams in order. A body
+# with one piece has none.
+fn seams_by(items) {
+  let out = items.map(|_| Set())
+  for _, group in range(items.size()).collect().group_by(|i| items[i].body) {
+    continue if group.size() < 2
+    let found = seams(group.map(|i| items[i].rings))
+    for g, i in group.enumerate() {
+      out[i] = found[g]
+    }
+  }
+  out
+}
+
+# The way the ring `p`'s edges run, summed as (c, s): each edge's angle at
+# four times, weighted by its length, so that edges a quarter turn apart
+# agree. Sums of several rings add up; `way` turns them into the way.
+fn edge_sums(p) {
+  let n = p.size() / 2
+  mut (c, s) = (0.0, 0.0)
+  for v in 0..n {
+    let w = v + 1 == n ? 0 : v + 1
+    let (dx, dy) = (p[2 * w] - p[2 * v], p[2 * w + 1] - p[2 * v + 1])
+    let len = Math.sqrt(dx * dx + dy * dy)
+    continue if len == 0.0
+    let t = 4.0 * Math.atan2(dy, dx)
+    c += len * Math.cos(t)
+    s += len * Math.sin(t)
+  }
+  (c, s)
+}
+
+# The way of the edges summed as (c, s) (`edge_sums`), radians from 0 to a
+# quarter turn: the angle of their mean.
+fn way(c, s) {
+  let a = Math.atan2(s, c) / 4.0
+  a < 0.0 ? a + Math.pi / 2.0 : a
+}
+
+# The convex hull of the points [x0, y0, x1, y1, ...], a counter-clockwise
+# ring of them as [x, y, ...] (Andrew's monotone chain), without the points
+# on its edges; fewer than three corners where the points all lie on a line.
+fn hull(p) {
+  let pts = iota(p.size() / 2).map(|i| (p[2 * i], p[2 * i + 1])).sorted()
+  # z of the cross product (b - a) x (c - a)
+  let turn = fn ((ax, ay), (bx, by), (cx, cy)) {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+  }
+  # one chain: the points kept turning left
+  let chain = |order| {
+    let out = []
+    for q in order {
+      while out.size() >= 2 &&
+          turn(out[out.size() - 2], out[out.size() - 1], q) <= 0.0 {
+        out.pop()
+      }
+      out.push(q)
+    }
+    out
+  }
+  let lower = chain(pts)
+  let upper = chain(iota(pts.size()).map(|i| pts[pts.size() - 1 - i]))
+  # each chain's last point is the other's first
+  let ring = lower.slice(0, lower.size() - 1) + upper.slice(0, upper.size() - 1)
+  ring.flat_map(|(x, y)| [x, y])
+}
+
+# The points [x0, y0, x1, y1, ...] moved (dx, dy).
+fn moved(pts, dx, dy) {
+  pts.enumerate().map(|(i, v)| v + (i % 2 == 0 ? dx : dy)).collect()
+}
+
+# (x0, x1, y0, y1): the box round the points [x0, y0, x1, y1, ...].
+fn extent(p) {
+  mut (lo_x, hi_x, lo_y, hi_y) = (Math.inf, -Math.inf, Math.inf, -Math.inf)
+  for i in 0..p.size() / 2 {
+    lo_x = Math.min(lo_x, p[2 * i])
+    hi_x = Math.max(hi_x, p[2 * i])
+    lo_y = Math.min(lo_y, p[2 * i + 1])
+    hi_y = Math.max(hi_y, p[2 * i + 1])
+  }
+  (lo_x, hi_x, lo_y, hi_y)
+}
+
+# The part of the segment from (ax, ay) to (bx, by) inside the rectangle
+# (x0, y0)-(x1, y1), (t0, t1) along it (Liang-Barsky; t0 == t1 where it
+# touches a corner), or nil.
+fn part_in(ax, ay, bx, by, x0, y0, x1, y1) {
+  mut (t0, t1) = (0.0, 1.0)
+  let (dx, dy) = (bx - ax, by - ay)
+  for (q, r) in [(-dx, ax - x0), (dx, x1 - ax), (-dy, ay - y0), (dy, y1 - ay)] {
+    if q == 0.0 {
+      return nil if r < 0.0
+    } else {
+      let t = r / q
+      if q < 0.0 {
+        t0 = Math.max(t0, t)
+      } else {
+        t1 = Math.min(t1, t)
+      }
+    }
+  }
+  t1 < t0 ? nil : (t0, t1)
+}
+
+# The share of the ring `p`'s inside that lies in any of `rings`, 0 to 1: of
+# the points of an n by n grid over its box that fall inside it (0 for a
+# sliver none falls in). The rings may overlap, and none is cut against `p`.
+fn share_within(p, rings, n) {
+  let (x0, x1, y0, y1) = extent(p)
+  let (dx, dy) = ((x1 - x0) / to_float(n), (y1 - y0) / to_float(n))
+  mut (own, within) = (0, 0)
+  for i in 0..n {
+    let x = x0 + dx * (to_float(i) + 0.5)
+    for j in 0..n {
+      let y = y0 + dy * (to_float(j) + 0.5)
+      continue unless inside_ring(p, x, y)
+      own += 1
+      within += 1 if rings.any(|r| inside_ring(r, x, y))
+    }
+  }
+  own == 0 ? 0.0 : to_float(within) / to_float(own)
+}
+
+# The sides of `rings` filed by the square cells of `size` metres they cross,
+# to find the sides near a point without walking them all. A side is [x0, y0,
+# x1, y1, ring], `ring` the index of the ring it is a side of.
+class Sides {
+  new(rings, @size) {
+    @sides = {}
+    for ri, r in rings.enumerate() {
+      let n = r.size() / 2
+      for k in range(n) {
+        let j = (k + 1) % n
+        let s = [r[2 * k], r[2 * k + 1], r[2 * j], r[2 * j + 1], ri]
+        for key in self.cells(Math.min(s[0], s[2]), Math.min(s[1], s[3]), Math.max(s[0], s[2]), Math.max(s[1], s[3])) {
+          @sides.get_or_put(key, []).push(s)
+        }
+      }
+    }
+  }
+
+  # the keys of the cells the box (x0, y0)-(x1, y1) touches
+  cells(x0, y0, x1, y1) {
+    let c = |v| to_long(Math.floor(v / @size))
+    range(c(y0), c(y1) + 1)
+      .flat_map(|j| range(c(x0), c(x1) + 1)
+        .map(|i| j * 1_000_000 + i)
+        .collect())
+      .collect()
+  }
+
+  # the sides filed in the cells within `reach` of (x, y)
+  near(x, y, reach = 0.0) {
+    self
+      .cells(x - reach, y - reach, x + reach, y + reach)
+      .flat_map(|key| @sides.get(key, []))
+  }
+}
+
+# How far a point is from `rings` ([x0, y0, x1, y1, ...] each), 0 inside one,
+# their sides filed by cells of `cell` metres (Sides).
+class Near {
+  new(rings, cell) {
+    # (x0, x1, y0, y1) round them all
+    @box = extent(rings.flat_map(|r| r))
+    @rings = rings.map(|r| (extent(r), r))
+    @sides = Sides(rings, cell)
+  }
+
+  # How far (x, y) is from the rings (0 on one), or `reach` when it is no
+  # nearer than that.
+  dist(x, y, reach) {
+    let (x0, x1, y0, y1) = @box
+    return reach if x < x0 - reach ||
+      x > x1 + reach ||
+      y < y0 - reach ||
+      y > y1 + reach
+    for (b, r) in @rings {
+      return 0.0 if x >= b[0] &&
+        x <= b[1] &&
+        y >= b[2] &&
+        y <= b[3] &&
+        inside([r], x, y)
+    }
+    @sides
+      .near(x, y, reach)
+      .reduce(reach, |d, s| Math.min(d, seg_dist(x, y, s[0], s[1], s[2], s[3])))
+  }
+}
+
+# Sutherland-Hodgman against one half-plane of a ring: keep the side where
+# the coordinate on `axis` (0 = x, 1 = y) is >= value (`above`) or <= value.
+fn clip_half(pts, axis, value, above) {
+  let n = pts.size() / 2
+  return [] if n == 0
+  mut out = []
+  # whether each vertex is kept, tested once
+  let keep = range(n)
+    .map(|k| above ? pts[2 * k + axis] >= value : pts[2 * k + axis] <= value)
+    .collect()
+  for i in 0..n {
+    let j = (i + n - 1) % n  # the previous vertex
+    let (
+      xi,
+      yi,
+      xj,
+      yj,
+    ) = (pts[2 * i], pts[2 * i + 1], pts[2 * j], pts[2 * j + 1])
+    if keep[i] != keep[j] {
+      let (vi, vj) = (pts[2 * i + axis], pts[2 * j + axis])
+      let t = (value - vj) / (vi - vj)
+      out.push(axis == 0 ? value : xj + t * (xi - xj))
+      out.push(axis == 0 ? yj + t * (yi - yj) : value)
+    }
+    if keep[i] {
+      out.push(xi)
+      out.push(yi)
+    }
+  }
+  out
+}
+
+# Sutherland-Hodgman against the half-plane left of the line through (px,
+# py) along (dx, dy): keep the side where (x - px) * -dy + (y - py) * dx >= 0.
+# A convex ring stays convex and wound as it was; the empty array when
+# nothing is left.
+fn clip_left(pts, px, py, dx, dy) {
+  let n = pts.size() / 2
+  let out = []
+  return out if n == 0
+  let side = |i| (pts[2 * i] - px) * -dy + (pts[2 * i + 1] - py) * dx
+  for i in 0..n {
+    let j = (i + 1) % n
+    let (si, sj) = (side(i), side(j))
+    if si >= 0.0 {
+      out.push(pts[2 * i])
+      out.push(pts[2 * i + 1])
+    }
+    if (si >= 0.0) != (sj >= 0.0) {
+      let t = si / (si - sj)
+      out.push(pts[2 * i] + (pts[2 * j] - pts[2 * i]) * t)
+      out.push(pts[2 * i + 1] + (pts[2 * j + 1] - pts[2 * i + 1]) * t)
+    }
+  }
+  out
+}
+
+# The ring `pts` cut to the slab lo <= coordinate on `axis` <= hi.
+fn clip_slab(pts, axis, lo, hi) {
+  let a = clip_half(pts, axis, lo, true)
+  a.size() < 6 ? [] : clip_half(a, axis, hi, false)
+}
+
+export {inside_ring, Strips, cross, area2, edge_sums, way, hull, triangulate, seg_dist, line_dist, ccw, moved, extent, part_in, inside, share_within, seams, seams_by, edge_key, Sides, Near, clip_slab, clip_left}

@@ -1,0 +1,46 @@
+# 30 and 10 Hudson Yards on their shared podium: 30 at the north-west, its
+# crown sloping, the Edge's wedge out of its south-east corner at 335 m;
+# 10 at the south-east corner, 268 m.
+name = "30 Hudson Yards"
+at = [40.7540, -74.0010]
+bins = [1088961]
+
+[rings]
+tower = { rect = [58, 52], at = [-22, 45] }
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 40]
+look = "glass"
+tint = 3
+
+# 10 Hudson Yards
+[[part]]
+kind = "prism"
+ring = { rect = [50, 56], at = [30, -50] }
+z = [40, 268]
+look = "glass"
+tint = 0
+
+[[part]]
+kind = "prism"
+ring = "tower"
+z = [40, 330]
+look = "glass"
+tint = 0
+
+[[part]]
+kind = "loft"
+ring = "tower"
+upper = { rect = [58, 26], at = [-22, 58] }
+z = [330, 387]
+look = "glass"
+tint = 0
+
+# the Edge
+[[part]]
+kind = "prism"
+ring = { points = [[-6, 19], [18, 3], [7, 30]] }
+z = [333, 337]
+look = "steel"

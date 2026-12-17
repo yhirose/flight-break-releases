@@ -1,0 +1,127 @@
+# The instructor's callouts: which scene of a flight a step
+# brings, as values. ui/play.cul says it (its words and its recording are
+# ui/text.cul's callout); the tests read it here, nothing said.
+#
+#   let calls = Callouts()
+#   calls.step(o, attempts, hands)        after each step: a scene or nil
+#   calls.ended(verdict, good, hands)     once the Judge gives a verdict
+#
+# The scenes, each said once a flight at most (a bounce does not say it
+# again, nor a second approach its heights):
+#
+#   start       the flight's first step
+#   liftoff     a flight that started on the ground off it LIFTOFF_S and
+#               climbing: Positive rate!
+#   height_50,  the wheels' height passing down through 50, 30 and 10 ft
+#   height_30,  before the flare, once they have been above HIGH_FT,
+#   height_10   coming down slower than FLARE_SINK (the eyes' assist,
+#               the play leaves them out where the player
+#               has it off)
+#   go_around   the Judge sees a landing given up (sim/judge.cul's attempts
+#               grow): the debrief praises it
+#   crash       the verdict a crash
+#   stopped.<id>  the flight at rest (landed, at another airport, off the
+#               field): the first point of the debrief that went well, but
+#               the go-arounds', which go_around says
+#
+# `hands`: the player flies the step (not the bot, a Coffee Break): what
+# happens while the bot flies is not called, and uses its
+# scene up. Keeps a few numbers from step to step and makes nothing on the
+# steps that call nothing.
+
+import fdm from '../sim/fdm.cul'
+import units from '../sim/units.cul'
+
+let LIFTOFF_S = 1.0
+let LIFTOFF_STEPS = to_long(Math.round(LIFTOFF_S / fdm.DT))
+# the wheels above this before the heights are called (ft), and coming down
+# slower than this (m/s: 2000 fpm, twice a steep approach's; a dive is no
+# flare to call)
+let HIGH_FT = 80.0
+let FLARE_SINK = 10.0
+let HEIGHTS = [(50.0, 'height_50'), (30.0, 'height_30'), (10.0, 'height_10')]
+# the debrief's good points that are not the landing's
+let GONE_AROUND = ['went_around', 'went_around_runway']
+
+class Callouts {
+  new() {
+    @said = Set()
+    @steps = 0
+    @on_ground_start = false
+    # the steps off the ground since it was last on it
+    @off = 0
+    @high = false
+    @wheel_ft = 0.0
+    @attempts = 0
+  }
+
+  # The scene the step whose Obs is `o` brings, or nil: `attempts` the
+  # landings the Judge has seen given up so far, `hands` whether the player
+  # flew it
+  step(o, attempts, hands) {
+    @steps += 1
+    let first = @steps == 1
+    let supported = fdm.supported(o)
+    @on_ground_start = supported if first
+    @off = supported ? 0 : @off + 1
+    let ft = o.wheel_h / units.FT
+    let was = @wheel_ft
+    @wheel_ft = ft
+    @high = @high || !supported && ft > HIGH_FT
+    let gave_up = attempts > @attempts
+    @attempts = attempts
+    let scene = cond {
+      first => 'start',
+      gave_up => 'go_around',
+      @on_ground_start && @off >= LIFTOFF_STEPS && o.vs > 0.0 => 'liftoff',
+      @high &&
+        !supported &&
+        o.vs < 0.0 &&
+        o.vs > -FLARE_SINK => self.height(was, ft),
+      _ => nil,
+    }
+    self.once(scene, hands)
+  }
+
+  # The height scene the wheels passed down through from `was` to `ft`, or
+  # nil
+  height(was, ft) {
+    for (h, scene) in HEIGHTS {
+      return scene if was > h && ft <= h
+    }
+    nil
+  }
+
+  # The scene the Judge's `verdict` brings: `good` the debrief's good points'
+  # ids, first first, nil for an end that is a fault (a crash, a flight out
+  # of the area: the verdict's `cause`), `hands` whether the player flew the
+  # last step. A crash says its word; another fault, and an end with no
+  # good point (the bot flew the landing), nothing to praise
+  ended(verdict, good, hands) {
+    return self.once('crash', hands) if verdict.kind == 'crashed'
+    return nil if good == nil || good.empty()
+    self.once(stopped(good), hands)
+  }
+
+  # `scene`, if it has not been said this flight (all the stopped ones are
+  # one scene) and the player flew (`hands`): one the bot's flying brought is
+  # used up unsaid, so taking the controls back later does not say it late
+  once(scene, hands) {
+    return nil if scene == nil
+    let key = scene.starts_with('stopped.') ? 'stopped' : scene
+    return nil if @said.contains(key)
+    @said.add(key)
+    hands ? scene : nil
+  }
+}
+
+# The stopped scene for the debrief's good points `good` (ids, first first):
+# the first that is the landing's, else the approach flown to the end (the
+# debrief's own word when none is: after a go-around the go-around's point
+# stands in for it there)
+fn stopped(good) {
+  let id = good.find(|g| !GONE_AROUND.contains(g)) ?? 'flew_approach'
+  "stopped.{id}"
+}
+
+export {Callouts, stopped, HIGH_FT, LIFTOFF_S}

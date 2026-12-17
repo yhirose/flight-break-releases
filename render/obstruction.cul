@@ -1,0 +1,236 @@
+# The red obstruction lights, as values: which
+# buildings and landmarks carry one and where, by rule from their heights,
+# and when a flashing one is lit (render/art/light_places.toml's
+# [obstruction], how tall a structure is to carry one, and
+# render/art/lights.toml's, the rest, after FAA AC 70/7460-1M).
+# render/night_lights.cul puts them on screen; nothing here draws.
+#
+# The buildings tall enough are a small asset (world/data/obstructions.bin,
+# tools/obstructions.cul), so the start reads a few thousand of them, not
+# every footprint of the area.
+#
+#   record(b)              # a building's {bin, x, y, ground, height}, or nil
+#   roof(r)                # where the light of such a record stands, m
+#   landmark_tops(mark)    # [(x, y, z)] of a landmark's lights, its frame's
+#   lights(records, skip, marks)   # every light: [{x, y, z, group}], world
+#   lit(t, group)         # whether group's lights are on at t seconds
+#   kept(lights, keep)    # those a share `keep` keeps, as the street lamps'
+#   art()                 # lights.toml's [obstruction] (lamps.look())
+
+import counter from '../sim/counter.cul'
+import data from '../world/data.cul'
+import facade from './facade.cul'
+import lamps from './lamps.cul'
+import pal from './palette.cul'
+
+# light_places.toml's [obstruction]: what obstructions.bin is made of, read
+# on import (its bake reads it); the rest of the lights' values are read when
+# they are first drawn (art)
+let PLACES = TOML.parse(Dir.embedded('art').read('light_places.toml'))
+let MIN_M = PLACES.obstruction.min_m
+let ASSET = 'obstructions.bin'
+
+# lights.toml's [obstruction]: no bake reads it (render/lamps.cul's look)
+fn art() {
+  lamps.look().art.obstruction
+}
+
+# the lights' colour, (r, g, b)
+fn colour() {
+  pal.colour(art().colour)
+}
+
+# The record of building `b` (world/data.cul's) in obstructions.bin, or nil
+# when it stands lower than MIN_M: {bin, x, y, ground, height}, (x, y) the
+# average of its outline's corners, its height as the city takes it
+# (facade.height_of).
+fn record(b) {
+  let h = facade.height_of(b)
+  return nil if h < MIN_M || b.pts.size() < 6
+  let n = b.pts.size() / 2
+  let x = range(n).map(|i| b.pts[2 * i]).sum() / to_float(n)
+  let y = range(n).map(|i| b.pts[2 * i + 1]).sum() / to_float(n)
+  {bin: b.bin, x, y, ground: b.ground, height: h}
+}
+
+# The height the light of record `r` stands at, metres above sea level: over
+# the roof as the city draws it (its whole floors, render/city.cul's shell).
+fn roof(r) {
+  r.ground +
+    facade.floors_of({height: r.height, floors: 0}) * facade.TILE_M +
+    art().above_m
+}
+
+# The lights of landmark `mark` (render/landmark.cul's), in its frame: none
+# under MIN_M; else, of the tops of its parts within top_m of its own (a
+# loft's upper ring's middle, a thin member's higher end), each place they
+# stand in is lit once, at its highest: tops closer than merge_m on the plan
+# to one of a place's are of that place. So a mast carries one light at its
+# tip, a bridge one over each tower (its legs, the strut between them and
+# the saddles on them one place), and the long flat top of a truss or an
+# arch's crown one.
+fn landmark_tops(mark) {
+  let top = mark.top
+  # its height over its own ground, not over the landmark's: a part may stand
+  # on a base raised over it
+  return [] if mark.rise < MIN_M
+  let tips = mark.parts.flat_map(|p| match p.kind {
+    'loft' => {
+      let n = p.upper.size()
+      [(p.upper.map(|q| q[0]).sum() / n, p.upper.map(|q| q[1]).sum() / n, p.z1)]
+    },
+    'strut' => [p.a[2] >= p.b[2] ? p.a : p.b],
+    _ => [],
+  })
+  let a = art()
+  let near = tips.filter(|t| t[2] >= top - a.top_m)
+  # each tip's place, as the least index of the tips it is joined to, each
+  # closer than merge_m to the next
+  let place = iota(near.size())
+  let root = |i| {
+    mut r = i
+    while place[r] != r {
+      r = place[r]
+    }
+    r
+  }
+  for i in 0..near.size() {
+    for j in 0..i {
+      let ((ax, ay, _), (bx, by, _)) = (near[i], near[j])
+      continue if (ax - bx) ** 2 + (ay - by) ** 2 >= a.merge_m ** 2
+      let (ri, rj) = (root(i), root(j))
+      place[Math.max(ri, rj)] = Math.min(ri, rj)
+    }
+  }
+  # each place's highest tip, the first of those as high
+  let best = {}
+  for i in 0..near.size() {
+    let k = "{root(i)}"
+    best[k] = i if !best.has(k) || near[i][2] > near[best[k]][2]
+  }
+  best
+    .keys()
+    .map(|k| best[k])
+    .sorted()
+    .map(|i| (near[i][0], near[i][1], near[i][2] + a.above_m))
+}
+
+# The phase group of the structure numbered `id` (a building's number, a
+# landmark's key's hash): its lights flash together, the groups apart.
+fn group_of(id) {
+  to_long(Math.floor(counter.uniform(id, 0x0B57AC1E) * art().groups))
+}
+
+# Every obstruction light: of the buildings of obstructions.bin's records
+# `records` but those in the Set `skip` (the numbers a landmark stands in
+# place of, render/buildings.cul's), and of the landmarks `marks` ([{key,
+# mark}], render/landmarks.cul's placed), but those `shielded`: [{x, y, z,
+# group}] in the world.
+fn lights(records, skip, marks) {
+  let out = records
+    .filter(|r| !skip.contains(r.bin))
+    .map(|r| {
+      x: r.x,
+      y: r.y,
+      z: roof(r),
+      group: group_of(r.bin),
+      of: "bin {r.bin}",
+    })
+  for m in marks {
+    let g = group_of(lamps.key_of(m.key))
+    for (x, y, z) in landmark_tops(m.mark) {
+      let (wx, wy, wz) = m.mark.world(x, y, z)
+      out.push({x: wx, y: wy, z: wz, group: g, of: m.key})
+    }
+  }
+  unshielded(out)
+}
+
+# The lights of `all` ({x, y, z, of} each, `of` the structure it is on)
+# that no higher one of another structure stands within lights.toml's
+# `shield_m` of on the plan: as AC 70/7460-1 leaves unlit a structure the
+# taller ones about it shield, its neighbours alone, so most of the towers
+# of a cluster are lit, not its highest alone; a structure's own lights (a
+# bridge's two towers) never shield each other. In `all`'s order.
+fn unshielded(all) {
+  let r = art().shield_m
+  let cell = |v| to_long(Math.floor(v / r))
+  let at = {}
+  for i, l in all.enumerate() {
+    let key = "{cell(l.x)},{cell(l.y)}"
+    at[key] = at.get(key, nil) ?? []
+    at[key].push(i)
+  }
+  all.filter(|l| {
+    let (cx, cy) = (cell(l.x), cell(l.y))
+    for dx in -1..2 {
+      for dy in -1..2 {
+        for j in at.get("{cx + dx},{cy + dy}", []) {
+          let o = all[j]
+          let (ex, ey) = (o.x - l.x, o.y - l.y)
+          return false if o.of != l.of &&
+            o.z > l.z &&
+            ex * ex + ey * ey <= r * r
+        }
+      }
+    }
+    true
+  })
+}
+
+# Of `lights`, those a level of the street lamps keeping `keep` of them keeps
+# (lamps.rank, as the lamps' own): what is held and drawn follows the distance
+# the eye sees, so a far cluster of towers is no redder against its lamps than a
+# near one. A light kept at a share is kept at every larger one.
+fn kept(lights, keep) {
+  lights.filter(|l| lamps.rank(l.x, l.y) < keep)
+}
+
+# Whether the lights of group `group` are on at `t` seconds of a clock: each
+# group starts its period a share of it before the one before.
+fn lit(t, group) {
+  let a = art()
+  let p = a.period_s
+  let s = t + group * p / a.groups
+  s - Math.floor(s / p) * p < a.on_s
+}
+
+# --- the asset (the layout in world/data/README.md) ---------------------------
+#
+# Kept here, with its only reader and writer (tools/obstructions.cul), and not
+# in world/data.cul.
+
+# `records` (`record`'s) as obstructions.bin's bytes
+fn pack(records) {
+  String.pack('u32', [records.size()]) +
+    String.pack('u32', records.map(|r| r.bin)) +
+    String.pack('f32', records.flat_map(|r| [r.x, r.y, r.ground, r.height]))
+}
+
+# obstructions.bin's `bytes` as records {bin, x, y, ground, height}
+fn unpack(bytes) {
+  let n = String.unpack('u32', bytes, at: 0, count: 1)[0]
+  let bins = String.unpack('u32', bytes, at: 4, count: n)
+  let v = String.unpack('f32', bytes, at: 4 + 4 * n, count: 4 * n)
+  range(n)
+    .map(|i| {
+      bin: bins[i],
+      x: v[4 * i],
+      y: v[4 * i + 1],
+      ground: v[4 * i + 2],
+      height: v[4 * i + 3],
+    })
+    .collect()
+}
+
+# obstructions.bin's records, made for this MIN_M (its notes say which): a
+# building left out under another height is not there to light.
+fn load() {
+  let meta = TOML.parse(data.load('obstructions.meta.toml'))
+  throw "obstructions.bin was made for {meta.min_m} m, the lights are from {MIN_M} m: make it again (tools/obstructions.cul)" if meta.min_m !=
+    MIN_M
+  data.check_made_of_buildings('obstructions', 'tools/obstructions.cul')
+  unpack(data.load(ASSET))
+}
+
+export {art, colour, MIN_M, ASSET, record, roof, landmark_tops, group_of, lights, unshielded, kept, lit, pack, unpack, load}

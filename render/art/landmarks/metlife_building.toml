@@ -1,0 +1,20 @@
+# The MetLife Building: the slab across Park Avenue on Grand Central's north
+# half, an elongated octagon, 246 m, over the low block the data gives the
+# lot.
+name = "MetLife Building"
+at = [40.7535, -73.9766]
+bins = [1085630]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 48]
+look = "office"
+tint = 1
+
+[[part]]
+kind = "prism"
+ring = { points = [[-42, -11], [-30, -19], [30, -19], [42, -11], [42, 11], [30, 19], [-30, 19], [-42, 11]], at = [0, 10] }
+z = [48, 246]
+look = "office"
+tint = 1

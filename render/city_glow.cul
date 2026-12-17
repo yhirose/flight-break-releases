@@ -1,0 +1,153 @@
+# The city's light from below on the aircraft, as values: at a
+# time with lamps the lit ground under it lights its faces as a wide plane of
+# light does, by how many lamps the ground there has
+# (render/art/ship_lights.toml's [city]). The lamps are the street lamps
+# render/lamps.cul puts along the roads on the ground (world/data/roads.bin),
+# counted as their spacing gives them, not placed one by one: in squares of
+# cell_m, read between the squares' middles so the light changes smoothly as the
+# aircraft flies. A tile's are worked out before it is needed, one tile a call
+# at most (a dense tile's roads take some milliseconds to read), from the
+# nearest within AHEAD_M of the aircraft. Nothing here draws.
+#
+#   let glow = CityGlow()
+#   glow.below(x, y)   # (r, g, b): what a face turned straight down over
+#                      # world (x, y) is lit by, a share of its colour
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import aircraft from './aircraft.cul'
+import lamps from './lamps.cul'
+
+let ART = aircraft.LIGHTS.city
+let CELL = ART.cell_m
+# the squares along a tile's side
+let PER = to_long(Math.round(area.TILE / CELL))
+throw "city_glow: {CELL} m squares do not tile a {area.TILE} m tile" if to_float(PER) *
+  CELL !=
+  area.TILE
+# what a square's lamps a square kilometre, each its colour (0 to 1), are
+# multiplied by
+let K = ART.strength / ART.per_km2 * 1.0e6 / (CELL * CELL)
+let DARK = (0.0, 0.0, 0.0)
+# how far ahead of the aircraft the tiles are read, one a call: some seconds
+# at an airliner's speed, so a tile is read before its squares are wanted
+let AHEAD_M = 1000.0
+
+# The light of tile `k`'s squares from the road pieces `roads` (its,
+# world/data.cul's roads): PER x PER (r, g, b), row by row from its
+# south-west corner, each its lamps' colours summed times K. A piece's
+# lamps are its length over its class's spacing, each segment's in the
+# square of its middle; a segment whose middle is past the tile's edge is
+# the next tile's (the pieces reach a little past it).
+fn squares(k, roads) {
+  let (x0, y0) = area.tile_origin(k)
+  let out = repeat(PER * PER, DARK)
+  let look = lamps.look()
+  # each class's lamps' colour, 0 to 1
+  let colours = look.street_colour.map(|(
+    r,
+    g,
+    b,
+  )| (r / 255.0, g / 255.0, b / 255.0))
+  for road in roads {
+    continue unless data.on_ground(road)
+    let spacing = look.street.spacing[road.class]
+    continue if spacing <= 0.0
+    let (cr, cg, cb) = colours[road.class]
+    let p = road.pts
+    for i in 1..p.size() / 2 {
+      let (
+        ax,
+        ay,
+        bx,
+        by,
+      ) = (p[2 * i - 2], p[2 * i - 1], p[2 * i], p[2 * i + 1])
+      let i0 = to_long(Math.floor(((ax + bx) / 2.0 - x0) / CELL))
+      let j0 = to_long(Math.floor(((ay + by) / 2.0 - y0) / CELL))
+      continue if i0 < 0 || j0 < 0 || i0 >= PER || j0 >= PER
+      let n = Math.sqrt((bx - ax) ** 2 + (by - ay) ** 2) / spacing * K
+      let (r, g, b) = out[j0 * PER + i0]
+      out[j0 * PER + i0] = (r + n * cr, g + n * cg, b + n * cb)
+    }
+  }
+  out
+}
+
+class CityGlow {
+  # `roads` the road pieces of a tile k, roads(k) (world/data.cul's roads of
+  # roads.bin read a tile at a time when left out)
+  new(roads = nil) {
+    if roads == nil {
+      let src = data.Tiled('roads.bin')
+      @roads = |k| data.roads(src, k)
+    } else {
+      @roads = roads
+    }
+    # each tile's squares once worked out, by its index
+    @tiles = {}
+  }
+
+  # The light of square (i, j) of the area's grid of CELL metres
+  square(i, j) {
+    # west or south of the area: no tile (and / truncates)
+    return DARK if i < 0 || j < 0
+    let k = area.tile_at(i / PER, j / PER)
+    return DARK if k == nil
+    let key = "{k}"
+    @read(k) unless @tiles.has(key)
+    @tiles[key][j % PER * PER + i % PER]
+  }
+
+  read(k) {
+    @tiles["{k}"] = squares(k, @roads(k))
+  }
+
+  # Read the tile nearest (x, y) of those within AHEAD_M of it not read
+  # yet, if there is one
+  ahead(x, y) {
+    let ti = to_long(Math.floor((x - area.X0) / area.TILE))
+    let tj = to_long(Math.floor((y - area.Y0) / area.TILE))
+    mut (best, least) = (nil, AHEAD_M)
+    for j in tj - 1..tj + 2 {
+      for i in ti - 1..ti + 2 {
+        let k = area.tile_at(i, j)
+        continue if k == nil || @tiles.has("{k}")
+        let (x0, y0) = area.tile_origin(k)
+        let dx = Math.max(0.0, x0 - x, x - x0 - area.TILE)
+        let dy = Math.max(0.0, y0 - y, y - y0 - area.TILE)
+        let d = Math.sqrt(dx * dx + dy * dy)
+        (best, least) = (k, d) if d < least
+      }
+    }
+    @read(best) if best != nil
+  }
+
+  # What a face turned straight down over world (x, y) is lit by from the
+  # ground, (r, g, b) shares of its colour: the squares' lights about it,
+  # each the more the nearer its middle (bilinear); a tile ahead read
+  # besides (ahead)
+  below(x, y) {
+    self.ahead(x, y)
+    let u = (x - area.X0) / CELL - 0.5
+    let v = (y - area.Y0) / CELL - 0.5
+    let (fi, fj) = (Math.floor(u), Math.floor(v))
+    let (i, j) = (to_long(fi), to_long(fj))
+    let (s, t) = (u - fi, v - fj)
+    let (
+      a,
+      b,
+      c,
+      d,
+    ) = (
+      self.square(i, j),
+      self.square(i + 1, j),
+      self.square(i, j + 1),
+      self.square(i + 1, j + 1),
+    )
+    let mix = |n| (a[n] * (1.0 - s) + b[n] * s) * (1.0 - t) +
+      (c[n] * (1.0 - s) + d[n] * s) * t
+    (mix(0), mix(1), mix(2))
+  }
+}
+
+export {CityGlow, CELL}

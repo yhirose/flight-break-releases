@@ -1,0 +1,46 @@
+# The Williamsburgh Savings Bank Tower: limestone and buff brick over the
+# lot, the square tower set back to the clock faces, and the gilded dome and
+# its lantern to 156 m.
+name = "Williamsburgh Savings Bank Tower"
+at = [40.68552, -73.97771]
+bins = [3059183]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 45]
+look = "masonry"
+tint = 1
+
+# the tower, 8 m north of the middle
+[[part]]
+kind = "group"
+at = [0, 8]
+
+[[part.part]]
+kind = "setbacks"
+ring = { square = 27 }
+z = 45
+tiers = [[70, 0], [15, 2]]
+look = "masonry"
+tint = 1
+
+[[part.part]]
+kind = "prism"
+ring = { square = 20 }
+z = [130, 136]
+look = "masonry"
+tint = 1
+
+[[part.part]]
+kind = "loft"
+ring = { ngon = 8, radius = 10, start = 22.5 }
+upper = { ngon = 8, radius = 3, start = 22.5 }
+z = [136, 150]
+look = "gold"
+
+[[part.part]]
+kind = "mast"
+radius = [0.8, 0.2]
+z = [150, 156]
+look = "gold"

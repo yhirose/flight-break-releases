@@ -1,0 +1,109 @@
+# The water polygons as the flight model asks them whether a point is in the
+# water: each tile's edges of water.bin filed by the strips of STRIP_M it is
+# cut in, so a lookup tests the few edges that cross its strip, and read
+# whole when the terrain is (world/ground.cul `Water`). Written to
+# world/data/water_strips.bin.
+#
+#   culebra --jit tools/water_strips.cul
+#
+# water_strips.bin, little-endian: u32 cells (area.NX * area.NY), u32
+# strips a tile, f32 STRIP_M; then per cell an i32, the index of the tile's
+# first strip, or -1 for a cell with no water (outside the area too); u32
+# strips in all; one i32 more than that, the word each strip's edges start
+# at (strip s of a tile holds words start[s] up to start[s + 1]); u32 words;
+# the words, i64, an edge each:
+#
+#   bits  0-14  x of one end, dm from the tile's south-west corner
+#         15-29 y of that end
+#         30-44 x of the other end
+#         45-59 y of the other end
+#         60    the edge begins a polygon's run in its strip
+#
+# A polygon's edges are together in a strip, its rings in their order, so
+# the even-odd rule is each polygon's own (the polygons overlap here and
+# there): a point is in the water when it is inside any. An edge is in every
+# strip its two ends span.
+
+import area from '../world/area.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import clip from './lib/clip.cul'
+import data from '../world/data.cul'
+
+let STRIP_M = 20.0
+let STRIPS = to_long(Math.ceil(area.TILE / STRIP_M))
+let MAX_DM = 32767
+
+let t0 = Time.monotonic()
+let bytes = data.load('water.bin')
+
+fn strip_of(y) {
+  Math.clamp(to_long(Math.floor(y / STRIP_M)), 0, STRIPS - 1)
+}
+
+# metres from the tile's corner to whole dm (clip.dm), in 15 bits
+fn dm(v, what) {
+  let d = clip.dm(v)
+  throw "water.bin: {what} {v} m is off its tile" if d < 0 || d > MAX_DM
+  d
+}
+
+let cells = area.NX * area.NY
+let base = repeat(cells, -1)
+mut starts = []
+mut words = []
+mut tiles = 0
+for k in area.TILES {
+  let polygons = data.polygons(bytes, k)
+  continue if polygons.empty()
+  let (ox, oy) = area.tile_origin(k)
+  # each strip's words, filled polygon by polygon
+  let strips = range(STRIPS).map(|_| []).collect()
+  for p in polygons {
+    let fresh = repeat(STRIPS, true)
+    for ring in p.rings {
+      let n = ring.size() / 2
+      for i in 0..n {
+        let j = (i + n - 1) % n
+        let (xi, yi) = (ring[2 * i] - ox, ring[2 * i + 1] - oy)
+        let (xj, yj) = (ring[2 * j] - ox, ring[2 * j + 1] - oy)
+        let w = dm(xi, 'x') |
+          dm(yi, 'y') << 15 |
+          dm(xj, 'x') << 30 |
+          dm(yj, 'y') << 45
+        for s in strip_of(Math.min(yi, yj))..=strip_of(Math.max(yi, yj)) {
+          strips[s].push(fresh[s] ? w | 1 << 60 : w)
+          fresh[s] = false
+        }
+      }
+    }
+  }
+  base[k] = starts.size()
+  for s in strips {
+    starts.push(words.size())
+    words.extend(s)
+  }
+  tiles += 1
+}
+starts.push(words.size())
+
+FS.write(
+  "{common.DATA}/water_strips.bin",
+  String.pack('u32', [cells, STRIPS]) +
+    String.pack('f32', [STRIP_M]) +
+    String.pack('i32', base) +
+    String.pack('u32', [starts.size() - 1]) +
+    String.pack('i32', starts) +
+    String.pack('u32', [words.size()]) +
+    String.pack('i64', words),
+)
+notes.write(
+  'water_strips',
+  {
+    source: 'water.bin (US Census Bureau TIGER/Line), filed by tools/water_strips.cul',
+    strip_m: STRIP_M,
+    tiles,
+    edges: words.size(),
+  },
+)
+println("water_strips.bin: {tiles} tiles, {words.size()} edges in strips of {STRIP_M} m, {Time.monotonic() - t0:.1f} s")

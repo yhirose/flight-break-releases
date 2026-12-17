@@ -1,0 +1,137 @@
+# The cars' lights at the times that have lamps, as values:
+# render/art/lights.toml's [cars], a point of light a car along the lanes of the
+# highways, the ramps and the major roads, standing still. Each car is two
+# lights at one point, its headlights facing the way it goes and its tail lights
+# facing back (Scene's lines.facing, as a lit window faces out of its wall):
+# seen from in front of it a car is white, from behind it red, so a road of two
+# ways shows the lane coming toward the eye white and the lane going away red.
+# render/street_lamps.cul draws them with the street lamps, in the same squares
+# and kept by the same levels; nothing here draws.
+#
+#   look()                # lights.toml's [cars], read when first asked
+#   lanes(road)           # [(offset, way)] of a road's lanes
+#   cars(roads, keep)     # [x, y, tx, ty, ...] of the cars `keep` keeps
+#   lights(roads, keep)   # [x, y, light, nx, ny, ...]: HEAD or TAIL, facing
+#   colours()             # [(r, g, b)] by light: HEAD's, TAIL's
+
+import counter from '../sim/counter.cul'
+import data from '../world/data.cul'
+import ground_art from './ground_art.cul'
+import lamps from './lamps.cul'
+import pal from './palette.cul'
+
+# the lights of a car, as lights() and colours() number them
+let (HEAD, TAIL) = (0, 1)
+
+# lights.toml's [cars], read when first asked and kept, not on import (as
+# lamps.look()): {art (the table), colours (HEAD's, TAIL's)}. In an Object,
+# not a `mut`, so a function reading it crosses to an isolate.
+let SHARED = {}
+
+fn look() {
+  SHARED.get_or_put('look', || {
+    let art = lamps.look().art.cars
+    throw 'cars: a spacing a class of road' if art.spacing.size() !=
+      lamps.look().street.spacing.size()
+    {art, colours: [pal.colour(art.head), pal.colour(art.tail)]}
+  })
+}
+
+fn colours() {
+  look().colours
+}
+
+# The lanes of road `road` (world/data.cul's roads: class, surface, oneway,
+# lanes, width) as [(offset, way)], their middles across it and the way they
+# go: `offset` metres to the left of the way its points run (ground_art's
+# lane_marks's offsets), `way` 1 along its points and -1 against them. The
+# lanes lie side by side about its middle, each as wide as ground_art's
+# lane_width makes the lanes painted on it, so a car keeps to the middle of
+# the lane painted. Traffic keeps to the right: going both ways, half its
+# lanes (one if fewer than two) along its points on their right and as many
+# against them on their left; going one way, every lane its way. A road with
+# no lanes marked has one a way.
+fn lanes(road) {
+  let role = ground_art.road_role(road.class, road.surface)
+  if road.oneway != 0 {
+    let n = Math.max(road.lanes, 1)
+    let each = ground_art.lane_width(role, n, road.width)
+    return range(n)
+      .map(|i| (each * (i + 0.5 - to_float(n) / 2.0), road.oneway))
+      .collect()
+  }
+  let k = Math.max(road.lanes / 2, 1)
+  let each = ground_art.lane_width(role, 2 * k, road.width)
+  range(k).flat_map(|j| {
+    let off = each * (j + 0.5)
+    [(-off, 1), (off, -1)]
+  }).collect()
+}
+
+# The cars of the road pieces `roads` (a tile's, world/data.cul's) that a
+# share `keep` keeps (lamps.rank, as the street lamps), on the ground (a
+# bridge's deck stands over the ground and a tunnel under it, as the street
+# lamps have none there): [x, y, tx, ty, ...], (tx, ty) the unit way each
+# goes. Along each lane of a road of a class with cars, one car in each
+# stretch of the class's `spacing`, at a place in it its own: drawn from
+# the whole road's length and the lane, so the pieces of one road in two
+# tiles agree where they meet, and the cars of a lane come in gaps of every
+# length rather than in step.
+fn cars(roads, keep) {
+  let spacing = look().art.spacing
+  let out = []
+  for road in roads {
+    let gap = spacing[road.class]
+    continue if gap <= 0.0 || !data.on_ground(road)
+    let p = road.pts
+    for l, (offset, way) in lanes(road).enumerate() {
+      let seed = to_long(Math.floor(road.length * 16.0)) * 64 + l
+      mut s = road.along
+      mut k = to_long(Math.floor(s / gap))
+      mut at = (k + counter.uniform(seed, k)) * gap
+      for i in 1..p.size() / 2 {
+        let (ax, ay) = (p[2 * i - 2], p[2 * i - 1])
+        let (bx, by) = (p[2 * i], p[2 * i + 1])
+        let d = Math.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay))
+        continue if d <= 0.0
+        let (tx, ty) = ((bx - ax) / d, (by - ay) / d)
+        while at < s + d {
+          if at >= s {
+            let f = (at - s) / d
+            # its lane's middle, `offset` to the left of the points' way
+            let x = ax + (bx - ax) * f - ty * offset
+            let y = ay + (by - ay) * f + tx * offset
+            if lamps.rank(x, y) < keep {
+              out.extend([x, y, tx * way, ty * way])
+            }
+          }
+          k += 1
+          at = (k + counter.uniform(seed, k)) * gap
+        }
+        s += d
+      }
+    }
+  }
+  out
+}
+
+# The lights of the cars (cars's) of `roads` that `keep` keeps: [x, y,
+# light, nx, ny, ...], each car's HEAD facing the way it goes and its TAIL
+# facing back, at the same point: of the two, the eye sees the one whose
+# facing points to its side.
+fn lights(roads, keep) {
+  let cs = cars(roads, keep)
+  let out = []
+  for i in 0..cs.size() / 4 {
+    let (
+      x,
+      y,
+      tx,
+      ty,
+    ) = (cs[4 * i], cs[4 * i + 1], cs[4 * i + 2], cs[4 * i + 3])
+    out.extend([x, y, HEAD, tx, ty, x, y, TAIL, -tx, -ty])
+  }
+  out
+}
+
+export {HEAD, TAIL, look, colours, lanes, cars, lights}

@@ -1,0 +1,180 @@
+# The machines' profiles and the levels of detail: what a kind of machine
+# draws with and what a frame may cost there, and how far and how fine the
+# scenery is drawn. render/profile.cul takes one machine for the process
+# (FLIGHT_PROFILE, else the first), one level of detail (FLIGHT_DETAIL, else
+# what the player chose in the settings, else the machine's own) and one
+# screen (FLIGHT_FRAME, likewise), and the files that draw read the distances
+# and the frame from it, the tools that judge the fixed views and the start
+# (dev/shots.cul, dev/startup.cul) its budget.
+# Nothing else differs by the machine.
+#
+# [[profile]], a machine:
+#   name            what FLIGHT_PROFILE names
+#   supersample     the scenery is drawn at most this many times larger each
+#                   way and averaged
+#   drawn_most      the largest target it is drawn into, '<w>x<h>': a frame
+#                   is drawn at the most times of supersample whose target
+#                   holds no more pixels (render/profile.cul's supersample),
+#                   so its cost stays within it however large the window
+#   making_ms       what a frame may spend making the scenery
+#   held_mb         the megabytes the terrain's and the buildings' meshes
+#                   are held within (render/patches.cul's Held): past it,
+#                   what they no longer draw is let go, what left the screen
+#                   first first; within it, kept for an eye that comes back
+#   building_threads  the threads the buildings are made on, beside the
+#                   frame's (render/city_worker.cul)
+#   detail          the level of detail it draws at unless one is chosen
+#   screens         the screens the settings offer on it, its own first
+#   [profile.budget]  what the heaviest views must keep to, at every level:
+#                   frames a second at the least and megabytes held at the
+#                   most; and startup_s, the most seconds from the game's
+#                   start to its first flight's first frame (dev/startup.cul).
+#                   The nodes and triangles drawn have no line of a
+#                   machine's: dev/shots.cul watches each view's against its
+#                   baseline
+#
+# [[screen]], a screen, the standard first:
+#   name            what the settings show
+#   frame           its 16:9 frame, what FLIGHT_FRAME names for it: the
+#                   game's frame has as near as many rows as a whole number
+#                   of the window's pixels a dot gives (render/lens.cul's
+#                   fitted), and what is made from the frame's pixels (the
+#                   markings and thin members widened to a pixel, the
+#                   clouds' texels, the map) is made for its rows
+#
+# [[detail]], a level of detail, the coarsest first: each is no coarser than
+# the one before anywhere, so the last, the finest, is the heaviest of them,
+# the one the budget's checks measure.
+#   name            what the settings show and FLIGHT_DETAIL names
+#   far_m           the far plane, metres
+#   The buildings' sets give way each to the next coarser where how far the
+#   coarser is off from the finer (render/city.cul's distances: a facade's
+#   tile, half a box's diagonal) comes to this many pixels of the standard
+#   screen's frame unzoomed, how far that is from the eye (zoomed in, the
+#   buildings in view reach farther by the zoom: render/lens.cul's
+#   magnified):
+#   facades_px      the buildings wear their facades' tiles on their real
+#                   outlines to there (left out: none do)
+#   outlines_px     and their real outlines in the facades' far colours to
+#                   there, given way to the boxes across the last fade_m of it
+#   blocks_px       a box a block to there
+#   boxes_px        and a box a cell of the grid to there, past which no
+#                   building is drawn (left out: as far as a pixel can be)
+#   fade_m          metres, as the buildings are seen unzoomed
+#   ahead_m         a tile's real outlines are made this much farther than
+#                   outlines_px's, where none of them is drawn yet (past the
+#                   band the boxes are): made and held before the eye is
+#                   near enough to see them, so a tile crossing into the
+#                   band has them (0: made as it crosses in); metres, as
+#                   seen unzoomed
+#   terrain_mesh_m  the terrain's mesh of a node every 100 m to the first,
+#                   every 200 m to the second, every 400 m beyond
+#   image_m         a tile wears its own ground image to here, a level of
+#                   the ground afar beyond (each level reaching twice as far)
+#   roads_m         a tile draws its roads and street trees from their
+#                   distance images to here (0: none does)
+#
+# The handheld draws at low unless the player chooses: its distances held
+# to what the 2 km tiles allow (the band of the fade past the farthest a
+# tile nearer than it reaches), its memory the standard's 4 GB, half the
+# 8 GB it has,
+# where nothing but the system runs beside the game. On a
+# Mac low draws 213 to 264 nodes and 0.6 to 1.3 million triangles at the
+# heaviest views and holds 690 to 850 MB; what the device keeps 30 fps
+# with is to be measured there. Its far plane cuts the ground where
+# the haze (render/sky.cul's 30 km) still leaves a third of its colour: to
+# settle with the rest on the device. high is what the standard drew
+# before the levels, and the finest: drawn farther or finer than it,
+# the scenery changed in 0.2 to 3.5% of the pixels of the views at 960 x 540,
+# far details being under a pixel there, for half as much memory again.
+
+[[profile]]
+name = 'standard'
+supersample = 4
+# the fine's at 3 times, 16:10 (1920 x 1200) too: the slowest view at
+# 1920 x 1080 kept 88.4 fps at 3 times, its strong blinks by the area of the
+# standard's pixel 10 to the standard's 7 (65 at 2 times); 54.8 at 4, and
+# 2560 x 1440 at 3 (33 million pixels) 59.3, short of the budget's 60
+# (jit)
+drawn_most = '5760x3600'
+making_ms = 3.0
+# about what the heaviest views draw (22l-4nm 282 MB of meshes at high):
+# what is kept in flight holds no more than those views, whose memory
+# the budget's checks judge
+held_mb = 300.0
+building_threads = 3
+detail = 'high'
+screens = ['fine', 'standard']
+
+[profile.budget]
+fps = 60.0
+memory_mb = 4096.0
+startup_s = 5.0
+
+[[profile]]
+name = 'handheld'
+supersample = 2
+drawn_most = '1920x1080'
+making_ms = 3.0
+# the standard's until the device is measured
+held_mb = 300.0
+building_threads = 2
+detail = 'low'
+screens = ['standard']
+
+[profile.budget]
+fps = 30.0
+memory_mb = 4096.0
+startup_s = 5.0
+
+# The standard on every machine (what an empty FLIGHT_FRAME draws: the
+# tools'), the handheld's only; the fine the Mac's and the PC's own, four
+# times the pixels. A window under the fine frame's rows gets
+# the standard's.
+[[screen]]
+name = 'standard'
+frame = '960x540'
+
+[[screen]]
+name = 'fine'
+frame = '1920x1080'
+
+[[detail]]
+name = 'low'
+far_m = 30000.0
+# (4, 8 and 20 km)
+outlines_px = 8.267
+fade_m = 1000.0
+ahead_m = 0.0
+blocks_px = 8.267
+boxes_px = 3.30689
+terrain_mesh_m = [4000.0, 8000.0]
+image_m = 3000.0
+roads_m = 0.0
+
+[[detail]]
+name = 'medium'
+far_m = 45000.0
+# (0.5, 6, 10 and 40 km)
+facades_px = 3.741
+outlines_px = 5.511
+fade_m = 1000.0
+ahead_m = 250.0
+blocks_px = 6.6138
+boxes_px = 1.6534
+terrain_mesh_m = [6000.0, 12000.0]
+image_m = 4500.0
+roads_m = 500.0
+
+[[detail]]
+name = 'high'
+far_m = 60000.0
+# (1.5, 7 and 12 km)
+facades_px = 1.247
+outlines_px = 4.724
+fade_m = 1000.0
+ahead_m = 250.0
+blocks_px = 5.5115
+terrain_mesh_m = [8000.0, 16000.0]
+image_m = 6000.0
+roads_m = 1000.0

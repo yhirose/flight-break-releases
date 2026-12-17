@@ -1,0 +1,223 @@
+# The auto rudder: what a C172 pilot's feet do, in the air
+# with the feet off the pedals. It does not watch the ball:
+#
+#   rudder = the right rudder for the power and the speed held
+#            + the table's `rudder_per_aileron` x the aileron off its own
+#
+# The right rudder is the one that centres the ball in
+# steady, wings-level flight at the throttle, the flap stage and the speed
+# the elevator (and the trim) holds, with the aileron that holds the wings
+# level beside it. They are solved once per aircraft with the model's own
+# step (sim/trim.cul's Trimmer, the BALL unknowns) over a grid of speeds and
+# throttles at each flap stage, each throttle's on down to the slowest
+# steady flight there is at it, and read off it between the points. The
+# aileron the pilot holds off that steady one is a roll being started or
+# stopped, and its rudder meets the adverse yaw (item
+# 8), as FSX's auto-rudder and FlightGear's auto-coordination tie the rudder
+# to the aileron. The adverse yaw goes with the free stream's dynamic
+# pressure, the rudder with the slipstream's too (sim/fdm.cul's air_forces):
+# with the power up, slow, the same yaw takes less rudder, the share the
+# free stream's pressure is of both.
+#
+# So the rudder is a function of the controls alone, as a pilot's feet go
+# with the hands: back on the yoke and the power up, right rudder. Hands
+# off, it is a rudder held, and the spiral is the aircraft's own.
+# Holding the ball centred instead
+# (pilots/attitude.cul's `coordinate`) takes the sideslip away that levels
+# the wings through the dihedral, as a larger fin would: the trainer
+# doubled its bank from 10 deg in 13 s, 50 s with the rudder held. So would
+# a rudder that followed the airspeed, more weakly: in a spiral the nose
+# drops and the aircraft speeds up, and less right rudder turns it further
+# left (from level at 1500 m, 29 deg left in 4 min, against 0.3 with the
+# rudder held where it centres the ball); the speed the elevator holds does
+# not move.
+#
+#   let auto = auto_rudder(ac)        # solved once per aircraft name
+#   c.rudder = auto.rudder(o, c)
+
+import fdm from '../sim/fdm.cul'
+import envm from '../sim/env.cul'
+import table from '../sim/table.cul'
+import trim from '../sim/trim.cul'
+import units from '../sim/units.cul'
+
+let RHO0 = envm.RHO0
+
+let KT = units.KT
+# The grid: from VS0 to the top of the flap stage's range (VNE clean, the
+# stage's own VFE with flap), indicated airspeeds as the limits are, solved
+# at the true airspeeds they are at ALT_M, spaced evenly in their
+# logarithm, closer where the right rudder changes most (it goes roughly
+# with the power over the dynamic pressure), down to the slowest of them
+# that trims, then on to the slowest that does at all (Trimmer.slower:
+# below it the table holds its slowest point's rudder, so a grid point
+# just above the stall or just below it would move that rudder's speed by
+# the grid's spacing); throttles evenly from idle to full
+let SPEEDS = 7
+let THROTTLES = 5
+# Solved this high, out of the ground's effect. Higher up, the elevator
+# holds the same indicated airspeed, which is read at the true airspeed it
+# is there: at one true airspeed and throttle the propeller's moments and
+# the rudder's both go roughly with the density. Read so, the rudder is
+# within 0.005 of the trimmed one on average for the trainer at 1500 m
+# (0.01 for the amphibian), 0.035 at the most at 3000 m (0.06).
+let ALT_M = 300.0
+let FREE = ['alpha', 'theta', 'elevator', ...trim.BALL]
+# the same held at an angle of attack, the speed solved for
+let SLOWER = ['tas', 'theta', 'elevator', ...trim.BALL]
+# Newton's iterations from a neighbour's solution: a point that has not
+# come in by then is past the stall, or so near the slowest that trims
+# that it comes in slowly, which the slowest found after the grid covers
+# (from the defaults, the trimmer's own limit)
+let TRIES = 8
+
+class AutoRudder {
+  # Solves the grid for `ac`: for the trainer, 0.6 s on the bytecode VM,
+  # 0.3 s with --jit (the first flight of an aircraft in a run waits)
+  new(ac) {
+    @ac = ac
+    @k = ac.pilot.rudder_per_aileron
+    # the elevator a unit of trim stands for: both move the pitching moment
+    # with the same dynamic pressure (pilots/attitude.cul `offload`)
+    @elevator_per_trim = ac.cm_trim / ac.cm_de
+    @flap_detents = ac.flap_detents  # deg, a stage each
+    let model = fdm.Model(ac, envm.Env())
+    @ias_per_tas = model.env.eas_per_tas(ALT_M)
+    let trimmer = trim.Trimmer(model)
+    let vs0_kt = ac.pilot.approach_kt / ac.pilot.approach_per_vs0
+    # [flap stage][throttle]: the points trimmed, from the fastest: their
+    # true airspeed (kt), elevator, rudder and aileron
+    @cols = []
+    mut last = nil  # the solution the next column's fastest starts from
+    for flaps in iota(ac.flap_detents.size()) {
+      let top = flaps == 0 ? ac.vne_kt : ac.vfe_kts[flaps - 1]
+      let speeds = iota(SPEEDS)
+        .map(|i| vs0_kt *
+          Math.exp(Math.log(top / vs0_kt) * i / (SPEEDS - 1.0)) /
+          @ias_per_tas)
+        .sorted(reverse: true)
+      let row = []
+      for j in iota(THROTTLES) {
+        let thr = j / (THROTTLES - 1.0)
+        let col = {kt: [], elevator: [], rudder: [], aileron: []}
+        let add = |kt, v| {
+          col.kt.push(kt)
+          col.elevator.push(v.elevator)
+          col.rudder.push(v.rudder)
+          col.aileron.push(v.aileron)
+        }
+        mut guess = last
+        mut slowest = nil  # the slowest point the grid trimmed
+        for kt in speeds {
+          let at = {alt: ALT_M, tas: kt * KT, throttle: thr, flaps: flaps}
+          # nil where it does not trim (past the stall)
+          let solve = |from, tries| try {
+            trimmer.solve({...from, ...at}, FREE, tries:)
+          } catch e: String if trim.failed_to_trim(e) {
+            nil
+          }
+          # from the neighbour's solution; until one comes in (the fastest,
+          # well clear of the stall), from the defaults too
+          let near = guess == nil ? nil : solve(guess, TRIES)
+          let v = near == nil && col.kt.empty() ? solve({}, 60) : near
+          # past the stall at this power: the slower ones are too
+          break if v == nil && !col.kt.empty()
+          continue if v == nil
+          guess = {
+            alpha: v.alpha,
+            theta: v.theta,
+            elevator: v.elevator,
+            phi: v.phi,
+            aileron: v.aileron,
+            rudder: v.rudder,
+          }
+          last = guess if col.kt.empty()
+          slowest = v
+          add(kt, v)
+        }
+        if slowest == nil {
+          throw "auto rudder: {ac.name} trims at no speed, flaps {flaps} throttle {thr}"
+        }
+        # on down to the slowest that trims at this power, whatever speed
+        # the grid stopped at above it
+        trimmer.slower(slowest, SLOWER).for_each(|v| add(v.tas / KT, v))
+        # the speed is read off the elevator (`column`): slower, more nose up
+        let rising = col.elevator
+        if range(1, rising.size()).any(|i| rising[i] <= rising[i - 1]) {
+          throw "auto rudder: {ac.name}'s elevator does not rise as the speed falls, flaps {flaps} throttle {thr}: {rising}"
+        }
+        row.push(col)
+      }
+      @cols.push(row)
+    }
+  }
+
+  # The steady rudder and aileron, wings level, at `throttle` with the
+  # flaps `flap_deg` out (between two stages, straight between their
+  # tables: the flaps travel for seconds), at the speed the elevator
+  # `elevator` (with the trim's) holds, where the indicated airspeed is
+  # `ias_per_tas` of the true
+  steady_at(elevator, throttle, flap_deg, ias_per_tas) {
+    let d = @flap_detents
+    let last = d.size() - 1
+    let k = Math.min(
+      range(1, last + 1).find(|i| flap_deg <= d[i]) ?? last,
+      last,
+    )
+    let fk = Math.clamp((flap_deg - d[k - 1]) / (d[k] - d[k - 1]), 0.0, 1.0)
+    let (r0, a0) = self.stage(k - 1, elevator, throttle, ias_per_tas)
+    let (r1, a1) = self.stage(k, elevator, throttle, ias_per_tas)
+    (r0 + (r1 - r0) * fk, a0 + (a1 - a0) * fk)
+  }
+
+  # steady_at at flap stage `flaps`
+  stage(flaps, elevator, throttle, ias_per_tas) {
+    let y = Math.clamp(throttle, 0.0, 1.0) * (THROTTLES - 1.0)
+    let j = Math.min(Math.floor(y), THROTTLES - 2)
+    let fy = y - j
+    let (r0, a0) = self.column(@cols[flaps][j], elevator, ias_per_tas)
+    let (r1, a1) = self.column(@cols[flaps][j + 1], elevator, ias_per_tas)
+    (r0 + (r1 - r0) * fy, a0 + (a1 - a0) * fy)
+  }
+
+  # One throttle's points at the elevator `elevator`: the speed it holds,
+  # then the rudder and aileron at that indicated airspeed here
+  column(col, elevator, ias_per_tas) {
+    let kt = table.lerp(col.elevator, col.kt, elevator) *
+      @ias_per_tas /
+      ias_per_tas
+    (table.lerp(col.kt, col.rudder, kt), table.lerp(col.kt, col.aileron, kt))
+  }
+
+  # steady_at for the controls `c`, in the air `o` reports
+  steady(o, c) {
+    self.steady_at(
+      c.elevator + c.trim * @elevator_per_trim,
+      c.throttle,
+      o.flap,
+      o.tas > 1.0 ? o.ias / o.tas : 1.0,
+    )
+  }
+
+  # the rudder the feet hold: the right rudder, and the aileron's share of
+  # where the ailerons stand (the stick's, off the trim's) off the steady
+  # aileron, over the dynamic pressure the rudder has above the free
+  # stream's (o.ias is the equivalent airspeed)
+  rudder(o, c) {
+    let (rudder, aileron) = self.steady(o, c)
+    let q = 0.5 * RHO0 * o.ias * o.ias
+    let free = q > 0.0 ? q / (q + o.slip_q) : 1.0
+    Math.clamp(rudder + @k * free * (fdm.ailerons(@ac, c) - aileron), -1.0, 1.0)
+  }
+}
+
+# the tables solved, by aircraft name: each once a run, as the aircraft's
+# table loaded (fdm.Aircraft.load) is the same every time
+let SOLVED = {}
+
+fn auto_rudder(ac) {
+  SOLVED[ac.name] = AutoRudder(ac) unless SOLVED.has(ac.name)
+  SOLVED[ac.name]
+}
+
+export {AutoRudder, auto_rudder}

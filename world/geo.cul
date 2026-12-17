@@ -1,0 +1,182 @@
+# The game's local plane: ellipsoidal Transverse Mercator on WGS84
+# (Snyder, "Map Projections: A Working Manual", USGS PP 1395, eqs. 8-9..8-25),
+# central meridian -73.78, latitude of origin 40.64, k0 = 1, no false
+# easting/northing. x = east, y = grid north, z = up, metres. Lat/lon are
+# WGS84 (NAD83 differences ignored at this scale). Over the 60 km area the
+# scale error stays below 1e-5.
+#
+# Directions on the plane are grid degrees clockwise from grid north; the
+# magnetic variation is kept here, the one place that converts.
+# grid_from_true is the one place that turns a true bearing into a grid one.
+
+import units from '../sim/units.cul'
+
+let LAT0 = 40.64
+let LON0 = -73.78
+let K0 = 1.0
+
+let A = 6378137.0
+let F = 1.0 / 298.257223563
+let E2 = F * (2.0 - F)
+let EP2 = E2 / (1.0 - E2)
+let E4 = E2 * E2
+let E6 = E4 * E2
+let RAD = units.D2R
+
+let M1 = 1.0 - E2 / 4.0 - 3.0 * E4 / 64.0 - 5.0 * E6 / 256.0
+let M2 = 3.0 * E2 / 8.0 + 3.0 * E4 / 32.0 + 45.0 * E6 / 1024.0
+let M3 = 15.0 * E4 / 256.0 + 45.0 * E6 / 1024.0
+let M4 = 35.0 * E6 / 3072.0
+
+fn meridian(phi) {
+  A *
+    (M1 * phi -
+      M2 * Math.sin(2.0 * phi) +
+      M3 * Math.sin(4.0 * phi) -
+      M4 * Math.sin(6.0 * phi))
+}
+
+let MER0 = meridian(LAT0 * RAD)
+
+# (lat, lon) in degrees -> (x, y) in metres
+fn to_xy(lat, lon) {
+  let phi = lat * RAD
+  let s = Math.sin(phi)
+  let c = Math.cos(phi)
+  let n = A / Math.sqrt(1.0 - E2 * s * s)
+  let t = (s / c) * (s / c)
+  let cc = EP2 * c * c
+  let a = (lon - LON0) * RAD * c
+  let a2 = a * a
+  let x = K0 *
+    n *
+    (a +
+      (1.0 - t + cc) * a2 * a / 6.0 +
+      (5.0 - 18.0 * t + t * t + 72.0 * cc - 58.0 * EP2) * a2 * a2 * a / 120.0)
+  let y = K0 *
+    (meridian(phi) -
+      MER0 +
+      n *
+        (s / c) *
+        (a2 / 2.0 +
+          (5.0 - t + 9.0 * cc + 4.0 * cc * cc) * a2 * a2 / 24.0 +
+          (61.0 - 58.0 * t + t * t + 600.0 * cc - 330.0 * EP2) *
+            a2 *
+            a2 *
+            a2 /
+            720.0))
+  (x, y)
+}
+
+let SQ = Math.sqrt(1.0 - E2)
+let E1 = (1.0 - SQ) / (1.0 + SQ)
+
+# (x, y) in metres -> (lat, lon) in degrees
+fn to_latlon(x, y) {
+  let mu = (MER0 + y / K0) / (A * M1)
+  let phi1 = mu +
+    (3.0 * E1 / 2.0 - 27.0 * E1 ** 3 / 32.0) * Math.sin(2.0 * mu) +
+    (21.0 * E1 * E1 / 16.0 - 55.0 * E1 ** 4 / 32.0) * Math.sin(4.0 * mu) +
+    (151.0 * E1 ** 3 / 96.0) * Math.sin(6.0 * mu) +
+    (1097.0 * E1 ** 4 / 512.0) * Math.sin(8.0 * mu)
+  let s = Math.sin(phi1)
+  let c = Math.cos(phi1)
+  let t1 = (s / c) * (s / c)
+  let c1 = EP2 * c * c
+  let w = 1.0 - E2 * s * s
+  let n1 = A / Math.sqrt(w)
+  let r1 = A * (1.0 - E2) / (w * Math.sqrt(w))
+  let d = x / (n1 * K0)
+  let d2 = d * d
+  let phi = phi1 -
+    (n1 * (s / c) / r1) *
+      (d2 / 2.0 -
+        (5.0 + 3.0 * t1 + 10.0 * c1 - 4.0 * c1 * c1 - 9.0 * EP2) *
+          d2 *
+          d2 /
+          24.0 +
+        (61.0 +
+          90.0 * t1 +
+          298.0 * c1 +
+          45.0 * t1 * t1 -
+          252.0 * EP2 -
+          3.0 * c1 * c1) *
+          d2 *
+          d2 *
+          d2 /
+          720.0)
+  let lam = (d -
+    (1.0 + 2.0 * t1 + c1) * d2 * d / 6.0 +
+    (5.0 - 2.0 * c1 + 28.0 * t1 - 3.0 * c1 * c1 + 8.0 * EP2 + 24.0 * t1 * t1) *
+      d2 *
+      d2 *
+      d /
+      120.0) /
+    c
+  (phi / RAD, LON0 + lam / RAD)
+}
+
+# sim/units.cul's FT and D2R, kept for the spikes that take them from geo
+let FT = units.FT
+let D2R = RAD
+
+# Magnetic variation around New York, degrees, west negative.
+let MAGVAR = -13.0
+
+# The degrees a true bearing at (lat, lon) adds to become a grid one: the
+# grid bearing of true north there (the meridian convergence: the meridians
+# lean in towards the central meridian, so it is positive west of it). The
+# projection keeps angles, so every bearing there turns as true north does.
+fn grid_from_true(lat, lon) {
+  let (x0, y0) = to_xy(lat, lon)
+  let (x1, y1) = to_xy(lat + 0.001, lon)
+  diff_deg(bearing(x0, y0, x1, y1), 0.0)
+}
+
+# Grid bearing (degrees clockwise from grid north) from one point to another.
+fn bearing(x0, y0, x1, y1) {
+  wrap_deg(Math.atan2(x1 - x0, y1 - y0) / D2R)
+}
+
+fn wrap_deg(d) {
+  mut r = d % 360.0
+  r += 360.0 if r < 0.0
+  r
+}
+
+# A direction as pilots write it (a heading, a course, where a wind is
+# from): whole degrees, three digits, from 001 to 360, north 360 and never
+# 000, as a heading box, a runway's number and a METAR's wind have it (a
+# METAR keeps 000 for a calm, 00000KT)
+fn direction_text(deg) {
+  let d = to_long(Math.round(wrap_deg(deg)))
+  let whole = d == 0 ? 360 : d
+  "{whole:03}"
+}
+
+# Signed difference a - b folded into [-180, 180).
+fn diff_deg(a, b) {
+  mut d = (a - b) % 360.0
+  d += 360.0 if d < -180.0
+  d -= 360.0 if d >= 180.0
+  d
+}
+
+# "lat,lon" in degrees as a map app copies them ("40.70100, -74.02300"):
+# (lat, lon), or nil for text that is not two numbers in range
+fn parse_latlon(text) {
+  let ll = text.split(',').map(fn (t) {
+    try {
+      to_float(t)
+    } catch _ {
+      nil
+    }
+  })
+  # NaN and the infinities fail every comparison here too
+  let within = |v, most| v != nil && v >= -most && v <= most
+  ll.size() == 2 && within(ll[0], 90.0) && within(ll[1], 180.0)
+    ? (ll[0], ll[1])
+    : nil
+}
+
+export {A, LAT0, LON0, K0, FT, D2R, MAGVAR, to_xy, to_latlon, bearing, grid_from_true, wrap_deg, direction_text, diff_deg, parse_latlon}

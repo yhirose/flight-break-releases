@@ -1,0 +1,644 @@
+# Runway markings and the ground around a runway, as the shapes the scenery
+# draws: no screen here.
+#
+# - The marks of each runway end by its marking type (world/runways.cul
+#   `marking`) from the rules of FAA AC 150/5340-1, as rectangles at their
+#   real size, in the runway's frame: u metres along it from the physical
+#   end of its first end, v metres across, right of the centreline as the
+#   first end's pilot sees it.
+# - A mark narrower or shorter than a pixel on screen laying the white it
+#   covers, but at least MIN_WHITE of a pixel's, spread over a pixel, for an
+#   eye at a given place.
+# - The runway cut into triangles at the edges of the marks where the
+#   colour changes, each a single colour, with no T-junction (no corner on
+#   another triangle's edge, where the rasteriser leaves a crack). The grass
+#   round it is the ground image's (tools/land.cul mows an airport's land);
+#   MARGIN of it round the runway is flat (world/airports.cul).
+
+import runways from './runways.cul'
+import units from '../sim/units.cul'
+
+let FT = units.FT
+# the ground kept flat round the runway on every side, metres
+let MARGIN = 60.0
+# a mark is not lengthened (and faded) by more than this in depth
+let MAX_FADE = 16.0
+# a far mark lays at least this share of a pixel's white in each axis, on
+# a runway at least RESOLVE pixels wide on screen (less on a narrower one)
+let MIN_WHITE = 0.5
+let RESOLVE = 8.0
+# an eye is taken to be at least this high over the runway (none is 0 away)
+let MIN_EYE = 0.1
+# cuts closer than this are one
+let EPS = 1.0e-3
+
+# --- the rules of one end -----------------------------------------------------
+# FAA AC 150/5340-1M, in feet in the end's own frame: along from its landing
+# threshold, across right of the centreline as its pilot sees it. The
+# trainer's wireframe (dev/trainer/runway.cul) paints the same rules, by
+# tdz, aims and edges.
+
+# What each marking type has beyond the designation, the centreline and the
+# threshold stripes, which every type here has (Table 2-1): the touchdown
+# zone, the aiming point from a runway of so many feet (Note 3: 4,200 ft on
+# an instrument runway), and the edge stripes (Note 4: on a non-precision
+# runway only where its full width is not for use, which none here is).
+let RULES = {
+  PIR: {tdz: true, aim_from_ft: 0.0, edges: true},
+  NPI: {tdz: false, aim_from_ft: 4200.0, edges: false},
+}
+# The non-standard ends (NSTD), each its own as its NASR remark says: SWF 16
+# and 34, a military assault landing zone, "basic markings with aiming
+# points", the points on a runway of any length
+let BASIC_AIMED = {tdz: false, aim_from_ft: 0.0, edges: false}
+let NON_STANDARD = {'SWF 16': BASIC_AIMED, 'SWF 34': BASIC_AIMED}
+
+# The rules of end `e`: a type with none here (a basic end), or a
+# non-standard end not in NON_STANDARD, stops whatever paints it, until its
+# rules are added.
+fn rules(e) {
+  let r = e.marking == 'NSTD'
+    ? NON_STANDARD.get(e.ident, nil)
+    : RULES.get(e.marking, nil)
+  throw "{e.ident}: no rules paint marking {e.marking}" if r == nil
+  r
+}
+
+# threshold stripes: 150 ft long from 20 ft past the threshold, 5.75 ft wide
+# and apart, 11.5 ft between the middle two, as many as fit no further than
+# 92 ft out or 4 ft from the edge (16 on 200 ft, 12 on 150 ft): the right
+# side's [(from the centre, to)], the left mirrors it
+let STRIPES = (20.0, 170.0)
+fn stripes(half_ft) {
+  let n = Math.max(Math.floor(Math.min(92.0, half_ft - 4.0) / 11.5), 0)
+  range(n).map(|k| (5.75 + 11.5 * k, 11.5 * (k + 1))).collect()
+}
+# designation: the letter 40 ft past the stripes, the number 20 ft past it,
+# figures 15 ft apart; the centreline begins 40 ft past the number
+let DESIGNATION_AT = 210.0
+let LETTER_STEP = 80.0
+let FIGURE_GAP = 15.0
+let CENTRELINE_AFTER = 100.0
+# aiming point: 150 ft from 1020 past the threshold, 30 ft bars 72 ft apart
+let AIM = (1020.0, 1170.0, 36.0, 66.0)
+# Whether end `e` has its aiming point: by its type and its runway's length.
+fn aims(e) {
+  e.len / FT >= rules(e).aim_from_ft
+}
+
+# touchdown zone: 75 ft bars 6 ft wide, 5 ft apart, the inner one in line
+# with the aiming point's inner edge; groups at these distances, so many a
+# side. The groups nearest the middle go on a short runway: with both ends
+# precision (Table 2-4), one for each 1,000 ft short of 7,990 ft between the
+# thresholds; with the other end not (Table 2-3, which favours the
+# precision end), one for each 500 ft short of 6,065 ft.
+let TDZ = [(520.0, 3), (1520.0, 2), (2020.0, 2), (2520.0, 1), (3020.0, 1)]
+let TDZ_BAR = (75.0, 6.0, 11.0)
+# the groups of end `e`, the other end of its runway `other`
+fn tdz(e, other, between_ft) {
+  return [] if !rules(e).tdz
+  let (full, step) = rules(other).tdz ? (7990.0, 1000.0) : (6065.0, 500.0)
+  let short = to_long(Math.clamp(
+    Math.ceil((full - between_ft) / step),
+    0.0,
+    to_float(TDZ.size()),
+  ))
+  TDZ.slice(0, TDZ.size() - short)
+}
+
+# Whether the runway of ends `a` and `b` has its edge stripes.
+fn edges(a, b) {
+  rules(a).edges || rules(b).edges
+}
+# centreline: 120 ft stripes 3 ft wide, 80 ft apart; edge stripes 3 ft
+let CENTRELINE = (120.0, 200.0, 3.0)
+let EDGE = 3.0
+# before a displaced threshold: a 10 ft bar across, four arrowheads 5 ft
+# short of it, and arrows down the centreline: 120 ft long every 200 ft, the
+# last tip 100 ft short of the stripes, an 80 ft shaft 1.5 ft wide that
+# stops 40 ft short of the tip, under a 45 ft head 15 ft across
+let DISPLACED_BAR = 10.0
+let ARROWHEADS_SHORT = 5.0
+let ARROW = (120.0, 200.0, 100.0)
+let HEAD = (45.0, 15.0)
+let SHAFT = (80.0, 1.5)
+
+# The figures as rectangles (the grid takes only rectangles): seven segments
+# on a 20 x 60 ft cell with 5 ft strokes, x across from its left, y along
+# from its near edge; a "1" standing alone has a foot, so it is not taken
+# for the centreline. (width, [(x0, y0, x1, y1)])
+let SEG = {
+  a: (0.0, 55.0, 20.0, 60.0),
+  b: (15.0, 30.0, 20.0, 60.0),
+  c: (15.0, 0.0, 20.0, 30.0),
+  d: (0.0, 0.0, 20.0, 5.0),
+  e: (0.0, 0.0, 5.0, 30.0),
+  f: (0.0, 30.0, 5.0, 60.0),
+  g: (0.0, 27.5, 20.0, 32.5),
+}
+let SEGMENTS = {
+  '0': 'abcdef',
+  '1': 'bc',
+  '2': 'abged',
+  '3': 'abgcd',
+  '4': 'fgbc',
+  '5': 'afgcd',
+  '6': 'afgedc',
+  '7': 'abc',
+  '8': 'abcdefg',
+  '9': 'abcdfg',
+  'L': 'fed',
+  'R': 'efabgc',
+  'C': 'afed',
+}
+let GLYPHS = {
+  '1 alone': (13.0, [(4.0, 0.0, 9.0, 60.0), (0.0, 0.0, 13.0, 10.0)]),
+  ...SEGMENTS
+    .keys()
+    .map(|k| (k, (20.0, SEGMENTS[k].iter().map(|s| SEG["{s}"]).collect())))
+    .to_object(),
+}
+
+# The ident without its airport: 'JFK 22L' -> '22L'
+fn short(e) {
+  e.ident.slice(e.airport.size() + 1, e.ident.size())
+}
+
+# The designation of end `e`: its rows ([(figures, ft past the threshold)],
+# the letter nearer the threshold, then the number; a lone "1" with its
+# foot) and where its centreline begins (ft past the threshold).
+fn designation(e) {
+  let ident = short(e)
+  let number = ident.replace(re`[LRC]$`, '')
+  let letter = ident.slice(number.size(), ident.size())
+  let figures = number == '1'
+    ? ['1 alone']
+    : number.graphemes().map(|g| "{g}").collect()
+  let rows = letter.empty()
+    ? [(figures, DESIGNATION_AT)]
+    : [([letter], DESIGNATION_AT), (figures, DESIGNATION_AT + LETTER_STEP)]
+  (rows, rows[-1][1] + CENTRELINE_AFTER)
+}
+
+# where the arrowheads before a displaced threshold point across a runway
+# `half_ft` wide each side: four, a quarter of its width apart
+fn arrowheads(half_ft) {
+  range(4).map(|j| -half_ft + half_ft / 4.0 + half_ft / 2.0 * j).collect()
+}
+
+# Every white rectangle of the end `e` (a RunwayEnd) of a runway whose two
+# landing thresholds are `between_m` apart, its other end `other`, in that
+# end's frame (u from its landing threshold, negative before it; v right):
+# ([(u0, v0, u1, v1)] metres, where its centreline begins).
+fn end_marks(e, other, between_m) {
+  mut out = []
+  let put = |u0, v0, u1, v1| out.push((u0 * FT, v0 * FT, u1 * FT, v1 * FT))
+  let pair = |u0, c0, u1, c1| {
+    put(u0, c0, u1, c1)
+    put(u0, -c1, u1, -c0)
+  }
+  let half = e.width_m / FT / 2.0
+  let (s0, s1) = STRIPES
+  for (c0, c1) in stripes(half) {
+    pair(s0, c0, s1, c1)
+  }
+  # the designation, each row centred
+  let (rows, centreline) = designation(e)
+  let word = |figures, from| {
+    let total = figures.map(|f| GLYPHS[f][0]).sum() +
+      FIGURE_GAP * (figures.size() - 1)
+    mut x = -total / 2.0
+    for f in figures {
+      let (w, rects) = GLYPHS[f]
+      for (x0, y0, x1, y1) in rects {
+        put(from + y0, x + x0, from + y1, x + x1)
+      }
+      x += w + FIGURE_GAP
+    }
+  }
+  for (figures, from) in rows {
+    word(figures, from)
+  }
+  let (aim0, aim1, aim_in, aim_out) = AIM
+  pair(aim0, aim_in, aim1, aim_out) if aims(e)
+  let (bar_long, bar_wide, bar_pitch) = TDZ_BAR
+  for (u, n) in tdz(e, other, between_m / FT) {
+    for j in range(n) {
+      let c = aim_in + bar_pitch * j
+      pair(u, c, u + bar_long, c + bar_wide)
+    }
+  }
+  # before a displaced threshold
+  let shown = e.displaced_m / FT
+  if shown > 0.0 {
+    let (head_long, head_wide) = HEAD
+    # the head as three steps, wide at its back, a point at its tip
+    let head = |c, point| for k in range(3) {
+      let w = head_wide * (3 - k) / 3.0
+      put(
+        point - head_long * (3 - k) / 3.0,
+        c - w / 2.0,
+        point - head_long * (2 - k) / 3.0,
+        c + w / 2.0,
+      )
+    }
+    put(0.0, -half, DISPLACED_BAR, half)
+    for c in arrowheads(half) {
+      head(c, -ARROWHEADS_SHORT)
+    }
+    let (shaft_long, shaft_wide) = SHAFT
+    let (arrow_long, arrow_every, last_short) = ARROW
+    mut tip = s0 - last_short
+    while tip - arrow_long > -shown {
+      put(
+        tip - arrow_long,
+        -shaft_wide / 2.0,
+        tip - arrow_long + shaft_long,
+        shaft_wide / 2.0,
+      )
+      head(0.0, tip)
+      tip -= arrow_every
+    }
+  }
+  (out, centreline * FT)
+}
+
+# --- a runway -----------------------------------------------------------------
+
+# A runway: its two ends, `a` the first, whose physical end is u = 0.
+class Runway {
+  new(@a, @b) {
+    @len = a.len
+    @width = a.width_m
+    @z = runways.field_elevation_m(a.airport)
+    @name = "{a.airport} {short(a)}/{short(b)}"
+  }
+
+  # metres between the two landing thresholds
+  get between() {
+    @len - @a.displaced_m - @b.displaced_m
+  }
+
+  # Both ends' marks, the centreline between them and the edge stripes:
+  # [(u0, v0, u1, v1)].
+  marks() {
+    let between = self.between
+    let (ma, start_a) = end_marks(@a, @b, between)
+    let (mb, start_b) = end_marks(@b, @a, between)
+    let da = @a.displaced_m
+    let db = @len - @b.displaced_m
+    # the far end's turned 180 degrees
+    let ends = ma.map(|(u0, v0, u1, v1)| (da + u0, v0, da + u1, v1)) +
+      mb.map(|(u0, v0, u1, v1)| (db - u1, -v1, db - u0, -v0))
+    # the centreline between where the two designations leave it
+    let (long, pitch, wide) = CENTRELINE
+    mut centre = []
+    mut s = start_a
+    while s + long * FT <= between - start_b + 1.0e-9 {
+      centre.push((
+        da + s,
+        -wide / 2.0 * FT,
+        da + s + long * FT,
+        wide / 2.0 * FT,
+      ))
+      s += pitch * FT
+    }
+    # the edge stripes, the whole length (widen cuts them)
+    let half = @width / 2.0
+    let edge = EDGE * FT
+    let sides = edges(@a, @b)
+      ? [(0.0, half - edge, @len, half), (0.0, -half, @len, -half + edge)]
+      : []
+    ends + centre + sides
+  }
+
+  # The plane points of the corners of the runway grown by `margin` (MARGIN,
+  # the ground kept flat round it; or 0, the runway alone, its grid), in
+  # order round it from the first end's left.
+  grid_corners(margin = MARGIN) {
+    let outer = @width / 2.0 + margin
+    [
+      (-margin, -outer),
+      (@len + margin, -outer),
+      (@len + margin, outer),
+      (-margin, outer),
+    ].map(|(u, v)| self.to_world(u, v))
+  }
+
+  # the plane point of (u, v)
+  to_world(u, v) {
+    @a.point(u, v)
+  }
+
+  # (u, v) of a plane point
+  frame(x, y) {
+    @a.frame(x, y)
+  }
+}
+
+# Every runway of the area: its two ends paired, each the first where it
+# comes first in the file.
+fn all() {
+  let names = []
+  for e in runways.RUNWAYS.values() {
+    names.push(e.airport) unless names.contains(e.airport)
+  }
+  names.flat_map(|name| runways.pairs(name).map(fn ((a, b)) {
+    Runway(a, b)
+  }))
+}
+
+# --- seen from an eye ---------------------------------------------------------
+
+# The marks as an eye at (eu, ev) in the runway's frame, `h` metres above it,
+# sees them with a focal length of `focal` pixels: (u0, v0, u1, v1, paint),
+# paint the share of white (1 solid). A pixel on the ground is d / focal
+# across the line of sight and d^2 / (focal h) along it (foreshortened), d
+# the distance.
+# In each axis of the runway, a mark lays the white it covers, but at least
+# MIN_WHITE of a pixel's, so a far line stays a faint line, the same seen
+# down the runway as abeam; on a runway narrower than RESOLVE pixels across,
+# where the marks run together, that least share shrinks with it, so the
+# runway stays its asphalt with a little white rather than turning white.
+# That white is spread over at least a pixel, so the frame's supersampling
+# moves it across the pixels a sample at a time as the eye moves, rather
+# than a whole line from one pixel to the next. The axis nearer the line of
+# sight seen from above, the depth, grows at most MAX_FADE times (where the
+# eye is low a pixel along the runway is long, and the marks would run
+# together).
+# An edge stripe (on one edge of the runway, `half` metres from the
+# centreline) runs the runway's length: it is cut where the other marks
+# start and end (so the grid gets no strip more), and each piece grows
+# inward only, never along the runway.
+fn widen(marks, eu, ev, h, focal, *, half = Math.inf) {
+  let hh = Math.max(h, MIN_EYE)
+  # the ground size of a pixel along u and along v at (u, v), and whether u
+  # is the depth there
+  let pixel = |u, v| {
+    let (du, dv) = (u - eu, v - ev)
+    let r = Math.sqrt(du * du + dv * dv)
+    let d2 = r * r + hh * hh
+    let (across, along) = (Math.sqrt(d2) / focal, d2 / (focal * hh))
+    let (cu, cv) = r > EPS ? (Math.abs(du) / r, Math.abs(dv) / r) : (1.0, 0.0)
+    (
+      Math.sqrt((cu * along) ** 2 + (cv * across) ** 2),
+      Math.sqrt((cv * along) ** 2 + (cu * across) ** 2),
+      cu >= cv,
+    )
+  }
+  # the least share of a pixel's white a mark lays where a pixel across the
+  # runway is `pv`: MIN_WHITE on a runway RESOLVE pixels wide or more, less
+  # on a narrower one, whose marks the eye cannot tell apart
+  let least = |pv| MIN_WHITE * Math.clamp(2.0 * half / (pv * RESOLVE), 0.0, 1.0)
+  # (size, paint) of a mark `size0` long in an axis whose pixel is `px`,
+  # the depth or not, laying at least `share` of a pixel's white
+  let grow = |deep, size0, px, share| {
+    let white = Math.max(size0, share * px)
+    let most = deep ? MAX_FADE : Math.inf
+    let size = Math.clamp(Math.max(px, white), size0, size0 * most)
+    (size, Math.min(white, size) / size)
+  }
+  let on_edge = |(_, v0, _, v1)| (v1 >= half - EPS) != (v0 <= -half + EPS)
+  let wide = marks.filter(|m| !on_edge(m)).map(|(u0, v0, u1, v1)| {
+    let (uc, vc) = ((u0 + u1) / 2.0, (v0 + v1) / 2.0)
+    let (pu, pv, u_deep) = pixel(uc, vc)
+    let share = least(pv)
+    let (su, fu) = grow(u_deep, u1 - u0, pu, share)
+    let (sv, fv) = grow(!u_deep, v1 - v0, pv, share)
+    (uc - su / 2.0, vc - sv / 2.0, uc + su / 2.0, vc + sv / 2.0, fu * fv)
+  })
+  let cuts = wide.flat_map(|m| [m[0], m[2]])
+  let edges = marks.filter(on_edge).flat_map(|(u0, v0, u1, v1)| {
+    let at = uniq([u0, u1] + cuts.filter(|u| u > u0 + EPS && u < u1 - EPS))
+    let right = v1 >= half - EPS
+    range(at.size() - 1).map(|k| {
+      let (a, b) = (at[k], at[k + 1])
+      let (_, pv, u_deep) = pixel((a + b) / 2.0, (v0 + v1) / 2.0)
+      let (sv, f) = grow(!u_deep, v1 - v0, pv, least(pv))
+      right ? (a, v1 - sv, b, v1, f) : (a, v0, b, v0 + sv, f)
+    }).collect()
+  })
+  wide + edges
+}
+
+# --- the grid -----------------------------------------------------------------
+
+# The first of `xs` (sorted) at or past `x` (less EPS); xs.size() if none.
+fn lower(xs, x) {
+  mut (lo, hi) = (0, xs.size())
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if xs[mid] < x - EPS {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  lo
+}
+
+fn uniq(xs) {
+  mut out = []
+  for x in xs.sorted() {
+    out.push(x) if out.empty() || x - out[-1] > EPS
+  }
+  out
+}
+
+# The runway (`length` by `width`) with the marks `wide` (from widen) on it,
+# as triangles: emit(u0, v0, u1, v1, u2, v2, paint), paint the share of white
+# on the asphalt.
+#
+# Cut across at every u where a mark starts or ends, the runway is strips;
+# each strip is cut along at the v edges of the marks that cross it, into
+# cells of one colour. A cut that parts no colour is left out: cells of one
+# paint side by side are one cell, and a run of strips with the same cells
+# one strip, so a far runway, whose grown marks overlap (widen), is as many
+# triangles as the colours it shows, not as its marks' edges. A strip's
+# bottom edge carries its own cuts and the strip below's, its top edge its
+# own and the strip above's, so two strips meet at the same vertices; each
+# cell is zipped between the vertices of its bottom and its top edge. No
+# corner lies on another triangle's edge.
+#
+# The strips come out in any slices (emit(k0, k1, f)), so a grid too large
+# for one frame can be made over several; a run comes out with its last
+# strip.
+class Grid {
+  new(wide, width, @length) {
+    @half = width / 2.0
+    @us = uniq([0.0, length] +
+      wide.flat_map(|m| [
+        Math.clamp(m[0], 0.0, length),
+        Math.clamp(m[2], 0.0, length),
+      ]))
+    let n = @us.size() - 1
+    # the marks crossing each strip (its middle inside the mark), the most
+    # paint first, across the runway only (cells): each mark goes to the
+    # strips from the first whose top is past its start, so the work is the
+    # crossings themselves, not strips times marks
+    let half = @half
+    @crossing = range(n).map(|_| []).collect()
+    for m in wide.sorted_by(|m| -m[4]) {
+      let (
+        v0,
+        v1,
+      ) = (Math.clamp(m[1], -half, half), Math.clamp(m[3], -half, half))
+      let on = (m[0], v0, m[2], v1, m[4])
+      mut k = Math.max(lower(@us, m[0]) - 1, 0)
+      while k < n && @us[k] < m[2] {
+        let um = (@us[k] + @us[k + 1]) / 2.0
+        if m[0] < um && um < m[2] {
+          @crossing[k].push(on)
+        }
+        k += 1
+      }
+    }
+    # each strip's cells, worked out when a slice first needs it; whether
+    # strips k and k + 1 are one run; the edge between strips k and k + 1
+    # (both strips' cuts), worked out once
+    @strips = repeat(n, nil)
+    @joined = repeat(n, nil)
+    @edges = repeat(n - 1, nil)
+  }
+
+  get size() {
+    @strips.size()
+  }
+
+  # strip k's cells: (cuts, paints), paints[j] between cuts[j] and
+  # cuts[j + 1] across it (cells)
+  strip(k) {
+    @strips[k] ??= cells(@crossing[k], @half)
+    @strips[k]
+  }
+
+  # whether strips k and k + 1 have the same cells (one run)
+  same(k) {
+    @joined[k] ??= k + 1 < self.size && self.strip(k) == self.strip(k + 1)
+    @joined[k]
+  }
+
+  # the first strip of the run strip k is in
+  start(k) {
+    mut j = k
+    while j > 0 && self.same(j - 1) {
+      j -= 1
+    }
+    j
+  }
+
+  edge(k) {
+    @edges[k] ??= uniq(self.strip(k)[0] + self.strip(k + 1)[0])
+    @edges[k]
+  }
+
+  # the triangles of strips k0 until k1: of the runs that end there
+  emit(k0, k1, f) {
+    let n = self.size
+    for k in k0..Math.min(k1, n) {
+      continue if self.same(k)
+      let a = self.start(k)
+      let (cuts, paints) = self.strip(k)
+      let (ua, ub) = (@us[a], @us[k + 1])
+      # the run's bottom and top edges: its cuts and its neighbours'
+      let below = a > 0 ? self.edge(a - 1) : cuts
+      let above = k + 1 < n ? self.edge(k) : cuts
+      # where the cell's bottom and top edges start in `below` and `above`:
+      # the cells run left to right, so these only move on
+      mut (ib, it) = (0, 0)
+      for j in range(paints.size()) {
+        let paint = paints[j]
+        # the cell's edges, from cuts[j] to cuts[j + 1]: below[ib..=be] on
+        # the bottom, above[it..=te] on the top
+        while below[ib] < cuts[j] - EPS {
+          ib += 1
+        }
+        while above[it] < cuts[j] - EPS {
+          it += 1
+        }
+        mut (be, te) = (ib, it)
+        while below[be] < cuts[j + 1] - EPS {
+          be += 1
+        }
+        while above[te] < cuts[j + 1] - EPS {
+          te += 1
+        }
+        # zip: advance along whichever edge's next vertex comes first
+        mut (i, t) = (ib, it)
+        while i < be || t < te {
+          if t >= te || i < be && below[i + 1] <= above[t + 1] {
+            f(ua, below[i], ua, below[i + 1], ub, above[t], paint)
+            i += 1
+          } else {
+            f(ua, below[i], ub, above[t + 1], ub, above[t], paint)
+            t += 1
+          }
+        }
+        ib = be
+        it = te
+      }
+    }
+  }
+}
+
+# The cells across a strip of a runway `half` metres each side of its
+# centreline, the marks `crossing` crossing it (the most paint first, their
+# edges on the runway): (cuts, paints), the cuts from one edge of the runway
+# to the other, paints[j] the paint (Grid's) between cuts[j] and cuts[j + 1],
+# never the same side by side. A cell takes the most paint of
+# the marks over it: the marks lay their paint in turn, the most first, each
+# on the cells over which none has yet, skipping those (free), so the work
+# is the cells and the marks, not the one times the other.
+fn cells(crossing, half) {
+  let edges = [-half, half]
+  for m in crossing {
+    edges.push(m[1])
+    edges.push(m[3])
+  }
+  let at = uniq(edges)
+  let n = at.size() - 1
+  # the asphalt until a mark lays its paint; a cell a mark has painted
+  # points past the cells that mark painted (`next`; one unpainted to itself,
+  # n past the last)
+  let paint = repeat(n, 0.0)
+  let next = range(n + 1).collect()
+  for m in crossing {
+    let j1 = lower(at, m[3])
+    mut j = free(next, lower(at, m[1]))
+    while j < j1 {
+      paint[j] = m[4]
+      next[j] = j1
+      j = free(next, j + 1)
+    }
+  }
+  # the cuts between cells of other paints
+  let cuts = [at[0]]
+  let paints = [paint[0]]
+  for j in 1..n {
+    if paint[j] != paint[j - 1] {
+      cuts.push(at[j])
+      paints.push(paint[j])
+    }
+  }
+  cuts.push(at[n])
+  (cuts, paints)
+}
+
+# The first cell from j on no mark has painted yet (cells' `next`), the way
+# there halved for the next look.
+fn free(next, j0) {
+  mut j = j0
+  while next[j] != j {
+    next[j] = next[next[j]]
+    j = next[j]
+  }
+  j
+}
+
+# The whole grid at once (Grid above).
+fn grid(wide, width, length, emit) {
+  let g = Grid(wide, width, length)
+  g.emit(0, g.size, emit)
+}
+
+export {FT, MARGIN, MAX_FADE, MIN_WHITE, RESOLVE, MIN_EYE, STRIPES, stripes, DESIGNATION_AT, LETTER_STEP, FIGURE_GAP, CENTRELINE_AFTER, AIM, aims, TDZ_BAR, tdz, edges, designation, arrowheads, CENTRELINE, EDGE, DISPLACED_BAR, ARROWHEADS_SHORT, ARROW, HEAD, SHAFT, end_marks, Runway, all, widen, Grid, grid}

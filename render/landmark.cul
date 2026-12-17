@@ -1,0 +1,2045 @@
+# The tool landmarks are made with:
+# each landmark's file (render/art/landmarks/, read by render/landmarks.cul)
+# stacks parts in the landmark's own frame, and this file turns the parts into
+# meshes. Makes values only (the bytes Scene's mesh.load takes, as
+# render/city.cul does); render/buildings.cul puts them on screen.
+#
+# A landmark's frame: metres, the origin at the centre of its footprint on the
+# ground, x along its sides (`foot`), z up. Rings are lists of (x, y),
+# counter-clockwise from above. The parts:
+#
+#   prism(ring, z0, z1, look)          a box when the ring is a rectangle
+#   loft(lower, upper, z0, z1, look)   a taper between two rings of the same
+#                                      count: the upper may be smaller, moved,
+#                                      turned or another shape (One WTC's
+#                                      square turning 45 degrees on its way up)
+#   tapers(stages, look)               lofts through [(ring, z)], each stage
+#                                      into the next
+#   setbacks(ring, z0, tiers, look)    the wedding cake: tiers of (height,
+#                                      inset), each inset from the tier below,
+#                                      by one distance or one an edge
+#   strut(a, b, r0, r1, look)          a thin member from point a to b, r0 and
+#                                      r1 its radii there: kept THIN_PX wide
+#                                      on screen afar (up to OPAQUE times its
+#                                      width) and as much fainter, so it
+#                                      covers as much of the screen as it does
+#                                      (render/buildings.cul widens it)
+#   mast(r0, r1, z0, z1, look)         an upright strut: a spire or an antenna
+#   ramp(path, width, depth, look, cap)
+#                                      a sloping slab, its top from point to
+#                                      point of a path: a bridge's approach
+#   light(segs, rgb, width)            lights: segments of
+#                                      light, a dot where both ends are one
+#                                      point, drawn in their own colour at a
+#                                      time with lamps (render/night_lights.cul)
+#   hang(k, t, rgb, width)             a lamp on its k-th strut, over its
+#                                      axis however widely the strut is drawn
+#                                      (render/buildings.cul moves it out)
+#   floodlit(rgb, strength, made)      the parts made() makes lit by
+#                                      floodlights at a time with lamps
+#
+# A prism or a loft stands on the landmark's ground, or with `base` on ground
+# that many metres above it (a landmark spread over a slope, each building on
+# the ground under it): its z0 and z1 are then above that ground, and a part
+# from 0 reaches down into it as one from the landmark's ground does.
+#
+# A look is a facade style of render/art/facades.toml (the city's, or one of
+# the landmarks' own), whose tiles the walls wear as the city's buildings do,
+# or a palette index (render/art/palette.toml), one colour: steel, copper,
+# stone (COLOURS names them). Every colour goes through the city's one rule
+# (render/facade.cul):
+# the light baked from the sun, the wall's gradient, the style's tint family.
+
+import units from '../sim/units.cul'
+import city from './city.cul'
+import facade from './facade.cul'
+import lamps from './lamps.cul'
+import art from './ground_art.cul'
+import road_marks from './road_marks.cul'
+import pal from './palette.cul'
+
+# the narrowest a thin member is drawn, in frame pixels, until it is drawn
+# OPAQUE times its width (a spire keeps 1.5 pixels)
+let THIN_PX = 1.5
+# a thin member is drawn from THIN_PX to SLACK squared times that wide, and
+# a step of its alpha (`least_margin`)
+let SLACK = 1.1
+# the alpha of a member drawn its own width: one drawn k times as wide is
+# drawn at OPAQUE / k, the share of its pixels kept (Scene's
+# alpha_to_coverage), so it covers the screen no more than it does; k is
+# OPAQUE over a whole number, that number its alpha exactly
+let OPAQUE = 255.0
+# sides of a thin member's cross-section
+let SIDES = 6
+# how far a lamp hung on a member (`hang`) stands out from its axis, in
+# radii of the member as drawn: clear of it seen from up to 60 degrees under
+# it (1 / cos 60), as a real lamp's light is over a cable
+let HUNG_OUT = 2.0
+# the kind of the walls of a lane marking (`make`'s), its line's name after
+# it: render/buildings.cul's material of that line
+let MARK_KIND = 'mark:'
+# a part on its ground reaches this far under its base or the lowest terrain
+# along its sides, whichever is lower (Landmark.stands_on), as a building's
+# walls do below its ground
+let BELOW_M = city.BELOW_M
+# the spacing the terrain is read at along a ground part's side, m (its cells
+# are 30 m and more)
+let SAMPLE_M = 10.0
+# the kind Light.face takes for a one-colour part (facade.Light.plain's)
+let PLAIN = facade.PLAIN
+
+# The one-colour looks by the names a landmark's data gives them, palette
+# colours (render/art/palette.toml). No name is a facade style's.
+let COLOURS = {
+  granite: 6,
+  steel: 6,
+  # a road: a deck's top and underside
+  deck: 5,
+  stone: 19,
+  white: 27,
+  copper: 10,
+  verdigris: 9,
+  flame: 24,
+  # gilding: the flame's colour
+  gold: 24,
+  dark: 0,
+  grey: 4,
+  deck_dark: 3,
+  # blue grey slate: a pitched roof
+  slate: 3,
+  # blue glass seen as one colour: a control tower's cab, a ballpark's seats
+  window: 7,
+  grass: 17,
+  seats_green: 18,
+  # the warmest red of the scenery's colours: paint and brick
+  red: 23,
+  # the palest yellow: painted sheet steel
+  cream: 26,
+  # the bridges' paints
+  grey_green: 14,
+  blue: 15,
+  tan: 20,
+  concrete: 13,
+  # weathering steel and the paint matched to it
+  rust: 22,
+  # the Williamsburg Bridge's red brown, and the Queensboro Bridge's deck
+  brown: 22,
+}
+let DECK = COLOURS.deck
+
+# The cap of a road on a deck or a ramp: its top
+# the colour of the ground's road role `role` (render/ground_art.cul's
+# road_role, where how a road looks is decided), lit as flat ground is
+# (facade.Light.flat, as the pavement), with no gradient up the landmark, so
+# a road runs on from the ground onto a bridge in one colour; its underside
+# the deck's (DECK), a part seen from under it. A deck takes the roles a
+# road on the ground does, or a footway's.
+let ROAD_CAPS = art.ROAD_ROLES + ['sidewalk']
+
+class Road {
+  new(@role) {
+    if !ROAD_CAPS.contains(@role) {
+      throw {
+        kind: 'ValueError',
+        message: "a road's cap is one of {ROAD_CAPS.join(', ')}, not {@role}",
+      }
+    }
+  }
+
+  # its top's colour in `light` (facade.Light)
+  top(light) {
+    facade.mul(art.colour(@role), light.flat())
+  }
+}
+
+# Whether `cap` is a cap: a palette index (one colour) or a Road
+fn is_cap(cap) {
+  cap is Long || cap is Road
+}
+
+# --- rings --------------------------------------------------------------------
+
+fn rect(w, d) {
+  [
+    (-w / 2.0, -d / 2.0),
+    (w / 2.0, -d / 2.0),
+    (w / 2.0, d / 2.0),
+    (-w / 2.0, d / 2.0),
+  ]
+}
+
+fn square(s) {
+  rect(s, s)
+}
+
+# a regular n-gon of circumradius r, its first corner `start` degrees
+# counter-clockwise from x
+fn ngon(n, r, *, start = 0.0) {
+  iota(n).map(|k| {
+    let a = (start + 360.0 * k / n) * units.D2R
+    (r * Math.cos(a), r * Math.sin(a))
+  })
+}
+
+# the point (x, y) turned `deg` degrees counter-clockwise about the origin
+fn turned((x, y), deg) {
+  let (c, s) = (Math.cos(deg * units.D2R), Math.sin(deg * units.D2R))
+  (x * c - y * s, x * s + y * c)
+}
+
+fn rot(ring, deg) {
+  ring.map(|q| turned(q, deg))
+}
+
+fn shift(ring, dx, dy) {
+  ring.map(|(x, y)| (x + dx, y + dy))
+}
+
+# the ring scaled about the origin, by sx along x and sy along y
+fn scale(ring, sx, *, sy = sx) {
+  ring.map(|(x, y)| (x * sx, y * sy))
+}
+
+# every edge's midpoint put after its first corner (twice the count), so a
+# square can be lofted to a square turned 45 degrees
+fn subdivide(ring) {
+  let m = midpoints(ring)
+  iota(ring.size()).flat_map(|k| [ring[k], m[k]])
+}
+
+# Points along `ring`'s sides, SAMPLE_M or closer apart, from each corner
+# (the corner among them) towards the next: where the terrain under an
+# outline is read.
+fn along(ring) {
+  let n = ring.size()
+  iota(n).flat_map(|k| {
+    let ((ax, ay), (bx, by)) = (ring[k], ring[(k + 1) % n])
+    let side = Math.sqrt((bx - ax) ** 2 + (by - ay) ** 2)
+    let steps = Math.max(1, Math.ceil(side / SAMPLE_M))
+    iota(steps).map(|i| {
+      let u = i / to_float(steps)
+      (ax + (bx - ax) * u, ay + (by - ay) * u)
+    })
+  })
+}
+
+# A convex ring moved inward: each edge along its inner normal by `d` (one
+# distance, or a list of one an edge, edge k running from corner k to k + 1),
+# the corners where neighbouring edges meet.
+fn inset(ring, d) {
+  let n = ring.size()
+  let ds = d is Array ? d : repeat(n, d)
+  let lines = iota(n).map(|k| {
+    let (ax, ay) = ring[k]
+    let (bx, by) = ring[(k + 1) % n]
+    let l = Math.sqrt((bx - ax) ** 2 + (by - ay) ** 2)
+    # counter-clockwise: the inside is on the left
+    let (nx, ny) = (-(by - ay) / l, (bx - ax) / l)
+    (ax + nx * ds[k], ay + ny * ds[k], bx - ax, by - ay)
+  })
+  iota(n).map(|k| {
+    let (px, py, ux, uy) = lines[(k + n - 1) % n]
+    let (qx, qy, vx, vy) = lines[k]
+    let den = ux * vy - uy * vx
+    return (qx, qy) if Math.abs(den) < 1.0e-9
+    let t = ((qx - px) * vy - (qy - py) * vx) / den
+    (px + ux * t, py + uy * t)
+  })
+}
+
+# --- named shapes -------------------------------------------------------------------
+#
+# The shapes a landmark's data names (render/art/landmarks/README.md): rings,
+# and the parts made of several of the parts above.
+
+# a rectangle by its extent: x from x0 to x1, y from y0 to y1
+fn box(x0, x1, y0, y1) {
+  shift(rect(x1 - x0, y1 - y0), (x0 + x1) / 2.0, (y0 + y1) / 2.0)
+}
+
+# an oval of `n` corners, rx along x and ry along y
+fn oval(rx, ry, *, n = 32) {
+  scale(ngon(n, 1.0), rx, sy: ry)
+}
+
+# a square `s` on a side with a square notch `n` on a side out of each corner
+fn notched(s, n) {
+  let h = s / 2.0
+  let k = h - n
+  [
+    (-k, -h),
+    (k, -h),
+    (k, -k),
+    (h, -k),
+    (h, k),
+    (k, k),
+    (k, h),
+    (-k, h),
+    (-k, k),
+    (-h, k),
+    (-h, -k),
+    (-k, -k),
+  ]
+}
+
+# the ring through the midpoints of `ring`'s sides, the first side's first: on
+# a square, the square inside it turned 45 degrees
+fn midpoints(ring) {
+  let n = ring.size()
+  iota(n).map(|k| {
+    let ((ax, ay), (bx, by)) = (ring[k], ring[(k + 1) % n])
+    ((ax + bx) / 2.0, (ay + by) / 2.0)
+  })
+}
+
+# The ridge of a gable roof over the four-cornered `ring`: along its longer
+# sides, down the middle between them, `width` wide (0: a line), its corners in
+# the order of the ring's, so a loft from the ring to it is the roof.
+fn ridge(ring, width) {
+  throw {
+    kind: 'ValueError',
+    message: "a gable stands on four corners, not {ring.size()}",
+  } if ring.size() != 4
+  let c = ring
+  let side = |a, b| Math.sqrt((b[0] - a[0]) ** 2 + (b[1] - a[1]) ** 2)
+  let (l0, l1) = (side(c[0], c[1]), side(c[1], c[2]))
+  # across the roof: from the corners on one long side toward the other
+  let (
+    ux,
+    uy,
+    l,
+    near,
+  ) = l0 >= l1
+    ? (c[2][0] - c[1][0], c[2][1] - c[1][1], l1, [true, true, false, false])
+    : (c[1][0] - c[0][0], c[1][1] - c[0][1], l0, [true, false, false, true])
+  let k = 0.5 - width / 2.0 / l
+  iota(4).map(|i| {
+    let s = near[i] ? k : -k
+    (c[i][0] + ux * s, c[i][1] + uy * s)
+  })
+}
+
+# The pavilions at the two ends of `ring` (a wing, its outline on the plan,
+# an H: a pavilion at each end of its long axis, a bar between): each the
+# rectangle across the end wall's span, as deep as the nearest corner where
+# the outline turns in to the bar.
+fn pavilions(ring) {
+  let wing = {pts: ring.flat_map(|(x, y)| [x, y])}
+  # foot() turns x along the longest edge, which may be a pavilion's end:
+  # x along the wing is the longer extent
+  let f = foot(wing)
+  let w = f.w >= f.d ? f : foot(wing, angle: f.angle + 90.0)
+  let xs = w.ring.map(|q| q[0])
+  let place = |pts| shift(rot(pts, w.angle), w.x, w.y)
+  [(xs.min(), 1.0), (xs.max(), -1.0)].map(|(end, inward)| {
+    let wall = w.ring.filter(|q| Math.abs(q[0] - end) < 0.5).map(|q| q[1])
+    let (y0, y1) = (wall.min(), wall.max())
+    let deep = w
+      .ring
+      .filter(|q| q[1] > y0 + 1.0 && q[1] < y1 - 1.0)
+      .map(|q| Math.abs(q[0] - end))
+      .filter(|d| d > 0.5)
+      .min()
+    let x1 = end + inward * deep
+    let (lo, hi) = (Math.min(end, x1), Math.max(end, x1))
+    place([(lo, y0), (hi, y0), (hi, y1), (lo, y1)])
+  })
+}
+
+# The stages of a dome (tapers'), a spherical cap whose rim `r` round at `z`
+# rises `h` to its top (no more than a hemisphere), about (x, y): four lofts,
+# the last ring a tenth of the way down, not a point.
+fn dome(r, h, z, x, y) {
+  throw {
+    kind: 'ValueError',
+    message: 'a dome rises no higher than its radius',
+  } if h > r
+  let stages = 4
+  # the sphere's radius, and the angle from its top to the rim
+  let s = (r * r + h * h) / (2.0 * h)
+  # (a hemisphere's s rounds to a hair under r)
+  let rim = Math.asin(Math.min(1.0, r / s))
+  let angle = |k| rim * Math.max(0.1, 1.0 - to_float(k) / stages)
+  iota(stages + 1).map(|k| {
+    let a = angle(k)
+    (shift(ngon(24, s * Math.sin(a)), x, y), z + h - s * (1.0 - Math.cos(a)))
+  })
+}
+
+# Stands round a field, on `mark`: `ring` (counter-clockwise about its
+# middle `at`) cut into bands between its copies scaled about `at` by each
+# tier's (inner, outer) scale, each band its tier's height times `rise` of
+# the middle of its outer edge (a ballpark's outfield is low), the field
+# `field` inside the first.
+fn stands(mark, ring, tiers, field, rise, *, at = (0.0, 0.0)) {
+  let (cx, cy) = at
+  let about = |pts, s| shift(scale(shift(pts, -cx, -cy), s), cx, cy)
+  let n = ring.size()
+  let (inner, _, _, _) = tiers[0]
+  mark.prism(about(ring, inner), 0.0, 0.3, field)
+  for k in 0..n {
+    let (a, b) = (ring[k], ring[(k + 1) % n])
+    let h = rise(((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0))
+    for (si, so, top, look) in tiers {
+      mark.prism(about([a, b], so) + about([b, a], si), 0.0, top * h, look)
+    }
+  }
+  mark
+}
+
+# --- where a landmark stands ------------------------------------------------------
+
+# The footprint of building `b` of the data as a landmark's frame: its
+# centre (the middle of its extent along its sides), the direction of its
+# sides (degrees counter-clockwise from east, from its longest edge, folded
+# into -45 to 45 so x runs crosstown and y uptown in Manhattan) unless
+# `angle` says, the ground, its outline in the frame (`ring`), its extent
+# along x and y (w, d) and the height the data gives it (the landmark stands
+# in its place).
+fn foot(b, *, angle = nil) {
+  let p = b.pts
+  let n = p.size() / 2
+  mut a = angle
+  if a == nil {
+    mut longest = -1.0
+    for k in 0..n {
+      let k2 = (k + 1) % n
+      let (dx, dy) = (p[2 * k2] - p[2 * k], p[2 * k2 + 1] - p[2 * k + 1])
+      let l = dx * dx + dy * dy
+      if l > longest {
+        longest = l
+        a = Math.atan2(dy, dx) * units.R2D
+      }
+    }
+    a -= 90.0 * Math.floor((a + 45.0) / 90.0)
+  }
+  let local = rot(iota(n).map(|k| (p[2 * k], p[2 * k + 1])), -a)
+  let xs = local.map(|q| q[0])
+  let ys = local.map(|q| q[1])
+  let (mx, my) = ((xs.min() + xs.max()) / 2.0, (ys.min() + ys.max()) / 2.0)
+  let (cx, cy) = turned((mx, my), a)
+  {
+    x: cx,
+    y: cy,
+    angle: a,
+    ground: b.ground,
+    ring: local.map(|(x, y)| (x - mx, y - my)),
+    w: xs.max() - xs.min(),
+    d: ys.max() - ys.min(),
+    height: b.height,
+  }
+}
+
+# A frame not taken from the data (a bridge): at plane (x, y), its x axis
+# `angle` degrees counter-clockwise from east, on ground `ground`.
+fn frame_at(x, y, angle, ground) {
+  {x, y, angle, ground, ring: nil, w: 0.0, d: 0.0, height: nil}
+}
+
+# --- paths ----------------------------------------------------------------------
+
+# The segments of `path` ((x, y, z) points) on the plan, each (dx, dy, its
+# length).
+fn runs(path) {
+  iota(path.size() - 1).map(|k| {
+    let (dx, dy) = (path[k + 1][0] - path[k][0], path[k + 1][1] - path[k][1])
+    (dx, dy, Math.sqrt(dx * dx + dy * dy))
+  })
+}
+
+# The parabola through three points [(x, z)] of distinct x, as a function of x.
+fn parabola(pts) {
+  let ((x0, z0), (x1, z1), (x2, z2)) = (pts[0], pts[1], pts[2])
+  if x0 == x1 || x1 == x2 || x0 == x2 {
+    throw {
+      kind: 'ValueError',
+      message: "a curve's three points are apart along x: {pts}",
+    }
+  }
+  # each point's height over its Lagrange basis's denominator
+  let (
+    k0,
+    k1,
+    k2,
+  ) = (
+    z0 / ((x0 - x1) * (x0 - x2)),
+    z1 / ((x1 - x0) * (x1 - x2)),
+    z2 / ((x2 - x0) * (x2 - x1)),
+  )
+  |x| k0 * (x - x1) * (x - x2) +
+    k1 * (x - x0) * (x - x2) +
+    k2 * (x - x0) * (x - x1)
+}
+
+# The x of each of a profile's knots (`profile`): a point's, and a curve's two
+# ends.
+fn knot_xs(knots) {
+  knots.flat_map(|k| k is Tuple ? [k[0]] : [k.from, k.to])
+}
+
+# A profile from knots, x ascending: each a point (x, z), or a curve {from,
+# to, through} from x `from` to `to` along the parabola through the three
+# points `through` [(x, z)]; z straight from each knot to the next, and held
+# beyond the first and the last.
+fn profile(knots) {
+  # each end of a piece (x, z, the curve the piece from it follows, or nil:
+  # straight to the next, and whether a curve's); where a curve starts or
+  # ends at the knot before it, the later of the two is the knot
+  let ends = []
+  for k in knots {
+    let more = cond {
+      k is Tuple => [(k[0], k[1], nil, false)],
+      _ => {
+        let f = parabola(k.through)
+        [(k.from, f(k.from), f, true), (k.to, f(k.to), nil, true)]
+      },
+    }
+    for e in more {
+      let last = ends.empty() ? nil : ends[ends.size() - 1]
+      ends.pop() if last != nil && last[0] == e[0] && (last[3] || e[3])
+      ends.push(e)
+    }
+  }
+  let xs = ends.map(|e| e[0])
+  let n = xs.size()
+  if n < 2 || iota(n - 1).any(|k| xs[k + 1] <= xs[k]) {
+    throw {
+      kind: 'ValueError',
+      message: "a profile's knots are two or more, x ascending: {knots}",
+    }
+  }
+  let pieces = iota(n - 1).map(|k| {
+    let ((a, za, f, _), (b, zb, _, _)) = (ends[k], ends[k + 1])
+    f != nil
+      ? (a, b, f)
+      : (a, b, |x| za + (zb - za) * Math.clamp((x - a) / (b - a), 0.0, 1.0))
+  })
+  |x| {
+    # the last piece starting at or before x (the first before them all)
+    mut k = 0
+    while k < n - 2 && xs[k + 1] <= x {
+      k += 1
+    }
+    let (a, b, f) = pieces[k]
+    f(Math.clamp(x, a, b))
+  }
+}
+
+# Each point's offset to its left of a ramp `width` across along `path`
+# ((x, y, z) of the frame, two or more; Landmark.ramp's), (dx, dy) on the
+# plan: its sides are the points moved by it either way. `name` the
+# landmark's, for the errors.
+fn mitres(path, width, name) {
+  let n = path.size()
+  let segs = runs(path)
+  if segs.any(|(_, _, l)| l < 1.0) {
+    throw {kind: 'ValueError', message: "{name}: a ramp runs on the plan"}
+  }
+  # segment k's half width to its left
+  let half = width / 2.0
+  let normal = |k| {
+    let (dx, dy, l) = segs[k]
+    (-dy / l * half, dx / l * half)
+  }
+  # each point's offset to its left: at the ends the segment's, between two
+  # segments the mitre, the sum of their normals over 1 + their cosine,
+  # which keeps each side `width` / 2 from its segment. A turn is gentle:
+  # under 90 degrees, and its corners moved along each segment by no more
+  # than half of it, so the sides never fold back. The mitre bisects the
+  # turn, so a corner moves as far along one segment as along the other.
+  iota(n).map(|k| {
+    return normal(0) if k == 0
+    return normal(n - 2) if k == n - 1
+    let ((ax, ay), (bx, by)) = (normal(k - 1), normal(k))
+    let c = 1.0 + (ax * bx + ay * by) / (half * half)
+    let (sx, sy) = (ax + bx, ay + by)
+    let (dx, dy, l) = segs[k]
+    # the corner's move along segment k, |s . d| / l / c, kept from
+    # dividing by c, which is 0 where the path turns back
+    let along = Math.abs(sx * dx + sy * dy) / l
+    if c < 1.0 || along > c * Math.min(segs[k - 1][2], l) / 2.0 {
+      throw {kind: 'ValueError', message: "{name}: a ramp turns gently"}
+    }
+    (sx / c, sy / c)
+  })
+}
+
+# `path` ((x, y, z) of the frame, two or more; Landmark.ramp's) moved `y`
+# metres to its left (to its right where `y` is negative), mitred where it
+# turns as a ramp's sides are (`mitres`): a line along a ramp beside its
+# middle. `name` the landmark's, for the errors.
+fn beside(path, y, name) {
+  return path if y == 0.0
+  let left = mitres(path, 2.0 * Math.abs(y), name)
+  let s = y > 0.0 ? 1.0 : -1.0
+  iota(path.size()).map(|k| {
+    let (x, py, z) = path[k]
+    (x + s * left[k][0], py + s * left[k][1], z)
+  })
+}
+
+# A ramp's shape along `path` (Landmark.ramp's), its points' offsets to their
+# left `left` (`mitres`) and its underside `under` (`undersides`): (ring,
+# tops, bottoms), its outline on the plan counter-clockwise (the right side
+# from the start to the end, the left side back) and each corner's top and
+# underside.
+fn sides(path, left, under) {
+  let n = path.size()
+  let back = iota(n).map(|k| n - 1 - k)
+  let ring = iota(n).map(|k| (
+    path[k][0] - left[k][0],
+    path[k][1] - left[k][1],
+  )) +
+    back.map(|k| (path[k][0] + left[k][0], path[k][1] + left[k][1]))
+  let zs = path.map(|p| p[2])
+  (ring, zs + back.map(|k| zs[k]), under + back.map(|k| under[k]))
+}
+
+# The underside of a ramp along `path` at each of its points: `depth` below
+# its top, either (at the start, at the end) or a depth a point, where a
+# point's may be nil but the first's and the last's; a depth not given is in
+# between the given ones before and after it by the distance along the plan
+# (so straight between two points, as its top is).
+fn undersides(path, depth) {
+  let n = path.size()
+  let given = depth is Tuple
+    ? [depth[0]] + iota(n - 2).map(|_| nil) + [depth[1]]
+    : depth
+  if given.size() != n || given[0] == nil || given[n - 1] == nil {
+    throw {
+      kind: 'ValueError',
+      message: 'a ramp has a depth at its ends, and a depth or none a point',
+    }
+  }
+  let along = [0.0] + runs(path).iter().scan(0.0, |s, r| s + r[2]).collect()
+  let depth_at = profile(iota(n)
+    .filter(|k| given[k] != nil)
+    .map(|k| (along[k], given[k])))
+  iota(n).map(|k| path[k][2] - depth_at(along[k]))
+}
+
+# --- the description ----------------------------------------------------------------
+
+# A part on its own ground (its base): a loft from there up.
+fn on_ground(p) {
+  p.kind == 'loft' && p.z0 <= p.base
+}
+
+# Where a loft's walls start: under its ground (`below` it) when it stands
+# on it, else its bottom
+fn walls_from(p) {
+  on_ground(p) ? p.base - p.below : p.z0
+}
+
+class Landmark {
+  new(@name, f) {
+    @x = f.x
+    @y = f.y
+    @angle = f.angle
+    @ground = f.ground
+    @parts = []
+    # its lights: [{segs, rgb, width}] (`light`), apart from the parts, which
+    # are its shape
+    @lights = []
+    # its lamps hung on its struts: [{k, t, rgb, width}] (`hang`)
+    @hung = []
+    # its struts in the order they were made, numbered so (`hang`)
+    @struts = []
+    # the floodlights' light on the parts it makes now (`floodlit`), or nil
+    @flood = nil
+    # its rows of lamps as they light its parts: [{path, every, rgb, kind,
+    # posts}] (`shed`)
+    @rows = []
+    # its floodlit parts as they light the others: [{parts, rgb}]
+    # (`floodlit`), the parts @parts' indices of those lit whole
+    @flooded = []
+    # how many lattices its struts are put together in (`lattice`)
+    @lattices = 0
+    # what is met of it as an outline it does not draw: [{ring, tops,
+    # bottoms}], as a ramp keeps them (`outline`)
+    @outlines = []
+    # the lane markings on its decks: [{path, ways, role}] (`paint`), apart
+    # from the parts, which are its shape
+    @paint = []
+    # a bridge's deck: its outline across its whole width (`decked`), nil
+    # for a landmark that is not a bridge (deck_plan)
+    @deck = nil
+  }
+
+  # A bridge's deck, `ring` its outline on the plan across its whole width
+  # (a deck open in its middle too): what is sampled for the road under it
+  # (tools/ground_check.cul).
+  decked(ring) {
+    @deck = ring
+    self
+  }
+
+  # its deck's outline (`decked`) on the plan in the world, as `plan`'s
+  # rings; a mark with none is not a bridge's
+  deck_plan() {
+    if @deck == nil {
+      throw {
+        kind: 'ValueError',
+        message: "{@name}: no deck, not a bridge's mark",
+      }
+    }
+    self.flat(@deck)
+  }
+
+  # Lane markings along `path` [(x, y, z)], a line on a deck's top and on
+  # down its approaches, of the roadways `ways` across it and their road's
+  # look `role` (render/road_marks.cul's on_path).
+  painted(path, ways, role) {
+    @paint.push({path, ways, role}) unless ways.empty()
+    self
+  }
+
+  # A new lattice: the struts given it (`strut`'s `lattice`) are members put
+  # together, a steel tower or a tower's post, met as one (`solids`).
+  lattice() {
+    @lattices += 1
+    @lattices - 1
+  }
+
+  # An outline met and not drawn (`solids`): a ramp's shape, its `ring` the
+  # right side from the start and the left side back, each corner's top in
+  # `tops` and underside in `bottoms` (a truss's, between its chords).
+  outline(ring, tops, bottoms) {
+    @outlines.push({ring, tops, bottoms})
+    self
+  }
+
+  # the parts on their own ground: their walls reach `below` under their
+  # base (loft)
+  grounded() {
+    @parts.filter(on_ground)
+  }
+
+  # Over the terrain `t` (anything with height(x, y)): each part on its own
+  # ground reaches BELOW_M under its base or under the lowest the terrain
+  # comes along its sides (`along`), whichever is lower, so a slope leaves no
+  # gap.
+  stands_on(t) {
+    let lowest = |p| along(p.lower).map(|(x, y)| {
+      let (wx, wy, _) = self.world(x, y, 0.0)
+      t.height(wx, wy)
+    }).min()
+    @parts = @parts.map(|p| on_ground(p)
+      ? {...p, below: BELOW_M + Math.max(0.0, @ground + p.base - lowest(p))}
+      : p)
+    self
+  }
+
+  prism(ring, z0, z1, look, *, tint = nil, cap = nil, base = 0.0) {
+    self.loft(ring, ring, z0, z1, look, tint:, cap:, base:)
+  }
+
+  # `cap`, a palette index or a Road, colours the top and the underside of a
+  # textured part in place of the roof's tile (a bridge's deck is a road, not
+  # a roof)
+  loft(lower, upper, z0, z1, look, *, tint = nil, cap = nil, base = 0.0) {
+    if lower.size() != upper.size() {
+      throw {
+        kind: 'ValueError',
+        message: "{@name}: a loft joins rings of the same count",
+      }
+    }
+    if cap != nil && !is_cap(cap) {
+      throw {
+        kind: 'ValueError',
+        message: "{@name}: a cap is one colour or a road",
+      }
+    }
+    # z0 and z1 kept above the landmark's ground, as every part's are
+    @parts.push({
+      kind: 'loft',
+      lower,
+      upper,
+      z0: base + z0,
+      z1: base + z1,
+      base,
+      # how far under its base it reaches, when it stands on it: BELOW_M
+      # until the terrain under it is known (stands_on)
+      below: BELOW_M,
+      look,
+      tint,
+      cap,
+      flood: @flood,
+    })
+    self
+  }
+
+  tapers(stages, look, *, tint = nil, base = 0.0) {
+    for k in 0..stages.size() - 1 {
+      let (r0, z0) = stages[k]
+      let (r1, z1) = stages[k + 1]
+      self.loft(r0, r1, z0, z1, look, tint:, base:)
+    }
+    self
+  }
+
+  setbacks(ring, z0, tiers, look, *, tint = nil) {
+    mut r = ring
+    mut z = z0
+    for (h, d) in tiers {
+      r = inset(r, d)
+      self.prism(r, z, z + h, look, tint:)
+      z += h
+    }
+    self
+  }
+
+  # `lattice` the lattice it is a member of (`lattice`), or none: a lone
+  # member (a cable, a stay, a truss's member, which its outline stands
+  # for); `spire` a spire's, an antenna's or a finial's (`mast`); `capped`
+  # with a top, a mast's seen from above (a member's ends are hidden in the
+  # joints of the members it meets)
+  strut(a, b, r0, r1, look, *, lattice = nil, spire = false, capped = false) {
+    if look !is Long {
+      throw {kind: 'ValueError', message: "{@name}: a strut is one colour"}
+    }
+    @parts.push({
+      kind: 'strut',
+      a,
+      b,
+      r0,
+      r1,
+      look,
+      lattice,
+      spire,
+      capped,
+      flood: @flood,
+    })
+    @struts.push(@parts[-1])
+    self
+  }
+
+  # a spire, an antenna or a finial, or with `lattice` a tower's post
+  mast(r0, r1, z0, z1, look, *, at = (0.0, 0.0), lattice = nil) {
+    let (x, y) = at
+    self.strut(
+      (x, y, z0),
+      (x, y, z1),
+      r0,
+      r1,
+      look,
+      lattice:,
+      spire: lattice == nil,
+      capped: true,
+    )
+  }
+
+  # a sloping slab, a bridge's approach: its top straight from point to point
+  # of `path` ((x, y, z) of the frame, two or more), `width` across and
+  # mitred where the path turns; its underside `depth` below the top
+  # (`undersides`: at the path's start and end, or at its points); its sides
+  # a `look` (one colour, or a facade style under `tint`), its top and
+  # underside a `cap` (one colour, or a Road)
+  ramp(path, width, depth, look, cap, *, tint = nil) {
+    if !is_cap(cap) {
+      throw {
+        kind: 'ValueError',
+        message: "{@name}: a ramp's top is one colour or a road",
+      }
+    }
+    let n = path.size()
+    if n < 2 {
+      throw {kind: 'ValueError', message: "{@name}: a ramp has two ends"}
+    }
+    let left = mitres(path, width, @name)
+    let (lower, tops, bottoms) = sides(path, left, undersides(path, depth))
+    let z1 = path.map(|p| p[2]).max()
+    @parts.push({
+      kind: 'ramp',
+      lower,
+      tops,
+      bottoms,
+      look,
+      cap,
+      tint,
+      z1,
+      base: 0.0,
+      flood: @flood,
+    })
+    self
+  }
+
+  # Lights: `segs` [((x, y, z), (x, y, z))] of the frame, each a segment of
+  # light or, where its two ends are one point, a dot; `rgb` their colour,
+  # never in the time's light; `width` pixels of the standard's frame across, nil for
+  # render/art/lights.toml's [landmark] width_px; with `posts`, on lamp posts,
+  # as high over `segs` as the street lamps over the ground (lights.toml's
+  # [street] height_m). Those two are of the lights' look, worked out when
+  # they are drawn (glows), so a bake that builds the landmark reads none of
+  # it (render/lamps.cul's look).
+  light(segs, rgb, width, *, posts = false) {
+    @lights.push({segs, rgb, width, posts})
+    self
+  }
+
+  # A lamp of colour `rgb`, `width` pixels of the standard's frame across (nil as
+  # `light`'s), on the k-th strut made (`members` before it), `t` of the way
+  # from its a to its b, over its axis: HUNG_OUT times its radius there as
+  # drawn up from the axis, square to the strut (`hung_at`), so the strut
+  # hides it no more when it is drawn wider afar than when it is not. A
+  # necklace light on a bridge's cable.
+  hang(k, t, rgb, width) {
+    if k < 0 || k >= @struts.size() {
+      throw {
+        kind: 'ValueError',
+        message: "{@name}: no strut {k} to hang a lamp on",
+      }
+    }
+    @hung.push({k, t, rgb, width})
+    self
+  }
+
+  # The parts `made()` makes lit at a time with lamps by floodlights of
+  # colour `rgb` (r, g, b), `strength` times as strong as white light the
+  # sun's, standing under them and aimed along the frame's x (a bridge's
+  # floodlit towers, lit along its span): their light added to the night's
+  # by the way each face faces (`aimed`, `across` of it on a wall facing
+  # across); standing at `over` (a height of the frame, a bridge's deck),
+  # they light a part that does not reach over them less the lower down it,
+  # all of it at their height and none at the frame's ground (its `fade` the
+  # height they stand at), the light going on down the tower from above the
+  # deck with no edge at it. With `rgb` nil, made as any part is.
+  # What they light of the other parts is the light the parts they light
+  # whole give back, from a box about them (spill).
+  floodlit(rgb, strength, made, *, across = 1.0, over = nil) {
+    let was = @flood
+    let first = @parts.size()
+    if rgb != nil {
+      @flood = (
+        rgb[0] / 255.0 * strength,
+        rgb[1] / 255.0 * strength,
+        rgb[2] / 255.0 * strength,
+      )
+    }
+    made()
+    if rgb != nil && @parts.size() > first {
+      mut lit = []
+      for i in first..@parts.size() {
+        let p = @parts[i]
+        if over != nil && box_of([p])[5] <= over {
+          @parts[i] = {...p, across, fade: over}
+        } else {
+          @parts[i] = {...p, across}
+          lit.push(i)
+        }
+      }
+      @flooded.push({parts: lit, rgb: @flood}) unless lit.empty()
+    }
+    @flood = was
+    self
+  }
+
+  # A row of lamps `every` metres apart along `path` [(x, y, z)] of the
+  # frame, of colour `rgb` (r, g, b), each as strong as render/art/
+  # lights.toml's [spill] says a lamp of `kind` is ('street', 'necklace'),
+  # with `posts` as high over the path as a `light`'s on posts: the light
+  # they shed on its parts at a time with lamps (spill). The lamps it draws
+  # are its `light`s and `hang`s.
+  shed(path, every, rgb, kind, *, posts = false) {
+    @rows.push({path, every, rgb, kind, posts})
+    self
+  }
+
+  # its rows of lamps (`shed`) and its floodlit parts (`floodlit`) as they
+  # light the others
+  get rows() {
+    @rows
+  }
+
+  # [{box, rgb, albedo}], each box about its parts as they stand now
+  # (`stands_on` sets how far under its ground a part's walls start), rgb
+  # its floodlights' light and albedo the (r, g, b) shares of it its parts
+  # give back (`albedo`)
+  get floods() {
+    @flooded.map(|f| {
+      let parts = f.parts.map(|i| @parts[i])
+      {box: box_of(parts), rgb: f.rgb, albedo: albedo(parts)}
+    })
+  }
+
+  # degrees its frame's x is turned from the world's east
+  get angle() {
+    @angle
+  }
+
+  # the number of the next strut it makes (`hang`)
+  get members() {
+    @struts.size()
+  }
+
+  # its struts in the order they were made (`hang`'s numbers)
+  get struts() {
+    @struts
+  }
+
+  # its lamps on its struts (`hang`'s)
+  get hung() {
+    @hung
+  }
+
+  # its lights in the world: [{segs, rgb, width}], each end (x, y, z)
+  get glows() {
+    let look = lamps.look().art
+    let up = look.street.height_m
+    let at = |(x, y, z)| self.world(x, y, z)
+    let posted = |(x, y, z)| self.world(x, y, z + up)
+    @lights.map(|l| {
+      let to = l.posts ? posted : at
+      {
+        segs: l.segs.map(|(a, b)| (to(a), to(b))),
+        rgb: l.rgb,
+        width: l.width ?? look.landmark.width_px,
+      }
+    })
+  }
+
+  # a point (x, y, z) of the frame in the world
+  world(x, y, z) {
+    let (wx, wy) = turned((x, y), @angle)
+    (@x + wx, @y + wy, @ground + z)
+  }
+
+  # a point (x, y, z) of the world in the frame (`world` undone)
+  frame(x, y, z) {
+    let (fx, fy) = turned((x - @x, y - @y), -@angle)
+    (fx, fy, z - @ground)
+  }
+
+  # where it stands on the plan: the lower ring of each of its parts (thin
+  # members aside), in the world, as flat [x, y, ...] rings
+  plan() {
+    @parts.filter(|p| p.kind != 'strut').map(|p| self.flat(p.lower))
+  }
+
+  # Its shape as the aircraft meets it, in the world, for
+  # world/landmark_solids.cul to make pieces of: each loft {kind: 'loft',
+  # lower, upper, z0, z1, standing}, its rings' corners (x, y) paired as its
+  # walls join them (`matched`), from where its walls start (under its base
+  # when it stands on its ground: `standing`) to its top; each ramp {kind:
+  # 'ramp', ring, tops, bottoms}, its outline as `ramp` keeps it and each
+  # corner's top and underside, and so each `outline`; and each lattice
+  # {kind: 'lattice', members: [(a, b, r)]}, its struts each from point a to
+  # b (x, y, z), r at its thickest. A lone strut and the lights are not met.
+  solids() {
+    let plan = |ring| ring.map(|(x, y)| {
+      let (wx, wy, _) = self.world(x, y, 0.0)
+      (wx, wy)
+    })
+    let ramp = |o| {
+      kind: 'ramp',
+      ring: plan(o.ring),
+      tops: o.tops.map(|z| @ground + z),
+      bottoms: o.bottoms.map(|z| @ground + z),
+    }
+    let lattices = repeat(@lattices, nil).map(|_| [])
+    let out = []
+    for p in @parts {
+      match p.kind {
+        'loft' => {
+          let standing = on_ground(p)
+          out.push({
+            kind: 'loft',
+            lower: plan(p.lower),
+            upper: plan(matched(p.lower, p.upper)),
+            z0: @ground + walls_from(p),
+            z1: @ground + p.z1,
+            standing,
+          })
+        },
+        'ramp' => out.push(ramp({
+          ring: p.lower,
+          tops: p.tops,
+          bottoms: p.bottoms,
+        })),
+        'strut' => if p.lattice != nil {
+          let ((ax, ay, az), (bx, by, bz)) = (p.a, p.b)
+          lattices[p.lattice].push((
+            self.world(ax, ay, az),
+            self.world(bx, by, bz),
+            Math.max(p.r0, p.r1),
+          ))
+        },
+      }
+    }
+    out +
+      @outlines.map(ramp) +
+      lattices.filter(|m| !m.empty()).map(|m| {kind: 'lattice', members: m})
+  }
+
+  # where it meets the ground: the lower ring of each part on its own ground,
+  # in the world, as flat [x, y, ...] rings (a deck or a part held up is not
+  # on the ground)
+  footprint() {
+    self.grounded().map(|p| self.flat(p.lower))
+  }
+
+  # a ring of the frame on the world's plan, as a flat [x, y, ...] ring
+  flat(ring) {
+    ring.flat_map(|(x, y)| {
+      let (wx, wy, _) = self.world(x, y, 0.0)
+      [wx, wy]
+    })
+  }
+
+  # the highest point above the ground
+  get top() {
+    self.top_of(|_| true)
+  }
+
+  # the highest point above the ground of the parts `keep(part)` keeps
+  top_of(keep) {
+    @parts
+      .filter(keep)
+      .map(|p| p.kind == 'strut' ? Math.max(p.a[2], p.b[2]) : p.z1)
+      .max()
+  }
+
+  # the highest a part rises above its own ground: what the walls are shaded
+  # up to, so a building on a slope is shaded as on flat ground (`top` with
+  # every part on the landmark's ground)
+  get rise() {
+    @parts
+      .map(|p| p.kind == 'strut' ? Math.max(p.a[2], p.b[2]) : p.z1 - p.base)
+      .max()
+  }
+}
+
+# --- colours --------------------------------------------------------------------
+
+# the colour of a face of `look` lit `lit` (facade.Light.shade): textured
+# looks a grey the facade tile multiplies, one-colour looks that colour;
+# `more` light of other sources added to the time's (`flood`'s)
+fn face_colour(light, look, lit, tint, more = nil) {
+  look is Long
+    ? light.plain(pal.rgb(look), lit, more)
+    : facade.mul(light.face(look, facade.far_wall(look), lit, true, more), tint)
+}
+
+# The floodlights' light on a face of part `p` of `lm` in `light`, as a
+# function of the face's unit normal (nx, ny, nz) of the world and the height
+# z of the frame of a point of it, at a time with lamps on a part made
+# floodlit; else nil. The one rule of every face a floodlit part has (its
+# walls, its tops and undersides, a member's sides and ends). Standing under
+# it and aimed along the frame's x: all of it on a face toward x or down,
+# `p.across` of it on one facing across, none on one facing up; between,
+# each way's by the square of the normal's share of it (a light's on a face
+# by the cosine, and its spread). On a part under them (`p.fade`, the
+# height they stand at), less the lower, none at the frame's ground.
+fn aimed(lm, light, p) {
+  let f = flood(light, p)
+  return nil if f == nil
+  |nx, ny, nz, z| {
+    let (ax, ay) = turned((nx, ny), -lm.angle)
+    let down = Math.max(0.0, -nz)
+    let low = p.fade == nil ? 1.0 : Math.clamp(z / p.fade, 0.0, 1.0)
+    times(f, (ax * ax + p.across * ay * ay + down * down) * low)
+  }
+}
+
+# The (r, g, b) shares of the light on them `parts` give back: their
+# colours (a style's far colour, the colour it shrinks to), each by how much
+# of it there is to light (a member's length by its width, another part's
+# box's largest side); none from parts of no size.
+fn albedo(parts) {
+  mut (r, g, b, all) = (0.0, 0.0, 0.0, 0.0)
+  for p in parts {
+    let w = if p.kind == 'strut' {
+      let (dx, dy, dz) = (p.b[0] - p.a[0], p.b[1] - p.a[1], p.b[2] - p.a[2])
+      Math.sqrt(dx * dx + dy * dy + dz * dz) * (p.r0 + p.r1)
+    } else {
+      let (x0, y0, z0, x1, y1, z1) = box_of([p])
+      Math.max(x1 - x0, y1 - y0) * (z1 - z0)
+    }
+    let (
+      pr,
+      pg,
+      pb,
+    ) = p.look is Long ? pal.rgb(p.look) : facade.far_wall(p.look)
+    r += pr * w
+    g += pg * w
+    b += pb * w
+    all += w
+  }
+  all > 0.0 ? times((r, g, b), 1.0 / 255.0 / all) : (0.0, 0.0, 0.0)
+}
+
+# The floodlights' light on part `p` in `light`: (r, g, b) shares added to
+# the time's, at a time with lamps on a part made floodlit; else nil
+fn flood(light, p) {
+  light.lamps ? p.flood : nil
+}
+
+# The box (x0, y0, z0, x1, y1, z1) of the frame about `parts`: a loft from
+# where its walls start to its top, a ramp from its underside to its top, a
+# strut its two ends
+fn box_of(parts) {
+  let pts = parts.flat_map(|p| match p.kind {
+    'loft' => {
+      let z0 = walls_from(p)
+      (p.lower + p.upper).flat_map(|(x, y)| [(x, y, z0), (x, y, p.z1)])
+    },
+    'ramp' => iota(p.lower.size()).flat_map(|k| [
+      (p.lower[k][0], p.lower[k][1], p.bottoms[k]),
+      (p.lower[k][0], p.lower[k][1], p.tops[k]),
+    ]),
+    _ => [p.a, p.b],
+  })
+  let axis = |i| pts.map(|q| q[i])
+  let (xs, ys, zs) = (axis(0), axis(1), axis(2))
+  (xs.min(), ys.min(), zs.min(), xs.max(), ys.max(), zs.max())
+}
+
+# The light the lamps of landmark `lm` shed on the rest of it at a time
+# with lamps in `light`: a function of a point (x, y, z) in the world giving
+# the (r, g, b) shares of white light the sun's added there (what `flood`
+# adds on a floodlit part), or nil when nothing sheds any (by day, or a
+# landmark with no rows of lamps and nothing floodlit).
+#
+# A row of lamps (`shed`) is one light smeared along its path, each lamp's
+# light spread over the `every` metres to the next: a lamp `power` strong
+# (render/art/lights.toml's [spill]) gives power / d^2 d metres off, the row
+# so the integral of that along its path, which a point a lamp or more from
+# the row takes much as from a line (pi power / (every d)), and a point on it
+# as from the bulbs it sits between, not from the one nearest. Nearer than
+# near_m a point takes as much as near_m off (a lamp is no point that
+# close). A part's facing is not counted: a face away from a lamp takes its
+# light as one toward it (the light about a lamp, not its beam).
+#
+# A floodlit part (`floodlit`) gives back `bounce` of its floodlights' light
+# from its box: all of that beside it, falling off d metres from it as the
+# light of a lit face of its box's largest side seen from there does, to
+# (area / pi) / d^2 of it afar, (area / pi) / (area / pi + d^2) all the way.
+fn spill(lm, light) {
+  return nil if !light.lamps || lm.rows.empty() && lm.floods.empty()
+  let look = lamps.look().art
+  let near = look.spill.near_m
+  let rows = lm.rows.map(|row| {
+    let up = row.posts ? look.street.height_m : 0.0
+    let pts = row.path.map(|(x, y, z)| (x, y, z + up))
+    # each segment its start, its direction and its length, the same for
+    # every point lit (one of no length, a path staying at a point, none)
+    let segs = iota(pts.size() - 1).map(|i| {
+      let (a, c) = (pts[i], pts[i + 1])
+      let u = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
+      (a, u, Math.sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]))
+    }).filter(|(
+      _,
+      _,
+      len,
+    )| len >
+      0.0).map(|(
+      a,
+      (ux, uy, uz),
+      len,
+    )| (a, (ux / len, uy / len, uz / len), len))
+    let rgb = saturated(row.rgb, look.spill.saturation)
+    {rgb: times(rgb, look.spill[row.kind] / row.every / 255.0), segs}
+  })
+  let floods = lm.floods.map(|f| {
+    let (x0, y0, z0, x1, y1, z1) = f.box
+    {
+      box: f.box,
+      # its largest side's area over pi
+      reach: Math.max(x1 - x0, y1 - y0) * (z1 - z0) / Math.pi,
+      rgb: (
+        f.rgb[0] * f.albedo[0] * look.spill.bounce,
+        f.rgb[1] * f.albedo[1] * look.spill.bounce,
+        f.rgb[2] * f.albedo[2] * look.spill.bounce,
+      ),
+    }
+  })
+  |wx, wy, wz| {
+    let (x, y, z) = lm.frame(wx, wy, wz)
+    mut (r, g, b) = (0.0, 0.0, 0.0)
+    for row in rows {
+      # the integral of 1 / d^2 along each segment: (atan(t1 / h) - atan(t0 /
+      # h)) / h, h the point's distance from its line (`near` if less) and
+      # t0, t1 its ends' places along it from the foot of the point on it
+      mut e = 0.0
+      for ((ax, ay, az), (ex, ey, ez), len) in row.segs {
+        let (px, py, pz) = (ax - x, ay - y, az - z)
+        let t0 = px * ex + py * ey + pz * ez
+        let (hx, hy, hz) = (px - t0 * ex, py - t0 * ey, pz - t0 * ez)
+        let h = Math.max(Math.sqrt(hx * hx + hy * hy + hz * hz), near)
+        e += (Math.atan((t0 + len) / h) - Math.atan(t0 / h)) / h
+      }
+      r += row.rgb[0] * e
+      g += row.rgb[1] * e
+      b += row.rgb[2] * e
+    }
+    for f in floods {
+      let (x0, y0, z0, x1, y1, z1) = f.box
+      let dx = Math.max(x0 - x, 0.0, x - x1)
+      let dy = Math.max(y0 - y, 0.0, y - y1)
+      let dz = Math.max(z0 - z, 0.0, z - z1)
+      let d2 = dx * dx + dy * dy + dz * dz
+      let e = f.reach / (f.reach + d2)
+      r += f.rgb[0] * e
+      g += f.rgb[1] * e
+      b += f.rgb[2] * e
+    }
+    (r, g, b)
+  }
+}
+
+# (r, g, b) `k` times as far from its grey (the mean of the three), none
+# below black
+fn saturated((r, g, b), k) {
+  let grey = (r + g + b) / 3.0
+  let away = |c| Math.max(0.0, grey + (c - grey) * k)
+  (away(r), away(g), away(b))
+}
+
+# (r, g, b) each times k
+fn times((r, g, b), k) {
+  (r * k, g * k, b * k)
+}
+
+# The wall's gradient at height z above the ground of a landmark `top`
+# metres high: the city's cool foot, its middle, the full light at the top.
+fn gradient(z, top) {
+  z <= facade.FOOT_M
+    ? facade.mix(facade.FOOT, facade.MID, Math.max(z, 0.0) / facade.FOOT_M)
+    : facade.mix(
+      facade.MID,
+      facade.TOP,
+      (z - facade.FOOT_M) / Math.max(top - facade.FOOT_M, 1.0),
+    )
+}
+
+# --- meshes -----------------------------------------------------------------------
+
+# The landmarks `marks` as meshes lit by `light` (facade.Light), the walls of
+# all of them together (a landmark is always drawn, so a mesh a kind is fewer
+# draws than a mesh a landmark):
+#   walls   {kind: [mesh]} as render/city.cul's Pack makes them, the kind a
+#           style, 'roof', 'all' (one colour) or a lane marking's (MARK_KIND
+#           and its line: `paint`'s strips), about world (cx, cy, 0)
+#   r       the farthest a wall's vertex is from there
+#   thin    [{mesh, at, q, len, width, mark}]: each thin member about its own
+#           middle `at` (world), `len` long along Scene's y, which the
+#           quaternion `q` (`orient`) turns onto the member; the sum of its
+#           two radii `width`; `mark` the index of its landmark in `marks`
+#           (`joined` makes a landmark's one mesh)
+fn make(marks, light, cx, cy, *, amount = 1.0) {
+  let spills = marks.map(|lm| spill(lm, light))
+  # the light of mark i's lamps on its part `p`, if they do not floodlight it
+  let lit_by = |i, p| p.flood == nil ? spills[i] : nil
+  let packs = {}
+  let pack = |kind| packs[kind] ??= city.Pack(cx, cy, kind != 'all')
+  mut r = 0.0
+  for i, lm in marks.enumerate() {
+    let top = lm.rise
+    for p in lm.parts {
+      if p.kind == 'ramp' {
+        let textured = p.look !is Long
+        let tint = p.tint == nil || !textured
+          ? facade.WHITE
+          : facade.family(p.look, p.tint, amount)
+        ramp(
+          lm,
+          p,
+          pack(textured ? p.look : 'all'),
+          pack('all'),
+          light,
+          tint,
+          top,
+          lit_by(i, p),
+        )
+        for (x, y) in p.lower {
+          let (wx, wy, _) = lm.world(x, y, 0.0)
+          r = Math.max(
+            r,
+            Math.sqrt((wx - cx) ** 2 +
+              (wy - cy) ** 2 +
+              (lm.ground + p.z1) ** 2),
+          )
+        }
+      }
+      continue if p.kind != 'loft'
+      let textured = p.look !is Long
+      let tint = p.tint == nil || !textured
+        ? facade.WHITE
+        : facade.family(p.look, p.tint, amount)
+      loft(
+        lm,
+        p,
+        pack(textured ? p.look : 'all'),
+        light,
+        tint,
+        top,
+        lit_by(i, p),
+      )
+      # the top and the underside: the roof's tile under the part's tint, or
+      # one colour (the part's own, or its `cap`)
+      let one = p.cap ?? (textured ? nil : p.look)
+      let (kind, c_tint) = one == nil ? ('roof', tint) : ('all', facade.WHITE)
+      let capped = |down| cap(lm, p, one, pack(kind), light, c_tint, top, down:)
+      capped(false)
+      capped(true) if p.z0 > p.base
+      for (x, y) in p.lower + p.upper {
+        let (wx, wy, _) = lm.world(x, y, 0.0)
+        r = Math.max(
+          r,
+          Math.sqrt((wx - cx) ** 2 + (wy - cy) ** 2 + (lm.ground + p.z1) ** 2),
+        )
+      }
+    }
+    for p in lm.paint {
+      for strip in road_marks.on_path(p.path, p.ways, p.role) {
+        paint(lm, strip, pack("{MARK_KIND}{strip.line}"), light)
+      }
+    }
+  }
+  {
+    walls: packs.keys().map(|k| (k, packs[k].take())).to_object(),
+    r,
+    thin: iota(marks.size()).flat_map(|i| marks[i]
+      .parts
+      .filter(|p| p.kind == 'strut')
+      .map(|p| {...strut(marks[i], p, light, lit_by(i, p)), mark: i})),
+  }
+}
+
+# A lane marking's strip (road_marks.on_path's) on landmark `lm`, into Pack
+# `pk`: two vertices a point of its run, across it as the ground's
+# (road_marks.across), lit as a deck's road is (Road's top: flat).
+fn paint(lm, strip, pk, light) {
+  let run = strip.run
+  return if run.size() < 2
+  pk.room(2 * run.size())
+  let lit = light.flat()
+  mut prev = nil
+  for p in run {
+    let (ax, ay, bx, by, v) = road_marks.across(strip.line, p)
+    let (lx, ly, lz) = lm.world(ax, ay, p.z)
+    let (rx, ry, rz) = lm.world(bx, by, p.z)
+    let l = pk.vert(lx, ly, lz, 0.0, v, lit)
+    let r = pk.vert(rx, ry, rz, 1.0, v, lit)
+    # counter-clockwise seen from above, as the ground's (road_marks's quads)
+    if prev != nil {
+      let (l0, r0) = prev
+      pk.tri(l0, r0, r)
+      pk.tri(l0, r, l)
+    }
+    prev = (l, r)
+  }
+}
+
+# The walls of a loft part: two triangles an edge, each with its own corners
+# (a face is one colour), the facade's tile across it in whole bays along its
+# foot and a floor every TILE_M up from the part's top.
+fn loft(lm, p, pk, light, tint, top, shed = nil) {
+  let n = p.lower.size()
+  let z0 = walls_from(p)
+  let up = matched(p.lower, p.upper)
+  let aim = aimed(lm, light, p)
+  for k in 0..n {
+    let k2 = (k + 1) % n
+    let b0 = lm.world(p.lower[k][0], p.lower[k][1], z0)
+    let b1 = lm.world(p.lower[k2][0], p.lower[k2][1], z0)
+    let t0 = lm.world(up[k][0], up[k][1], p.z1)
+    let t1 = lm.world(up[k2][0], up[k2][1], p.z1)
+    # the diagonal ends at the top of the side that leans less: a side
+    # standing straight up (an upper corner over a lower one) keeps the faces
+    # either side of it flat, so a square lofted to the square turned 45
+    # degrees (split rings) comes out as One WTC's eight triangles. Sides
+    # that lean alike (a taper's, whose quads are flat) take the first way
+    # however their leans round.
+    if lean(p.lower[k2], up[k2]) <= lean(p.lower[k], up[k]) + LEAN_TIE {
+      face(
+        pk,
+        [b0, b1, t1],
+        b0,
+        b1,
+        p,
+        light,
+        tint,
+        lm.ground,
+        top,
+        shed:,
+        aim:,
+      )
+      face(
+        pk,
+        [b0, t1, t0],
+        b0,
+        b1,
+        p,
+        light,
+        tint,
+        lm.ground,
+        top,
+        shed:,
+        aim:,
+      )
+    } else {
+      face(
+        pk,
+        [b0, b1, t0],
+        b0,
+        b1,
+        p,
+        light,
+        tint,
+        lm.ground,
+        top,
+        shed:,
+        aim:,
+      )
+      face(
+        pk,
+        [b1, t1, t0],
+        b0,
+        b1,
+        p,
+        light,
+        tint,
+        lm.ground,
+        top,
+        shed:,
+        aim:,
+      )
+    }
+  }
+}
+
+# two sides' leans (`lean`) this close, square metres, are alike
+let LEAN_TIE = 1.0e-6
+
+# how far apart in plan a side's foot and top are, squared
+fn lean((ax, ay), (bx, by)) {
+  (bx - ax) ** 2 + (by - ay) ** 2
+}
+
+# The upper ring turned so its first corner is the one nearest the lower
+# ring's first corner in angle, so a loft does not twist.
+fn matched(lower, upper) {
+  let n = lower.size()
+  # each ring's corners by their angle about its own middle: a ring far from
+  # the frame's origin (a bridge's leg) has all its corners in one direction
+  # from there
+  let about = |ring| {
+    let (mx, my) = (ring.map(|q| q[0]).sum() / n, ring.map(|q| q[1]).sum() / n)
+    |(x, y)| Math.atan2(y - my, x - mx)
+  }
+  let (lo, up) = (about(lower), about(upper))
+  let a0 = lo(lower[0])
+  mut best = 0
+  mut bd = Math.inf
+  for k in 0..n {
+    let e = up(upper[k]) - a0
+    let d = Math.abs(Math.atan2(Math.sin(e), Math.cos(e)))
+    if d < bd - 1.0e-6 {
+      bd = d
+      best = k
+    }
+  }
+  iota(n).map(|k| upper[(k + best) % n])
+}
+
+# One wall triangle `tri` (world corners) of the edge b0 to b1 of part `p`.
+# The facade's floors count down from the part's top, or from each corner's
+# own `rims` (the height of the top edge above it: a ramp's slope).
+fn face(
+  pk,
+  tri,
+  b0,
+  b1,
+  p,
+  light,
+  tint,
+  ground,
+  top,
+  *,
+  rims = nil,
+  road = nil,
+  shed = nil,
+  aim = nil,
+) {
+  let (a, b, c) = (tri[0], tri[1], tri[2])
+  let (ux, uy, uz) = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+  let (vx, vy, vz) = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
+  let (nx, ny, nz) = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+  let l = Math.sqrt(nx * nx + ny * ny + nz * nz)
+  # a corner the rings share: no face
+  return if l < 1.0e-6
+  # a road's top its own colour (Road), flat and with no gradient; a wall's
+  # at each corner with the light its lamps shed there (`shed`, spill), if
+  # any
+  let lit = light.shade(nx / l, ny / l, nz / l)
+  let colour = road != nil
+    ? road.top(light)
+    : face_colour(light, p.look, lit, tint)
+  # a floodlit part's at each corner with its floodlights' light there
+  # (`aimed`)
+  let at = |q| if shed != nil {
+    face_colour(light, p.look, lit, tint, shed(q[0], q[1], q[2]))
+  } else if aim != nil && road == nil {
+    let more = aim(nx / l, ny / l, nz / l, q[2] - ground)
+    face_colour(light, p.look, lit, tint, more)
+  } else {
+    colour
+  }
+  # u along the edge's foot, whole bays from b0 to b1
+  let (ex, ey) = (b1[0] - b0[0], b1[1] - b0[1])
+  let el = Math.max(Math.sqrt(ex * ex + ey * ey), 1.0e-9)
+  let per = Math.max(1.0, Math.round(el / facade.TILE_M)) / el
+  let u = |q| ((q[0] - b0[0]) * ex + (q[1] - b0[1]) * ey) / el * per
+  let v = |q, j| ((rims == nil ? ground + p.z1 : rims[j]) - q[2]) /
+    facade.TILE_M
+  pk.room(3)
+  let i = pk.n
+  for j, q in tri.enumerate() {
+    pk.vert(
+      q[0],
+      q[1],
+      q[2],
+      u(q),
+      v(q, j),
+      road != nil
+        ? colour
+        : facade.mul(at(q), gradient(q[2] - ground - p.base, top)),
+    )
+  }
+  pk.tri(i, i + 1, i + 2)
+}
+
+# A ramp part: its sides as a loft's walls, between its underside's corners
+# and its top's, each at its own height; its top and underside in its `cap`,
+# two triangles a segment (the top's corners at several heights are not one
+# roof). Its ring is the right side's corners from the start, then the
+# left's back, so segment k's are k and k + 1 on the right, m - 1 - k and
+# m - 2 - k on the left.
+fn ramp(lm, p, pk, flat_pk, light, tint, top, shed = nil) {
+  let m = p.lower.size()
+  let at = |zs| iota(m).map(|k| lm.world(p.lower[k][0], p.lower[k][1], zs[k]))
+  let (b, t) = (at(p.bottoms), at(p.tops))
+  let w = facade.WHITE
+  let aim = aimed(lm, light, p)
+  # a side's floors count down from its top edge, which slopes
+  let side = |tri, rims, k, k2| face(
+    pk,
+    tri,
+    b[k],
+    b[k2],
+    p,
+    light,
+    tint,
+    lm.ground,
+    top,
+    rims:,
+    shed:,
+    aim:,
+  )
+  for k in 0..m {
+    let k2 = (k + 1) % m
+    side([b[k], b[k2], t[k2]], [t[k][2], t[k2][2], t[k2][2]], k, k2)
+    side([b[k], t[k2], t[k]], [t[k][2], t[k2][2], t[k][2]], k, k2)
+  }
+  # the top a road's own colour (Road) or the cap's; the underside the cap's,
+  # a road's the deck's
+  let road = p.cap is Road ? p.cap : nil
+  let c = {...p, look: road == nil ? p.cap : DECK}
+  let flat = |tri, its| face(
+    flat_pk,
+    tri,
+    tri[0],
+    tri[1],
+    c,
+    light,
+    w,
+    lm.ground,
+    top,
+    road: its,
+    aim:,
+  )
+  for k in 0..m / 2 - 1 {
+    let (r0, r1, l1, l0) = (k, k + 1, m - 2 - k, m - 1 - k)
+    flat([t[r0], t[r1], t[l1]], road)
+    flat([t[r0], t[l1], t[l0]], road)
+    flat([b[r0], b[l1], b[r1]], nil)
+    flat([b[r0], b[l0], b[l1]], nil)
+  }
+}
+
+# The top of a loft part: its upper ring filled, lit from above, the roof's
+# tile (or `one`, a palette index: one colour, or a Road) laid from the
+# landmark's centre; or, `down`, its
+# underside: the lower ring facing down, lit from below (a part off the
+# ground, as a bridge's deck, is seen from under it; a Road's the deck's).
+fn cap(lm, p, one, pk, light, tint, top, *, down = false) {
+  let lit = light.shade(0.0, 0.0, down ? -1.0 : 1.0)
+  let z = down ? p.z0 : p.z1
+  let ring = lm.flat(down ? p.lower : p.upper)
+  # a road's top its own colour, flat; its underside the deck's, as any cap's
+  if one is Road && !down {
+    return city.roof(pk, ring, lm.ground + z, one.top(light), down:)
+  }
+  let colour = one is Road ? DECK : one
+  let aim = aimed(lm, light, p)
+  let more = aim == nil ? nil : aim(0.0, 0.0, down ? -1.0 : 1.0, z)
+  let c = facade.mul(
+    colour != nil
+      ? face_colour(light, colour, lit, tint, more)
+      : facade.mul(
+        light.face('roof', facade.far_roof(), lit, true, more),
+        tint,
+      ),
+    gradient(z - p.base, top),
+  )
+  city.roof(pk, ring, lm.ground + z, c, down:)
+}
+
+# A thin member: a SIDES-sided taper about Scene's y, centred on its middle,
+# its faces lit as they will stand once `orient` turns y onto the member. The
+# Pack is handed the node's own Scene axes in the world's order (Pack.vert
+# keeps (x, y, z) as Scene's (x, z, -y)).
+fn strut(lm, p, light, shed = nil) {
+  let a = lm.world(p.a[0], p.a[1], p.a[2])
+  let b = lm.world(p.b[0], p.b[1], p.b[2])
+  let (dx, dy, dz) = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+  let len = Math.sqrt(dx * dx + dy * dy + dz * dz)
+  let dir = (dx / len, dy / len, dz / len)
+  let q = orient(dir)
+  let pk = city.Pack(0.0, 0.0, false)
+  # the light its lamps shed at its ends (spill), if any; its floodlights'
+  # on each face at its ends (`aimed`), if any
+  let ends = shed == nil
+    ? nil
+    : (shed(a[0], a[1], a[2]), shed(b[0], b[1], b[2]))
+  let aim = aimed(lm, light, p)
+  # the vertex at angle `ang` round the axis, `r` out, `h` along it
+  let put = |r, h, ang, colour| pk.vert(
+    r * Math.cos(ang),
+    -r * Math.sin(ang),
+    h,
+    0.0,
+    0.0,
+    colour,
+  )
+  for k in 0..SIDES {
+    let (a0, a1) = (2.0 * Math.pi * k / SIDES, 2.0 * Math.pi * (k + 1) / SIDES)
+    let am = (a0 + a1) / 2.0
+    # the face's outward normal in Scene's axes, turned as the node will be,
+    # then in the world's (Scene (x, y, z) is the world's (x, -z, y))
+    let (sx, sy, sz) = rotate(q, (Math.cos(am), 0.0, Math.sin(am)))
+    let lit = light.shade(sx, -sz, sy)
+    # at each end with the light its lamps shed there, if any (no colour
+    # made that is not used: a member's every face, every time)
+    let (ca, cb) = if ends != nil {
+      (
+        face_colour(light, p.look, lit, facade.WHITE, ends[0]),
+        face_colour(light, p.look, lit, facade.WHITE, ends[1]),
+      )
+    } else if aim != nil {
+      (
+        face_colour(light, p.look, lit, facade.WHITE, aim(sx, -sz, sy, p.a[2])),
+        face_colour(light, p.look, lit, facade.WHITE, aim(sx, -sz, sy, p.b[2])),
+      )
+    } else {
+      let c = face_colour(light, p.look, lit, facade.WHITE)
+      (c, c)
+    }
+    let i = put(p.r0, -len / 2.0, a0, ca)
+    put(p.r0, -len / 2.0, a1, ca)
+    put(p.r1, len / 2.0, a1, cb)
+    put(p.r1, len / 2.0, a0, cb)
+    # counter-clockwise seen from outside: Scene's x to z is clockwise about y
+    pk.tri(i, i + 2, i + 1)
+    pk.tri(i, i + 3, i + 2)
+  }
+  # a mast's top, a fan lit along the member (a thick mast seen from above):
+  # the corners, then the centre
+  if p.capped {
+    let c = face_colour(
+      light,
+      p.look,
+      light.shade(dir[0], dir[1], dir[2]),
+      facade.WHITE,
+      aim == nil ? nil : aim(dir[0], dir[1], dir[2], p.b[2]),
+    )
+    let first = pk.n
+    for k in 0..SIDES + 1 {
+      put(k == SIDES ? 0.0 : p.r1, len / 2.0, 2.0 * Math.pi * k / SIDES, c)
+    }
+    for k in 0..SIDES {
+      # the corners clockwise in x to z: counter-clockwise seen from above
+      pk.tri(first + SIDES, first + (k + 1) % SIDES, first + k)
+    }
+  }
+  {
+    mesh: pk.take()[0],
+    at: ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0),
+    q,
+    len,
+    width: p.r0 + p.r1,
+  }
+}
+
+# The rotation (a quaternion x, y, z, w in Scene's axes) that turns Scene's y
+# onto the world direction `dir` by the shortest way: what node.quat takes.
+fn orient((dx, dy, dz)) {
+  # the direction in Scene's axes
+  let (sx, sy, sz) = (dx, dz, -dy)
+  # y x s, and 1 + y . s
+  let (qx, qy, qz, qw) = (sz, 0.0, -sx, 1.0 + sy)
+  let l = Math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+  # straight down: any half turn about a level axis
+  return (1.0, 0.0, 0.0, 0.0) if l < 1.0e-9
+  (qx / l, qy / l, qz / l, qw / l)
+}
+
+# vector `v` turned by the unit quaternion `q`
+fn rotate((qx, qy, qz, qw), (vx, vy, vz)) {
+  # t = 2 q.xyz x v; v + w t + q.xyz x t
+  let (
+    tx,
+    ty,
+    tz,
+  ) = (
+    2.0 * (qy * vz - qz * vy),
+    2.0 * (qz * vx - qx * vz),
+    2.0 * (qx * vy - qy * vx),
+  )
+  (
+    vx + qw * tx + (qy * tz - qz * ty),
+    vy + qw * ty + (qz * tx - qx * tz),
+    vz + qw * tz + (qx * ty - qy * tx),
+  )
+}
+
+# How many times their own widths a landmark's thin members should be drawn
+# now, `widths` metres across, `dists` metres from the eye at `focal` frame
+# pixels a radian, drawn `built` times as wide (one each): nil while every
+# one holds its band (`least_margin`); else every one made again (`widen`).
+# All are made again together, so they leave their bands together and the
+# mesh they are in is made again only when the eye has gone a tenth or so
+# nearer or farther. A width is the sum of a taper's two radii, so its middle
+# keeps THIN_PX and its tip less: widening for the tip would make the foot of
+# a needle several times as wide.
+fn rewiden(widths, dists, focal, built) {
+  return nil if least_margin(widths, dists, focal, built) >= 0.0
+  widen(widths, dists, focal)
+}
+
+# Every member made again (`rewiden`), OPAQUE over a whole number, that
+# number its alpha (`alpha`): the least such drawing it SLACK times THIN_PX
+# wide or more (never thinner than the member is), or OPAQUE, at alpha 1,
+# thinner than THIN_PX, where even that is.
+fn widen(widths, dists, focal) {
+  iota(widths.size()).map(|k| {
+    let want = Math.max(1.0, THIN_PX * dists[k] / focal / widths[k] * SLACK)
+    OPAQUE / Math.max(1, Math.floor(OPAQUE / want))
+  })
+}
+
+# The alpha a member drawn `k` times its own width is drawn at (OPAQUE / k):
+# the share of its pixels kept, out of OPAQUE
+fn alpha(k) {
+  Math.round(OPAQUE / k)
+}
+
+# The least distance, in metres, any of the members (`rewiden`'s) has to go
+# nearer the eye or farther from it to leave its band: no wider than THIN_PX
+# times SLACK squared and a step of the alphas (from a to a + 1: a few
+# hundredths most of the way, but wider than SLACK where they are a few), nor
+# thinner than THIN_PX (no nearer bound once it is drawn its own width, no
+# farther once at alpha 1). Negative when one is out of it, or not made yet
+# (0).
+fn least_margin(widths, dists, focal, built) {
+  mut least = Math.inf
+  for k in 0..widths.size() {
+    return -Math.inf if built[k] < 1.0
+    let a = alpha(built[k])
+    let far = built[k] * focal * widths[k] / THIN_PX
+    let near = a < OPAQUE ? far / (SLACK * SLACK * (a + 1.0) / a) : 0.0
+    least = Math.min(least, dists[k] - near)
+    least = Math.min(least, far - dists[k]) if a > 1
+  }
+  least
+}
+
+# The distance between world points a and b
+fn distance((ax, ay, az), (bx, by, bz)) {
+  Math.sqrt((ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2)
+}
+
+# One landmark's thin members as the eye moves (`rewiden` on joined mesh
+# `j`): each member's distance changes no more than the eye moves, so while
+# the eye is nearer than `slack` to where they were last measured from, every
+# member holds its band and none is measured.
+class Widening {
+  new(@j, @focal) {
+    # the frames the members were measured in (the tests count them)
+    @measured = 0
+    self.warp()
+  }
+
+  # forget where the eye came from: the next update widens every member for
+  # the eye as a Widening made then would (render/detail.cul's warp)
+  warp() {
+    # each member's widening in the mesh, 0 before the first
+    @built = repeat(@j.widths.size(), 0.0)
+    # where the eye was when the members were last measured, and how far it
+    # may go from there before any could leave its band (none before the
+    # first)
+    @eye = (0.0, 0.0, 0.0)
+    @slack = -1.0
+  }
+
+  # The widenings to make the mesh with for the eye at world `eye`, nil while
+  # every member holds its band.
+  update(eye) {
+    return nil if distance(@eye, eye) < @slack
+    @measured += 1
+    let dists = @j.ats.map(|at| distance(at, eye))
+    mut least = least_margin(@j.widths, dists, @focal, @built)
+    mut made = nil
+    if least < 0.0 {
+      made = widen(@j.widths, dists, @focal)
+      @built = made
+      least = least_margin(@j.widths, dists, @focal, @built)
+    }
+    @eye = eye
+    # a micrometre short, for the rounding of the distances
+    @slack = least - 1.0e-6
+    made
+  }
+}
+
+# The thin members `thin` (make's) of one landmark as one mesh about world
+# (cx, cy, 0), for `widened`: each vertex, in Scene's axes about that centre,
+# as its place on the member's axis (`axial`) and its offset out from the
+# axis (`radial`), which widening scales; where each member's vertices end
+# (`ends`); the indices and colours of them all (u8 r, g, b, a), which no
+# widening changes but the colours' alphas (`covered`);
+# each member's middle (`ats`, world) and width (`widths`), which its
+# widening goes by (`rewiden`); and the farthest a member's end is from
+# (cx, cy, 0) (`reach`).
+fn joined(thin, cx, cy) {
+  let (axial, radial, ends, idx) = ([], [], [], [])
+  let colours = []
+  for t in thin {
+    let n = axial.size() / 3
+    for i in String.unpack('u16', t.mesh.indices) {
+      idx.push(i + n)
+    }
+    colours.push(t.mesh.colours)
+    let (x, y, z) = t.at
+    let v = String.unpack('f32', t.mesh.positions)
+    for i in 0..t.mesh.vertices {
+      # the member's mesh is about Scene's y, which its quaternion turns onto
+      # it (make's `strut`)
+      let (ax, ay, az) = rotate(t.q, (0.0, v[3 * i + 1], 0.0))
+      let (rx, ry, rz) = rotate(t.q, (v[3 * i], 0.0, v[3 * i + 2]))
+      axial.extend([x - cx + ax, z + ay, cy - y + az])
+      radial.extend([rx, ry, rz])
+    }
+    ends.push(axial.size())
+  }
+  let n = axial.size() / 3
+  if n > city.MAX_VERTS {
+    throw {kind: 'ValueError', message: "{n} vertices of thin members"}
+  }
+  {
+    axial,
+    radial,
+    ends,
+    indices: String.pack('u16', idx),
+    colours: colours.join(''),
+    vertices: n,
+    triangles: idx.size() / 3,
+    ats: thin.map(|t| t.at),
+    widths: thin.map(|t| t.width),
+    reach: thin
+      .map(|t| Math.sqrt((t.at[0] - cx) ** 2 +
+        (t.at[1] - cy) ** 2 +
+        t.at[2] ** 2) +
+        t.len / 2.0)
+      .max(),
+  }
+}
+
+# The thin members `thin` (make's) of `marks` joined per landmark (`joined`,
+# about the landmark's (x, y, 0)), for each landmark that has any:
+# [{mark, joined}].
+fn thin_sets(thin, marks) {
+  let by_mark = thin.group_by(|t| t.mark)
+  iota(marks.size())
+    .filter(|i| by_mark.has(i))
+    .map(|i| {
+      mark: marks[i],
+      joined: joined(by_mark[i], marks[i].x, marks[i].y),
+    })
+}
+
+# The lamps hung on landmark `lm`'s struts (`hang`) in the world, its
+# struts drawn ks[k] times as wide as they are (a Widening's, one a strut in
+# the order they were made; joined's order): [{segs, rgb, width}], each a
+# dot, as `glows` has them.
+fn hung_at(lm, ks) {
+  let width = lamps.look().art.landmark.width_px
+  lm.hung.map(|h| {
+    let p = lm.struts[h.k]
+    let ((ax, ay, az), (bx, by, bz)) = (p.a, p.b)
+    let (dx, dy, dz) = (bx - ax, by - ay, bz - az)
+    let len = Math.sqrt(dx * dx + dy * dy + dz * dz)
+    let (ux, uy, uz) = (dx / len, dy / len, dz / len)
+    # up, less its part along the strut: square to it, in its upright plane
+    let (nx, ny, nz) = (-uz * ux, -uz * uy, 1.0 - uz * uz)
+    let n = Math.sqrt(nx * nx + ny * ny + nz * nz)
+    if n < 1.0e-6 {
+      throw {
+        kind: 'ValueError',
+        message: "{lm.name}: a lamp hangs over an upright strut, {h.k}",
+      }
+    }
+    let out = HUNG_OUT * (p.r0 + (p.r1 - p.r0) * h.t) * ks[h.k] / n
+    let at = lm.world(
+      ax + dx * h.t + nx * out,
+      ay + dy * h.t + ny * out,
+      az + dz * h.t + nz * out,
+    )
+    {segs: [(at, at)], rgb: h.rgb, width: h.width ?? width}
+  })
+}
+
+# The colours of joined mesh `j` (u8 bytes) with member k widened ks[k]
+# times: its alpha OPAQUE / ks[k] (`alpha`), so it covers what it would
+# drawn its own width
+fn covered(j, ks) {
+  let out = String.unpack('u8', j.colours)
+  mut start = 0
+  for k, e in j.ends.enumerate() {
+    let a = alpha(ks[k])
+    for i in start / 3..e / 3 {
+      out[4 * i + 3] = a
+    }
+    start = e
+  }
+  String.pack('u8', out)
+}
+
+# The positions of joined mesh `j` (f32 bytes, Scene's axes about its centre)
+# with member k widened ks[k] times about its axis: its offsets out from the
+# axis scaled by ks[k].
+fn widened(j, ks) {
+  let out = repeat(j.axial.size(), 0.0)
+  mut start = 0
+  for k, e in j.ends.enumerate() {
+    let s = ks[k]
+    for i in start..e {
+      out[i] = j.axial[i] + s * j.radial[i]
+    }
+    start = e
+  }
+  String.pack('f32', out)
+}
+
+export {spill, aimed, THIN_PX, MARK_KIND, PLAIN, COLOURS, DECK, ROAD_CAPS, Road, rect, square, ngon, turned, rot, shift, scale, subdivide, along, inset, box, oval, notched, midpoints, ridge, pavilions, dome, stands, foot, frame_at, runs, parabola, knot_xs, profile, mitres, beside, sides, undersides, Landmark, make, orient, rotate, rewiden, distance, Widening, joined, thin_sets, widened, covered, alpha, hung_at}

@@ -1,0 +1,177 @@
+# The lee of buildings and ridges: how much stronger the
+# turbulence is downwind of what stands higher than the ground under the
+# aircraft, as a factor on the open air's (1 upwind and in the open).
+#
+# Looking upwind from a place along the mean wind, an obstacle d m away whose
+# top (the higher of the terrain there and the buildings about it) stands H m
+# over the terrain under the place shelters the place by s = 1 - d / (REACH_H H),
+# so its wake reaches REACH_H heights downwind and weakens along it. Up to
+# the obstacle's top the wake is whole; over it, it fades out within another
+# H. At each height the place takes the obstacle whose wake there is the
+# strongest, m, and the factor is 1 + (PEAK - 1) m.
+#
+#   PEAK     2.5: behind a steep crest in the wind tunnel the turbulence
+#            intensity is two to three times the inflow's (Bolund's
+#            escarpment, measured, up to four), and in a building's wake it
+#            is raised throughout and peaks near and just over the roof (the
+#            review of AERMOD's building downwash, PMC6145471)
+#   REACH_H  20: a building's wake is still found 35 heights downwind (a 5%
+#            velocity deficit, an industrial complex in the wind tunnel),
+#            the excess turbulence fading sooner than the deficit;
+#            Australia's NASF Guideline B assesses a building for windshear
+#            and turbulence on a runway within a 1:35 plane of it; behind a
+#            steep step in the wind tunnel the turbulence holds about 10
+#            heights
+#
+# The upwind obstacles are looked for at distances growing by STRETCH from
+# NEAR_M to FAR_M, and by half a CELL_M at least, each the buildings about
+# the place looked at within SPREAD of its distance across the wind, and no
+# less than CELL_M across (world/solids.cul's `about`: the wake widens as it
+# goes, the step between looks is about as wide, and a corner of the grid
+# stands for the places CELL_M round it). A place's wake is reckoned at
+# HEIGHTS over its ground (between them, blended), at the corners of a grid
+# of CELL_M (between them, blended), and the last SLOTS corners reckoned are
+# kept: the aircraft asks about the cell it is in each step, and a corner is
+# reckoned only when it comes into a cell whose corner is not kept (going on
+# into the next cell shares two, going back to the last shares four). What
+# is kept follows from the place alone, so keeping it changes no answer.
+
+let PEAK = 2.5
+let REACH_H = 20.0
+let NEAR_M = 10.0
+let FAR_M = 9000.0
+let STRETCH = 1.15
+let SPREAD = 0.1
+let CELL_M = 100.0
+# the heights over a place's ground its wake is reckoned at (m); over the
+# last there is none
+let HEIGHTS = [0.0, 10.0, 20.0, 30.0, 60.0, 120.0, 240.0, 480.0, 960.0, 1920.0]
+let NH = HEIGHTS.size()
+# a corner kept: its ground and its wake at each of HEIGHTS
+let ROW = NH + 1
+let SLOTS = 8
+
+# the distances the upwind obstacles are looked for at
+let LOOKS = fn () {
+  let out = []
+  mut d = NEAR_M
+  while d <= FAR_M {
+    out.push(d)
+    d = Math.max(d * STRETCH, d + CELL_M / 2.0)
+  }
+  out
+}()
+
+class Lee {
+  # `terrain`, `buildings` as sim/env.cul's Env has them; (`to_x`, `to_y`)
+  # the way the mean wind blows to, a unit vector
+  new(@terrain, @buildings, @to_x, @to_y) {
+    # the corners kept: each slot's place on the grid, whether it holds one,
+    # and its ROW (the ground, then the wake at each of HEIGHTS); the slot
+    # the next corner reckoned takes, round them in turn
+    @ca = repeat(SLOTS, 0)
+    @cb = repeat(SLOTS, 0)
+    @held = repeat(SLOTS, false)
+    @rows = repeat(SLOTS * ROW, 0.0)
+    @turn = 0
+    # the cell asked about and its corners' slots (south-west, south-east,
+    # north-west, north-east)
+    @ci = 0
+    @cj = 0
+    @kept = false
+    @slot = [0, 0, 0, 0]
+  }
+
+  # The turbulence at (x, y, z) (z m above sea level) as a share of the open
+  # air's.
+  at(x, y, z) {
+    let fx = x / CELL_M
+    let fy = y / CELL_M
+    let i = to_long(Math.floor(fx))
+    let j = to_long(Math.floor(fy))
+    self.keep(i, j) if !@kept || i != @ci || j != @cj
+    let u = fx - to_float(i)
+    let v = fy - to_float(j)
+    let m = (self.wake(@slot[0], z) * (1.0 - u) + self.wake(@slot[1], z) * u) *
+      (1.0 - v) +
+      (self.wake(@slot[2], z) * (1.0 - u) + self.wake(@slot[3], z) * u) * v
+    1.0 + (PEAK - 1.0) * m
+  }
+
+  # the wake of the corner in slot k at z m above sea level
+  wake(k, z) {
+    let at = k * ROW
+    let h = z - @rows[at]
+    return @rows[at + 1] if h <= 0.0
+    for n in 1..NH {
+      if h < HEIGHTS[n] {
+        let t = (h - HEIGHTS[n - 1]) / (HEIGHTS[n] - HEIGHTS[n - 1])
+        return @rows[at + n] * (1.0 - t) + @rows[at + n + 1] * t
+      }
+    }
+    0.0
+  }
+
+  # the slots of the corners of cell (i, j): those kept found, the others
+  # reckoned into slots none of its corners hold
+  keep(i, j) {
+    for c in 0..4 {
+      @slot[c] = self.find(i + c % 2, j + c / 2)
+    }
+    for c in 0..4 {
+      continue if @slot[c] >= 0
+      while @slot.contains(@turn) {
+        @turn = (@turn + 1) % SLOTS
+      }
+      let k = @turn
+      @turn = (@turn + 1) % SLOTS
+      let a = i + c % 2
+      let b = j + c / 2
+      @ca[k] = a
+      @cb[k] = b
+      @held[k] = true
+      self.reckon(k, to_float(a) * CELL_M, to_float(b) * CELL_M)
+      @slot[c] = k
+    }
+    @ci = i
+    @cj = j
+    @kept = true
+  }
+
+  # the slot holding the corner (a, b) of the grid, or -1
+  find(a, b) {
+    for k in 0..SLOTS {
+      return k if @held[k] && @ca[k] == a && @cb[k] == b
+    }
+    -1
+  }
+
+  # the ground of the place (x, y) and its wake at each of HEIGHTS, into
+  # slot k
+  reckon(k, x, y) {
+    let at = k * ROW
+    let ground = @terrain.height(x, y)
+    @rows[at] = ground
+    for n in 0..NH {
+      @rows[at + 1 + n] = 0.0
+    }
+    for d in LOOKS {
+      let ox = x - @to_x * d
+      let oy = y - @to_y * d
+      let top = Math.max(
+        @terrain.height(ox, oy),
+        @buildings.about(ox, oy, Math.max(2.0 * SPREAD * d, CELL_M)),
+      )
+      let h = top - ground
+      continue if h * REACH_H <= d
+      let s = 1.0 - d / (REACH_H * h)
+      for n in 0..NH {
+        # whole to its top, out within its height over it
+        let w = s * Math.clamp(1.0 - (ground + HEIGHTS[n] - top) / h, 0.0, 1.0)
+        @rows[at + 1 + n] = Math.max(@rows[at + 1 + n], w)
+      }
+    }
+  }
+}
+
+export {PEAK, REACH_H, CELL_M, HEIGHTS, Lee}

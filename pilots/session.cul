@@ -1,0 +1,267 @@
+# One flight as a player flies it: from its start, by the hands or by the
+# bot, again from the start when asked. The screens
+# share it, the wireframe (dev/trainer/app.cul) and the game's.
+#
+#   let session = Session(
+#     flight.setup('JFK 31L', 'TEB 24', wind:, start: 'final'),
+#     |f, assists| pilotm.HandPilot(input, f.model.ac, assists:),
+#   )
+#   session.step()           # one model step, by whoever flies
+#   session.toggle_bot()     # 6: the bot takes over, or hands back
+#   session.reset()          # the same flight again from its start
+#   session.ended            # how it ended (sim/judge.cul's verdict), or nil
+#   session.debrief()        # the findings of the flight (sim/debrief.cul)
+#   session.judge            # what the Judge has seen (sim/judge.cul)
+#   session.track            # where it went, ten times a second (sim/track.cul)
+#   session.take_contacts()  # the contact sounds the steps since the last
+#                            # call made (sim/sound.cul), oldest first
+#   session.ears             # what the steps make heard (sim/sound.cul's Ears)
+#   session.take_callouts()  # the instructor's scenes the steps since the
+#                            # last call brought (pilots/callouts.cul)
+#   session.flare_cue        # the flare's cue shows (sim/landing_target.cul
+#                            # FlareCue: of the approach guide, which the
+#                            # screen shows while the player has it on)
+#
+# `hands_for(f, assists)` makes the hand pilot (`hands`) for the Flight `f`
+# with the assists the session holds (input/pilot.cul's HandPilot and
+# input/assists.cul: pilots/ reads no device and knows no assist but the
+# turbulence's factor). It has `fly(o, c)`. `set_assists(a)` switches them
+# in flight: the hands fly the next step with them, the turbulence takes
+# their factor, and a restart keeps them.
+#
+# A restart builds the Flight again from the same setup, so it flies in the
+# same wind: the turbulence is drawn from the setup's seed by the tick and
+# kept in the State (sim/wind.cul).
+#
+# The Judge (sim/judge.cul) sees every step, for the airport the flight is
+# for (any airport's runway, for one with no destination); once it gives a
+# verdict the flight is over (at rest on a
+# runway, at another airport or off the field, or wrecked), and a step
+# changes nothing until the next reset.
+#
+# The contact sounds are heard step by step, as a touchdown or a bounce
+# lasts a step, and taken a frame's at once; whoever flies (the hands or
+# the bot), as the aircraft makes them.
+
+import fdm from '../sim/fdm.cul'
+import judgem from '../sim/judge.cul'
+import debriefm from '../sim/debrief.cul'
+import trackm from '../sim/track.cul'
+import soundm from '../sim/sound.cul'
+import landing_target from '../sim/landing_target.cul'
+import calloutsm from './callouts.cul'
+import runways from '../world/runways.cul'
+import geo from '../world/geo.cul'
+import flight from './flight.cul'
+
+# Taken over on the roll, the bot rolls down the runway under the aircraft
+# only while it moves within this (deg) of the runway's way; across one,
+# it rolls on straight as off the runways
+let ROLL_ALONG_DEG = 30.0
+
+# The runway end the bot taking over on the roll rolls down: the one under
+# `o` (the Judge's) that it moves along, nil off the runways or across one
+fn roll_runway(judge, o) {
+  let under = judge.runway_under(o)
+  return nil if under == nil
+  Math.abs(geo.diff_deg(o.track, under.course)) <= ROLL_ALONG_DEG ? under : nil
+}
+
+class Session {
+  # `bot_first`: the bot flies from the start (and from every restart);
+  # `assists` the hands' (nil: hands_for's own), their `turbulence` the
+  # setup's factor
+  new(@setup, @hands_for, *, @bot_first = false, @assists = nil) {
+    @setup = {...@setup, turbulence: @assists.turbulence} if @assists != nil
+    @restarts = -1  # reset() below counts the start as the first
+    self.reset()
+  }
+
+  # The assists `a` from the next step on, and from every restart: the
+  # hands', and their factor on the turbulence
+  set_assists(a) {
+    @assists = a
+    @setup = {...@setup, turbulence: a.turbulence}
+    @flight.model.env.turbulence = a.turbulence
+    @hands.assists = a
+  }
+
+  # Back to the start
+  reset() {
+    @restarts += 1
+    @flight = flight.Flight(@setup, nil)
+    @hands = @hands_for(@flight, @assists)
+    @flight.pilot = @hands
+    @flight.place()
+    # every airport's ends, built or not: the world's ground reaches them
+    @judge = judgem.Judge(
+      runways.ENDS.values().collect(),
+      @flight.model.ac,
+      dest: @flight.destination?.airport,
+    )
+    @track = trackm.Track()
+    @ears = soundm.Ears()
+    @heard = []
+    @calls = calloutsm.Callouts()
+    @called = []
+    # cued where the bot begins its flare, down the arrival's path; none
+    # with no destination
+    let dest = @flight.destination
+    @cue = dest == nil
+      ? nil
+      : landing_target.FlareCue(landing_target.flare_s(
+        @flight.model.ac,
+        dest.path_deg,
+      ))
+    @bot = nil
+    self.toggle_bot() if @bot_first
+  }
+
+  # The bot takes over from the controls as they stand, or hands them back
+  # to a fresh hand pilot, which takes them from where they stand. In the
+  # air it flies to the arrival and lands; on the ground before the first
+  # touchdown (a start on the runway) it takes off; on the ground after one
+  # it rolls out to a stop on the runway under the aircraft, or straight on
+  # off them.
+  toggle_bot() {
+    let f = @flight
+    if @bot != nil {
+      @bot = nil
+      @hands = @hands_for(f, @assists)
+      f.pilot = @hands
+      return
+    }
+    if self.airborne {
+      @bot = f.bot()
+      @bot.start_air(f.o, f.c)
+    } else if @judge.touchdowns.empty() {
+      @bot = f.bot()
+    } else {
+      let rwy = roll_runway(@judge, f.o)
+      @bot = f.bot(arr: rwy)
+      @bot.start_roll(f.o, f.c, rwy == nil)
+    }
+    f.pilot = @bot
+  }
+
+  # One model step, by whoever flies, judged and kept; none once it has
+  # ended
+  step() {
+    return if @judge.result != nil
+    @flight.step()
+    let verdict = @judge.step(@flight.o, @flight.c, @bot != nil)
+    @track.step(@flight.o, @bot != nil)
+    let h = @ears.step(@flight.o, verdict)
+    @heard.push(h) if h != nil
+    @cue?.step(@flight.o)
+    let hands = @bot == nil
+    let scene = @calls.step(@flight.o, @judge.attempts.size(), hands)
+    @called.push(scene) if scene != nil
+    if verdict != nil {
+      # an end that is a fault (sim/judge.cul's cause) praises nothing
+      let good = verdict.cause != '' ? nil : self.debrief().good.map(|g| g.id)
+      let end = @calls.ended(verdict, good, hands)
+      @called.push(end) if end != nil
+    }
+  }
+
+  # whether the flare's cue shows, whoever flies (sim/landing_target.cul)
+  get flare_cue() {
+    @cue?.on ?? false
+  }
+
+  # The runway end the flight is for (world/runways.cul's RunwayEnd), nil
+  # for one with no destination
+  get destination() {
+    @flight.destination
+  }
+
+  # The instructor's scenes called since the last call, and none kept
+  take_callouts() {
+    return @called if @called.empty()
+    let c = @called
+    @called = []
+    c
+  }
+
+  # what the steps make heard (sim/sound.cul): the tyres' slide smoothed
+  get ears() {
+    @ears
+  }
+
+  # the gusts the destination's ATIS reports (sim/wind.cul)
+  get gust_factor_kt() {
+    @flight.model.env.wind.gust_factor_kt()
+  }
+
+  # The contact sounds heard since the last call, and none kept (a session
+  # whose sounds nobody takes keeps them: one a touchdown or a bump)
+  take_contacts() {
+    return @heard if @heard.empty()
+    let h = @heard
+    @heard = []
+    h
+  }
+
+  get ended() {
+    @judge.result
+  }
+
+  # what the Judge has seen (sim/judge.cul)
+  get judge() {
+    @judge
+  }
+
+  get track() {
+    @track
+  }
+
+  # What went well and what to fix, from what the Judge saw (sim/debrief.cul)
+  debrief() {
+    debriefm.landing(
+      @judge,
+      @flight.model.ac,
+      gust_spread_kt: @flight.model.env.wind.gust_spread_kt(),
+    )
+  }
+
+  # Off the ground and the water, as the Obs says (from the start on: the
+  # placing observes the aircraft placed)
+  get airborne() {
+    !fdm.supported(@flight.o)
+  }
+
+  get s() {
+    @flight.s
+  }
+
+  # How far the air over the layer the ground slows has gone since the
+  # flight began, (dx, dy) world metres east and north: its mean wind times
+  # the flight's time, so a rewind takes it back (the clouds stand in it:
+  # render/clouds.cul's drift)
+  get air_gone() {
+    let (wx, wy) = @flight.model.env.wind.mean(Math.inf)
+    let t = @flight.s.tick * fdm.DT
+    (wx * t, wy * t)
+  }
+
+  get c() {
+    @flight.c
+  }
+
+  get o() {
+    @flight.o
+  }
+
+  get model() {
+    @flight.model
+  }
+
+  # what a take-off from the flight's departure begins with (the flaps and
+  # the trim: pilots/place.cul takeoff_setting)
+  get takeoff_setting() {
+    @flight.takeoff_setting
+  }
+}
+
+export {Session, roll_runway, ROLL_ALONG_DEG}

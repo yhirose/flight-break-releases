@@ -1,0 +1,60 @@
+# Files named by the time they are kept: the game's screenshots (\) and the
+# dev tools' (dev/lib/stamp.cul), one way of naming for all. Draws nothing:
+# the tests read it.
+#
+#   let path = stamp_path(shots_dir(), '.png', prefix: 'flight-break-')
+#   view.screenshot(path)
+#
+# A second file in the same second gets -2, -3, ... before its suffix, so
+# that no file is written over.
+
+import app from '../world/app.cul'
+
+# "<dir>/<prefix><YYYYMMDD-HHMMSS><suffix>", the folder made, and a file
+# that is not there yet
+fn stamp_path(dir, suffix, *, prefix = '') {
+  let p = Time.now().parts()
+  FS.mkdir(dir)
+  let base = "{dir}/{prefix}{p.year}{p.month:02}{p.day:02}-{p.hour:02}{p.minute:02}{p.second:02}"
+  mut (path, n) = ("{base}{suffix}", 1)
+  while FS.exists(path) {
+    n += 1
+    path = "{base}-{n}{suffix}"
+  }
+  path
+}
+
+# A file kept in `dir` as stamp_path names it, written by `write(path)`:
+# its path once it is there, else nil (the folder not made, the write
+# thrown or done without a file), never thrown, so a picture not kept is
+# told rather than ending the flight
+fn keep(dir, suffix, write, *, prefix = '') {
+  try {
+    let path = stamp_path(dir, suffix, prefix:)
+    write(path)
+    FS.is_file(path) ? path : nil
+  } catch e {
+    # the cause kept where the player's controls' warnings go (ui/play.cul)
+    IO.eprintln("screenshot: {e}")
+    nil
+  }
+}
+
+# Where the player's screenshots go: their own data's place, beside their
+# controls (input/bindings.cul's user_dir)
+fn shots_dir() {
+  app.data('screenshots')
+}
+
+# `dir` as the player is told it: their home's part as ~, where there is one
+# (a relative folder, the dev's build/screenshots, as it is)
+fn shown(dir, home = Sys.env('HOME', '')) {
+  cond {
+    home == '' => dir,
+    dir == home => '~',
+    dir.starts_with(home + FS.sep()) => '~' + dir.strip_prefix(home),
+    _ => dir,
+  }
+}
+
+export {stamp_path, keep, shots_dir, shown}

@@ -1,0 +1,115 @@
+# The time a frame spends making the scenery (where the
+# screen is most wrong is made first, then what only makes things finer;
+# BUDGET_MS a frame). Each part (the terrain, the ground beyond the area,
+# the runways' grids, the buildings) first chooses what the eye calls for,
+# every frame and whatever it takes; then they share one deadline BUDGET_MS
+# from there to make it, each stepping its own making until the clock
+# reaches it.
+#
+# The parts make in the order of how wrong the screen is where each most
+# wants to make (`wrong`, a rank: HOLE, WRONG, ASIDE, FINER), the same order
+# render/patches.cul makes in within a part: a hole in the ground, under a
+# runway, in the city where its boxes are made ahead, first; then a stand-in in view (the city's boxes by the
+# eye where it wants their outlines), then one out of view; last what only
+# makes the screen finer (a grid made again as the eye moves, a tile of
+# terrain at another detail). So the time a part with nothing so wrong takes
+# is not taken from one that has: on a machine whose grids and terrain spend
+# a frame's time whenever they make first, the city's outlines by the eye
+# still come. Among the parts of one rank, the part that makes first
+# turns each frame, so one with work always waiting (a patch of Midtown is a
+# fifth of a second) does not keep the others from theirs; what one leaves of
+# the time, the next spends.
+#
+#   let making = Budget([('terrain', terrain), ('grids', grids)])
+#   making.update(eye, fwd: fwd)    # every frame: {choose, terrain, grids} ms
+#   making.update(eye, all: true)   # everything called for (a shot)
+#   making.warp()                   # a jump: what is chosen next is as from nothing
+#
+# A part is anything with choose(eye, fwd), wrong(), make(until) and warp(),
+# `until` a Time.monotonic() deadline in seconds (Math.inf: make all that is
+# called for). warp() forgets all a part holds of where the eye came from (a
+# hold that keeps a choice while the eye moves a little: a level, a widening,
+# a grid's eye), so that a fixed view's picture is its own, whatever was drawn
+# before it. A step is begun only before the deadline, and a part is
+# asked to make only before it, so the making goes over BUDGET_MS by one step
+# at most: what a part does in make() besides its steps (looking over what it
+# misses, putting on screen what it made) would otherwise be spent past the
+# deadline in every frame that used it up. A part may make without a
+# limit whatever it is given (the terrain does after a warp, as a start does):
+# the parts after it then are not asked that frame.
+
+import profile from './profile.cul'
+
+# milliseconds a frame spent making the scenery: the machine's
+# (render/profile.cul; 3 on the Mac and the PC)
+let BUDGET_MS = profile.MAKING_MS
+
+# How wrong the screen is where a part most wants to make (a part's wrong()),
+# the least made first: ground nothing on screen covers, wrong without
+# measure; a stand-in on screen in place of what is wanted (or a hole its
+# part weighs against them), in the eye's view; the same out of it; what only
+# makes the screen finer, or nothing to make.
+let HOLE = 0
+let WRONG = 1
+let ASIDE = 2
+let FINER = 3
+let RANKS = [HOLE, WRONG, ASIDE, FINER]
+
+class Budget {
+  # `parts`: [(name, part)]
+  new(@parts) {
+    @turn = 0
+  }
+
+  # Choose with every part for the eye at world `eye` (x, y, z) looking
+  # along `fwd` (a world unit vector; nil: no way in particular, as for a
+  # shot, which makes all), then make until one deadline BUDGET_MS on
+  # (`all`: until each has made all it calls for); returns the milliseconds
+  # the choosing took (`choose`) and each part's making, by name.
+  update(eye, *, fwd = nil, all = false) {
+    let t0 = Time.monotonic()
+    for (_, part) in @parts {
+      part.choose(eye, fwd)
+    }
+    mut t = Time.monotonic()
+    let took = {choose: (t - t0) * 1000.0}
+    let until = all ? Math.inf : t + BUDGET_MS / 1000.0
+    let ranked = @parts.map(fn ((name, part)) {
+      let rank = part.wrong()
+      throw "{name} is wrong as {rank}, not one of {RANKS}" unless RANKS.contains(rank)
+      (rank, name, part)
+    })
+    let order = RANKS.flat_map(|r| turned(
+      ranked.filter(|(rank, _, _)| rank == r),
+      @turn,
+    ))
+    for (_, name, part) in order {
+      if t >= until {
+        took[name] = 0.0
+        continue
+      }
+      part.make(until)
+      let now = Time.monotonic()
+      took[name] = (now - t) * 1000.0
+      t = now
+    }
+    @turn += 1
+    took
+  }
+
+  # Forget where the eye came from: every part's holds, and whose turn it is.
+  warp() {
+    for (_, part) in @parts {
+      part.warp()
+    }
+    @turn = 0
+  }
+}
+
+# `xs` starting `k` places on, and round again
+fn turned(xs, k) {
+  let n = xs.size()
+  n == 0 ? xs : iota(n).map(|i| xs[(k + i) % n])
+}
+
+export {Budget, BUDGET_MS, HOLE, WRONG, ASIDE, FINER}

@@ -1,0 +1,157 @@
+# The times of day a flight may have, and the light,
+# the sky and the haze each takes from where the sun is.
+#
+# The four times are four clock times of one day in New York, late
+# September, so the sun of each is where the day's own path puts it
+# (world/sun.cul, NOAA's calculation, seen from the plane's origin):
+#   name    the time's name, as the flight's settings show it
+#   at      the local clock time, hours and minutes
+#   weight  how often a flight of time 'random' draws it
+#   drawn   whether the scenery draws it yet: the flight's settings offer
+#           only these, and 'random' draws among them
+#   overlay how what is drawn over the view in flight (the HUD, the map, the
+#           text and the turquoise under them; render/hud.cul's FramePen)
+#           is drawn: `ink` what their colours are multiplied by, more than
+#           0 and at most 1.0, which leaves them as they are; `ground` what
+#           the turquoise grounds' colour and opacity are multiplied by
+#           besides, so that they are darker and seen through. Dimmer when
+#           the scenery is dark, as a real panel's lights are turned down at
+#           night, so the eye stays with the scenery's light, not the HUD's,
+#           and the city's lights show through the plates; still bright
+#           enough that the values read over the night's scenery; and
+#           `map` the share of the map's night colours its colours take, 0
+#           (the day's) to 1 (the night's: render/art/map.toml's [night]),
+#           a share of their light (render/palette.cul's mix), so that
+#           about 0.8 looks halfway to the eye.
+#           The map is not dimmed by `ink`: its night colours are its dark
+#           times' own (render/map.cul)
+#          
+# A time whose sun gives no light (under the sunset row of [[light]] below)
+# has its lights on, the street lamps and the lit windows
+# (render/art/lights.toml, render/daytime.cul's `lamps`).
+date = [2026, 9, 28]
+# Eastern Daylight Time
+utc_offset_h = -4.0
+
+[[time]]
+name = 'day'
+at = [13, 40]
+weight = 6
+drawn = true
+overlay = {ink = 1.0, ground = 1.0, map = 0.0}
+
+[[time]]
+name = 'evening'
+at = [17, 55]
+weight = 2
+drawn = true
+overlay = {ink = 1.0, ground = 1.0, map = 0.0}
+
+[[time]]
+name = 'twilight'
+at = [19, 0]
+weight = 1
+drawn = true
+overlay = {ink = 0.75, ground = 0.8, map = 0.8}
+
+[[time]]
+name = 'night'
+at = [21, 0]
+weight = 1
+drawn = true
+overlay = {ink = 0.6, ground = 0.6, map = 1.0}
+
+# The light the scenery's faces are baked with (render/facade.cul's Light),
+# by the sun's elevation in degrees, rising; a sun between two rows takes
+# the light a share of the way between them, one past the ends the end's.
+# `sun` is the sun's light and `sky` the sky's (what lights a face in shade),
+# each a colour (hex, its hue) and a strength: what a face's colour is
+# multiplied by, so 'ffffff' at 1.0 leaves the palette's colour as it is, as
+# the day's does. The lower the sun the warmer and weaker; once it is under
+# the horizon only the sky's light is left: blue-violet at twilight, and in
+# the dark of the night a deep navy, clearly darker than twilight so that the
+# lights stand out, never a colourless black.
+# A row where the sun gives no light (from sunset down) has `shine` too: the
+# share of their light what gives off light is drawn at (render/facade.cul's
+# Light), all of it in the dark of the night and less while the sky is still
+# light, as the eye, used to the sky, sees the city's lights fainter at
+# twilight: its lit windows, street lamps and every other light the same.
+[[light]]
+elevation = -18.0
+sun = {colour = '000000', strength = 0.0}
+sky = {colour = '6874d4', strength = 0.28}
+shine = 1.0
+
+[[light]]
+elevation = -4.0
+sun = {colour = '000000', strength = 0.0}
+sky = {colour = '9a98c8', strength = 0.62}
+shine = 0.5
+
+# sunset: the sun's upper limb on the horizon, refraction taken in (NOAA's
+# sunrise and sunset). Under it the sun gives no light.
+[[light]]
+elevation = -0.833
+sun = {colour = '000000', strength = 0.0}
+sky = {colour = 'acaacd', strength = 0.76}
+shine = 0.45
+
+[[light]]
+elevation = 0.0
+sun = {colour = 'ff9a62', strength = 0.72}
+sky = {colour = 'b2aed0', strength = 0.8}
+
+[[light]]
+elevation = 7.0
+sun = {colour = 'ffaa66', strength = 1.0}
+sky = {colour = 'd8c8d8', strength = 0.9}
+
+[[light]]
+elevation = 18.0
+sun = {colour = 'ffeedd', strength = 1.0}
+sky = {colour = 'eef0fa', strength = 1.0}
+
+[[light]]
+elevation = 30.0
+sun = {colour = 'ffffff', strength = 1.0}
+sky = {colour = 'ffffff', strength = 1.0}
+
+# The sky's dome and the haze (render/sky.cul), by the sun's elevation as the
+# light is: the sky's colour at the horizon, 12 degrees up and from 35
+# degrees to the zenith (palette indices or mixes, render/palette.cul's
+# colour, a mix with `light` that share of its light: render/daytime.cul's
+# stop_colour), the haze taking the horizon's; and on the sun's side the glow of
+# its horizon: its colour, how much of the way to it the sky goes at the
+# horizon under the sun (`t`), how fast that falls off round the horizon
+# away from the sun (`power`: the share is ((1 + cos) / 2) to it of the angle
+# from the sun's azimuth) and up the sky (`height`: degrees over which it
+# falls by e). A `t` of 0 is no glow, as the day has.
+[[sky]]
+elevation = -18.0
+stops = [{mix = [0, 4], t = 0.3, light = 0.15}, {mix = [0, 7], t = 0.3, light = 0.1}, {mix = [0, 7], t = 0.4, light = 0.05}]
+glow = {colour = 4, t = 0.0, power = 2.0, height = 6.0}
+
+[[sky]]
+elevation = -4.0
+stops = [{mix = [5, 21], t = 0.3}, {mix = [8, 3], t = 0.4}, {mix = [7, 1], t = 0.5}]
+glow = {colour = 23, t = 0.75, power = 3.0, height = 5.0}
+
+[[sky]]
+elevation = 0.0
+stops = [{mix = [6, 21], t = 0.25}, {mix = [12, 5], t = 0.45}, {mix = [11, 3], t = 0.35}]
+glow = {colour = 25, t = 0.85, power = 2.5, height = 7.0}
+
+[[sky]]
+elevation = 7.0
+stops = [{mix = [13, 25], t = 0.45}, {mix = [12, 21], t = 0.25}, {mix = [11, 7], t = 0.15}]
+glow = {colour = 25, t = 0.8, power = 1.5, height = 14.0}
+
+[[sky]]
+elevation = 18.0
+stops = [13, 12, 11]
+glow = {colour = 26, t = 0.25, power = 2.0, height = 10.0}
+
+[[sky]]
+elevation = 30.0
+stops = [13, 12, 11]
+glow = {colour = 26, t = 0.0, power = 2.0, height = 10.0}

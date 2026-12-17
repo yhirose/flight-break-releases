@@ -1,0 +1,163 @@
+# render/art/ground.toml, read once: what tools/ground.cul paints into the
+# ground images, and what tools/ground_check.cul and the tests expect of it.
+# Makes values only: nothing here draws.
+
+import data from '../world/data.cul'
+import palette from './palette.cul'
+
+let ART = TOML.parse(Dir.embedded('art').read('ground.toml'))
+
+# A colour of ground.toml as (r, g, b): a role's name, a palette index or a
+# mix of two.
+fn colour(spec) {
+  palette.colour(spec is String ? ART.role[spec] : spec)
+}
+
+# The shades of material `name`: its base shaded toward its macro colour up to
+# the macro amount, in shade.steps steps (steps + 1 colours), mixed as the
+# palette's shades are.
+fn shades(name) {
+  let m = ART.material[name]
+  let steps = ART.shade.steps
+  let (base, toward) = (colour(m.base), colour(m.macro.colour))
+  range(steps + 1)
+    .map(|s| palette.mix(
+      base,
+      toward,
+      to_float(s) / to_float(steps) * m.macro.amount,
+    ))
+    .collect()
+}
+
+# Every colour material `name` paints: its shades, its clumps', its grain's.
+fn colours(name) {
+  let m = ART.material[name]
+  shades(name) +
+    m.clumps.flat_map(|c| c.colours.map(colour)) +
+    [colour(m.grain.colour)]
+}
+
+# The colours of the water ([water]): one step darker, the water itself, one
+# step lighter. The darker step is the lighter one mirrored about the water,
+# byte by byte.
+fn water() {
+  let w = colour('water')
+  let s = ART.water.step
+  let light = palette.mix(w, palette.colour(s.toward), s.t)
+  let dark = (2 * w[0] - light[0], 2 * w[1] - light[1], 2 * w[2] - light[2])
+  [dark, w, light]
+}
+
+# Every colour of the art that tools/ground.cul paints but the water's: the
+# roles but the water, every material's, the roofs', the street trees'. The
+# checks tell the water and the roads by their colours, so a source of colour
+# added to the art goes here.
+fn painted() {
+  ART.role.keys().filter(|r| r != 'water').map(colour) +
+    ART.material.keys().flat_map(colours) +
+    ART
+      .houses
+      .kind
+      .keys()
+      .flat_map(|c| ART.houses.kind[c].colours.map(colour)) +
+    ART.street_trees.colours.map(colour)
+}
+
+# How a road looks, the one account the ground's images
+# (tools/ground.cul) and a bridge's deck (render/landmark.cul) both read: the
+# role a road's carriageway of rank `class` (world/data.cul's roads: 1
+# highway, 2 major road, 3 street, 4 ramp, 5 track) and `surface`
+# (data.ROAD_SURFACES) is painted in. A track not paved shows its surface; a
+# paved road the ground under paints rock (`on_rock`) is the road on rock's,
+# darker than the stone; a highway and its ramps (which join only highways)
+# are the highway's grey; the rest the street's. ROAD_ROLES is every role it
+# gives.
+let ROAD_ROLES = [
+  'highway',
+  'street',
+  'road_on_rock',
+  'track_dirt',
+  'track_gravel',
+  'track_grass',
+]
+
+fn road_role(class, surface, *, on_rock = false) {
+  return "track_{surface}" if class == data.ROAD_TRACK && surface != 'paved'
+  return 'road_on_rock' if on_rock
+  return 'highway' if class == data.ROAD_HIGHWAY || class == data.ROAD_RAMP
+  'street'
+}
+
+# The lane markings of a road (ground.toml's [marks]),
+# how a road looks as road_role is: [{line, offset}], `line` a name of
+# [marks.line], `offset` metres to the left of the direction its points run.
+# `road` has roads.bin's class, surface, tunnel, oneway (0 both ways, 1
+# along its points, -1 against them), lanes (marked; 0 none) and width (the
+# carriageway). A track not paved and a tunnel have none. The lanes lie side
+# by side about the middle, each the class's lane width or the carriageway's
+# share: going one way, `lane` between them; both ways, `centre` at the
+# middle and half the lanes each side (a road of one lane both ways has
+# none), `lane` between those of a side. A highway and a ramp have an `edge`
+# on the right of each way, and going one way a `median` on its left.
+fn road_marks(road) {
+  return [] if road.tunnel
+  lane_marks(
+    road_role(road['class'], road.surface),
+    road.oneway,
+    road.lanes,
+    road.width,
+  )
+}
+
+# The width of each of `lanes` lanes side by side across a carriageway `width`
+# metres wide, of road role `role` (one of ground.toml's [marks] lane): the
+# role's lane width, the carriageway's share when that is less. The lanes lie
+# about its middle, a carriageway wider than them keeping the rest at its
+# sides: the lines painted between them (lane_marks) and the cars along them
+# (render/car_lights.cul lanes) both measure them so.
+fn lane_width(role, lanes, width) {
+  Math.min(ART.marks.lane[role], width / to_float(lanes))
+}
+
+# The lane markings (road_marks's) of a carriageway `width` metres wide with
+# `lanes` marked lanes, of road role `role`, going `oneway` (0 both ways, 1
+# along its middle line, -1 against it): a road's on the ground, a roadway's
+# on a bridge's deck (render/bridges.cul).
+fn lane_marks(role, oneway, lanes, width) {
+  return [] if lanes < 1 || !ART.marks.lane.has(role)
+  let fast = role == 'highway'
+  let out = []
+  let put = |line, offset| out.push({line, offset})
+  if oneway != 0 {
+    let w = lane_width(role, lanes, width)
+    let half = w * to_float(lanes) / 2.0
+    for i in 1..lanes {
+      put('lane', -half + w * to_float(i))
+    }
+    if fast {
+      # the right of the way it goes: below the offsets along its line
+      let right = -half * to_float(oneway)
+      put('edge', right)
+      put('median', -right)
+    }
+    return out
+  }
+  let k = lanes / 2
+  return [] if k < 1
+  let w = lane_width(role, 2 * k, width)
+  put('centre', 0.0)
+  for side in [-1.0, 1.0] {
+    for j in 1..k {
+      put('lane', side * w * to_float(j))
+    }
+    put('edge', side * w * to_float(k)) if fast
+  }
+  out
+}
+
+# A colour (r, g, b) as 0xRRGGBB, as the images' pixels are compared.
+fn hex((r, g, b)) {
+  r * 65536 + g * 256 + b
+}
+
+export {ART, colour, shades, colours, water, painted, hex, ROAD_ROLES, road_role, road_marks, lane_width, lane_marks}

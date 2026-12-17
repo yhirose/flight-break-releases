@@ -1,0 +1,50 @@
+# A state's attitude (its quaternion qw, qx, qy, qz) turning vectors between
+# the body's axes and the world's: what the flight model's trim
+# (sim/trim.cul) and the pilot's eye on screen (render/space.cul) both take,
+# a module of its own so that the screen follows the rotation, not the flight
+# model.
+
+import units from './units.cul'
+
+# vector (x, y, z) of the body's axes in the world's
+fn rotate(s, x, y, z) {
+  let (qw, qx, qy, qz) = (s.qw, s.qx, s.qy, s.qz)
+  (
+    (1.0 - 2.0 * (qy * qy + qz * qz)) * x +
+      2.0 * (qx * qy - qw * qz) * y +
+      2.0 * (qx * qz + qw * qy) * z,
+    2.0 * (qx * qy + qw * qz) * x +
+      (1.0 - 2.0 * (qx * qx + qz * qz)) * y +
+      2.0 * (qy * qz - qw * qx) * z,
+    2.0 * (qx * qz - qw * qy) * x +
+      2.0 * (qy * qz + qw * qx) * y +
+      (1.0 - 2.0 * (qx * qx + qy * qy)) * z,
+  )
+}
+
+# vector (x, y, z) of the world's axes in the body's
+fn unrotate(s, x, y, z) {
+  let (qw, qx, qy, qz) = (s.qw, s.qx, s.qy, s.qz)
+  (
+    (1.0 - 2.0 * (qy * qy + qz * qz)) * x +
+      2.0 * (qx * qy + qw * qz) * y +
+      2.0 * (qx * qz - qw * qy) * z,
+    2.0 * (qx * qy - qw * qz) * x +
+      (1.0 - 2.0 * (qx * qx + qz * qz)) * y +
+      2.0 * (qy * qz + qw * qx) * z,
+    2.0 * (qx * qz + qw * qy) * x +
+      2.0 * (qy * qz - qw * qx) * y +
+      (1.0 - 2.0 * (qx * qx + qy * qy)) * z,
+  )
+}
+
+# the heading of the body's nose, grid degrees clockwise from grid north
+# (-180 to 180): its x axis turned into the world, seen from above
+fn heading(s) {
+  let (qw, qx, qy, qz) = (s.qw, s.qx, s.qy, s.qz)
+  let r11 = 1.0 - 2.0 * (qy * qy + qz * qz)
+  let r21 = 2.0 * (qx * qy + qw * qz)
+  Math.atan2(r11, r21) / units.D2R
+}
+
+export {rotate, unrotate, heading}

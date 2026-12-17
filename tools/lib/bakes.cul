@@ -1,0 +1,766 @@
+# What each bake of an asset was made of, and whether it still is.
+# A tool is run under culebra's
+# --record-io, which names every module it loaded and every file it read,
+# looked at or wrote; tools/bakes/<tool>.toml keeps that run's ledger:
+#   code     each module the tool reaches, by the hash of the part of its parse
+#            the tool reaches (tests/lib/reach.cul: a comment, a blank line, a
+#            definition it does not use or what only a built game runs moves
+#            nothing)
+#   inputs   each file of the checkout it read or looked at and did not write,
+#            by git's hash of its bytes, a TOML file by its values (its
+#            comments and layout move nothing; a directory by its listing, a
+#            path that was not there as absent); one it found in a folder it
+#            listed and did not read as 'file', whatever is in it (a folder's
+#            README.md beside the files a tool lists and reads: ledgers.cul's
+#            only_seen; a file a child process reads, which --record-io does
+#            not see, is kept by its bytes only when the tool looks at it)
+#   cache    the same of the downloads under common.CACHE, checked with
+#            --deep only: they are large, and their version is in the notes
+#   outputs  each file of the checkout it wrote, by the same hash
+#   rewrites the outputs it read before writing them (footings sets the ground
+#            in the buildings' files that buildings and overture make)
+#   machine  the machine it ran on, as `uname -sm` says it (every machine
+#            bakes the same bytes)
+# A file the tool wrote is its output, whatever it also read of it, and a
+# folder it wrote into is its outputs': tests/lib/ledgers.cul's looked_at is
+# the one place that says which paths are inputs. Paths outside the checkout
+# and the cache (a temporary file, a device), and the store below, are not
+# kept. A directory is kept by its listing of the names that count
+# (source_key's `counted`), one level: a file a tool finds below a folder it
+# walks is an input when it reads it, but one added there it does not read is
+# not seen.
+#
+# A ledger is stale when it or its tool is gone, a module's reached code or an
+# input differs,
+# or an output is not as it left it (made elsewhere, or by hand). A file some
+# tool rewrites is as a rewriting tool left it, and only those answer for it:
+# what the first tool wrote is the rewriting tool's input, and the file is not
+# that tool's as it is when the first runs alone.
+# Nothing lists the tools or their order: a tool baked through here has a
+# ledger, and its inputs say what it follows (tests/lib/ledgers.cul graph: a
+# tool the rewriting one follows goes before it, reading the file as its
+# first writer left it, and the rewrite leaves it as it was).
+#
+# The bakes whose outputs git does not keep (the ground images, the boxes
+# afar: each checkout makes its own) keep their ledger in the checkout too,
+# in tools/bakes/here/ (which git ignores), and in a store every worktree of
+# the machine shares, the outputs with it: STORE/<tool>/<id>/ holds them at
+# their paths in the checkout, STORE/<tool>/<id>.toml the ledger, <id> the
+# hash of what the ledger says the bake read (id_of). A checkout whose ledger
+# is stale takes the outputs of a stored ledger its code, inputs and
+# arguments match (in_store, fetch), as ccache's manifests find a result by
+# the headers its compile read; with none, it bakes them, and the bake is
+# stored (put). Of the folders such outputs lie in, a copy, a bake or an
+# update leaves what the ledgers here name and nothing else (sweep): a file
+# there no ledger names (a bake cut short left it, or a file browser) goes
+# before anything is judged stale, and --stale names it. Git keeps a mark of each such tool
+# (mark_of), so that a checkout with none of its bakes knows of it. T1 checks the ledgers in git
+# only: the others are each checkout's, and CI has none.
+
+import order from '../../tests/lib/order.cul'
+import pure from '../../tests/lib/ledgers.cul'
+import shake from '../../tests/lib/reach.cul'
+import common from './common.cul'
+import sk from './source_key.cul'
+
+let ROOT = common.ROOT
+let DIR = "{ROOT}/tools/bakes"
+let HERE = "{DIR}/here"
+# what bake writes in git for a tool whose bakes git does not keep (mark_of)
+let MARK = "# tools/<this name>.cul bakes what git does not keep: its ledger is each\n# checkout's, in tools/bakes/here/, and its bakes are in the store of bakes\n# (tools/lib/bakes.cul).\n"
+let CACHE = common.real(common.CACHE)
+let STORE = common.STORE
+# a stored bake unused this long goes, and past KEEP_SETS of a tool, the
+# least recently used (a set of the ground images is some 700 MB): twelve
+# where checkouts share the store, fewer by FLIGHT_STORE_SETS where one
+# checkout alone uses it (a CI's cache keeps the store whole, so 1); never
+# fewer than the one just stored
+let KEEP_DAYS = 3
+let KEEP_SETS = Math.max(1, to_long(Sys.env('FLIGHT_STORE_SETS').presence() ?? '12'))
+# The ledger's name for `tool` (tools/<name>.cul, or that name alone).
+fn name_of(tool) {
+  FS.stem(tool)
+}
+
+fn program_of(name) {
+  "tools/{name}.cul"
+}
+
+# Where the ledger of the bake of tool `name` this checkout holds is, when
+# git does not keep its outputs.
+fn here_path(name) {
+  "{HERE}/{name}.toml"
+}
+
+# Where tool `name`'s ledger is: in git, or here when the checkout has one of
+# its own (a bake git does not keep).
+fn ledger_path(name) {
+  let here = here_path(name)
+  FS.is_file(here) ? here : "{DIR}/{name}.toml"
+}
+
+# Takes away the bake of tool `name` this checkout holds: its ledger first
+# (outputs cut short have none), then its outputs, those its ledger names, or
+# with none (a bake cut short), those the one stored last does.
+fn drop_here(name) {
+  let l = ledger_of(name)
+  let here = here_path(name)
+  FS.remove(here) if FS.is_file(here)
+  for p in l?.outputs?.keys() ?? [] {
+    FS.remove("{ROOT}/{p}") if FS.is_file("{ROOT}/{p}")
+  }
+}
+
+# In git, the mark of a tool whose bakes git does not keep (bake writes it).
+fn mark_of(name) {
+  "{DIR}/{name}.here"
+}
+
+# This machine, as `uname -sm` says it.
+fn machine() {
+  Proc.run(['uname', '-sm'], check: true).stdout.trim()
+}
+
+fn store_of(name) {
+  "{STORE}/{name}"
+}
+
+# `path` (absolute) relative to `base`, or nil when it is not below it.
+fn below(path, base) {
+  path.starts_with("{base}/") ? path.strip_prefix("{base}/") : nil
+}
+
+# git's hashes of `paths` (absolute files), in their order: of the bytes git
+# keeps (a text file checked out with CRLF hashes as its LF).
+fn blobs(paths) {
+  return [] if paths.empty()
+  let r = Proc.run(
+    ['git', '-C', ROOT, 'hash-object', '--stdin-paths'],
+    input: paths.join("\n") + "\n",
+  )
+  throw "git hash-object: {r.stderr}" unless r.ok
+  r.stdout.trim().lines()
+}
+
+# What each of `paths` (absolute) is now: a TOML file's values, another
+# file's hash, a directory's listing, or absent.
+fn states(paths) {
+  let files = paths.filter(|p| FS.is_file(p) && !p.ends_with('.toml'))
+  let hashes = blobs(files)
+  let of = {}
+  for (i, f) in files.enumerate() {
+    of[f] = hashes[i]
+  }
+  paths.map(fn (p) {
+    return of[p] if of.has(p)
+    return pure.toml_state(FS.read(p)) if FS.is_file(p)
+    return "dir {sk.sha(FS.list_dir(p).filter(sk.counted).sorted().join("\n"))}" if FS.is_dir(p)
+    'absent'
+  })
+}
+
+# {relative path: state} of `paths` (absolute) below `base`; those of them
+# in `seen_only` (a set) kept by what they are, not their content
+# (ledgers.cul's seen).
+fn table(paths, base, seen_only = Set.new()) {
+  let kept = paths.filter(|p| below(p, base) != nil).sorted()
+  let now = states(kept)
+  let out = {}
+  for (i, p) in kept.enumerate() {
+    out[below(p, base)] = seen_only.contains(p) ? pure.seen(now[i]) : now[i]
+  }
+  out
+}
+
+# {module: hash} of what `program` reaches of each module it imports.
+fn code_of(program) {
+  let reached = shake.reach(sk.closure([program]), sk.parses([program]))
+  let out = {}
+  for m in reached.keys().sorted() {
+    out[m] = sk.sha(reached[m])
+  }
+  out
+}
+
+# Whether git keeps the outputs `paths` (relative to the checkout): true when
+# it keeps them all, false when it ignores them all.
+fn in_git(paths) {
+  return true if paths.empty()
+  let r = Proc.run(
+    ['git', '-C', ROOT, 'check-ignore', '--no-index', '--stdin'],
+    input: paths.join("\n") + "\n",
+  )
+  # 1: none is ignored
+  throw "git check-ignore: {r.stderr}" unless r.ok || r.code == 1
+  let ignored = r.stdout.trim().lines().filter(|l| !l.empty()).size()
+  return true if ignored == 0
+  return false if ignored == paths.size()
+  throw "git keeps some of the outputs and ignores the rest ({ignored} of {paths.size()}): a bake's outputs are kept one way"
+}
+
+# Which of `dirs` (relative to ROOT) git ignores whole, as a Set.
+fn ignored_dirs(dirs) {
+  return Set() if dirs.empty()
+  let r = Proc.run(
+    ['git', '-C', ROOT, 'check-ignore', '--no-index', '--stdin'],
+    input: dirs.map(|d| "{d}/").join("\n") + "\n",
+  )
+  # 1: none is ignored
+  throw "git check-ignore: {r.stderr}" unless r.ok || r.code == 1
+  r
+    .stdout
+    .trim()
+    .lines()
+    .filter(|l| !l.empty())
+    .map(|l| l.strip_suffix('/'))
+    .to_set()
+}
+
+# The files in the folders ledger `l`'s outputs lie in that git ignores which
+# no ledger here names, relative to ROOT, sorted: what a copy from the store
+# or a bake left beside the outputs. A ledger here names what is there only
+# while nothing else is: a bake cut short leaves none, and what goes then is
+# what the store's last ledger names, not what the bake wrote.
+fn strays(l) {
+  let dirs = l.outputs.keys().map(|p| FS.dirname(p)).to_set().to_array()
+  let ignored = ignored_dirs(dirs).to_array().sorted()
+  return [] if ignored.empty()
+  let named = l.outputs.keys().to_set()
+  for n in ledgers_in(HERE) {
+    for p in TOML.parse(FS.read(here_path(n))).outputs.keys() {
+      named.add(p)
+    }
+  }
+  ignored.flat_map(|d| {
+    let at = "{ROOT}/{d}"
+    FS.is_dir(at)
+      ? FS
+        .list_dir(at)
+        .map(|f| "{d}/{f}")
+        .filter(|p| !named.contains(p) && FS.is_file("{ROOT}/{p}"))
+        .sorted()
+      : []
+  })
+}
+
+# Takes away strays(l), and says which they were: the checkout then holds of
+# those folders what its ledgers name, and nothing else.
+fn sweep(l) {
+  let gone = strays(l)
+  for p in gone {
+    FS.remove("{ROOT}/{p}")
+  }
+  gone
+}
+
+# The ledger of a run of tool `name` with `args`, from its record (the
+# object --record-io wrote).
+fn ledger(name, args, record) {
+  let read = record.read.to_set()
+  let looked = pure.looked_at(record, STORE)
+  let seen_only = pure.only_seen(record, STORE).to_set()
+  {
+    tool: program_of(name),
+    args: args,
+    culebra: Proc.run([Sys.executable, '--version'], check: true).stdout.trim(),
+    machine: machine(),
+    code: code_of(program_of(name)),
+    inputs: table(looked, ROOT, seen_only),
+    cache: table(looked, CACHE, seen_only),
+    outputs: table(record.wrote.filter(|p| FS.is_file(p)), ROOT),
+    rewrites: record
+      .wrote
+      .filter(|p| read.contains(p) && FS.is_file(p))
+      .map(|p| below(p, ROOT))
+      .filter(|p| p != nil)
+      .sorted(),
+  }
+}
+
+# A hash of what ledger `l` says its bake was made of (not what it made): the
+# same for every bake of the same code and inputs.
+fn id_of(l) {
+  let rows = |t| t.keys().sorted().map(|k| "{k} {t[k]}").join("\n")
+  sk.key({
+    tool: l.tool,
+    args: JSON.stringify(l.args),
+    code: sk.sha(rows(l.code)),
+    inputs: sk.sha(rows(l.inputs)),
+    cache: sk.sha(rows(l.cache)),
+  })
+}
+
+# Runs tool `name` with `args` (culebra --jit, its output passed through) and
+# writes its ledger, in git or here as git keeps its outputs or not, and the
+# latter stored too: the tool's exit code (no ledger unless it is 0).
+# `fresh` tells the tool (FLIGHT_BAKE_FRESH=1) to make everything from its
+# inputs, using no cache of its own (tools/ground.cul's bases).
+fn bake(name, args, *, fresh = false) {
+  let program = program_of(name)
+  throw "no tool {program}" unless FS.is_file("{ROOT}/{program}")
+  let tmp = FS.mkdtemp('bake')
+  defer {
+    FS.remove(tmp, recursive: true)
+  }
+  let rec = "{tmp}/record.json"
+  # a bake here cut short leaves no ledger of what it made before
+  let here = here_path(name)
+  FS.remove(here) if FS.is_file(here)
+  let r = Proc.run(
+    [Sys.executable, '--jit', "--record-io={rec}", "{ROOT}/{program}", ...args],
+    env: fresh ? {FLIGHT_BAKE_FRESH: '1'} : nil,
+    stdout: 'inherit',
+    stderr: 'inherit',
+  )
+  return r.code unless r.ok
+  let l = ledger(name, args, JSON.parse(FS.read(rec)))
+  FS.mkdir(DIR) unless FS.is_dir(DIR)
+  if in_git(l.outputs.keys()) {
+    FS.write("{DIR}/{name}.toml", TOML.stringify(l, true))
+    return 0
+  }
+  # git keeps that the tool bakes what git does not, as it keeps the other
+  # ledgers: a checkout with none of its bakes yet knows of it (kept_here)
+  FS.write(mark_of(name), MARK) unless FS.is_file(mark_of(name))
+  # the checkout holds the bake only once the store has it, or holds the same
+  let stored = put(name, l)
+  if stored == 0 {
+    write_here(name, TOML.stringify(l, true), id_of(l))
+    sweep(l)
+  }
+  stored
+}
+
+# Writes `text`, the ledger of bake `id` of tool `name`, as the one this
+# checkout holds, the id in its first line: here_id reads it without the
+# ledger (dev/shots.cul, at each start).
+fn write_here(name, text, id) {
+  FS.mkdir(HERE) unless FS.is_dir(HERE)
+  FS.write(here_path(name), "# bake {id}\n{text}")
+}
+
+# The id of the bake of tool `name` this checkout holds (write_here's), or nil.
+fn here_id(name) {
+  let p = here_path(name)
+  return nil unless FS.is_file(p)
+  let (first, _) = FS.read(p).split_once("\n") ?? ('', '')
+  first.starts_with('# bake ') ? first.slice(7, first.size()) : nil
+}
+
+# The names of the ledgers in folder `dir`.
+fn ledgers_in(dir) {
+  return [] unless FS.is_dir(dir)
+  FS.list_dir(dir).filter(|f| f.ends_with('.toml')).map(|f| FS.stem(f)).sorted()
+}
+
+# The names of the tools whose ledger is in git.
+fn in_git_ledgers() {
+  ledgers_in(DIR)
+}
+
+# The names of the tools kept here: marked so in git (mark_of), or with a
+# ledger here.
+fn kept_here() {
+  let marked = FS.is_dir(DIR)
+    ? FS.list_dir(DIR).filter(|f| f.ends_with('.here')).map(|f| FS.stem(f))
+    : []
+  [...marked, ...ledgers_in(HERE)].to_set().to_array().sorted()
+}
+
+# The names of the tools that have a ledger, in git or here.
+fn baked() {
+  [...in_git_ledgers(), ...kept_here()].to_set().to_array().sorted()
+}
+
+# Tool `name`'s ledger: in git, here, or (a tool kept here this checkout has
+# none of yet) the one stored last; nil when there is none.
+fn ledger_of(name) {
+  let path = ledger_path(name)
+  return TOML.parse(FS.read(path)) if FS.is_file(path)
+  let ids = stored_ids(name)
+  ids.empty() ? nil : TOML.parse(FS.read("{store_of(name)}/{ids[0]}.toml"))
+}
+
+# What differs between `kept` ({path: state}) and those paths now below
+# `base`, each as "<what> <path>".
+fn moved(kept, base, what) {
+  let paths = kept.keys().sorted()
+  let now = states(paths.map(|p| "{base}/{p}"))
+  let out = []
+  for (i, p) in paths.enumerate() {
+    out.push("{what} {p}") unless pure.agrees(kept[p], now[i])
+  }
+  out
+}
+
+# Why tool `name`'s ledger is stale (empty when it is not), given the graph
+# of the ledgers it is checked with (graph_of); `deep` checks the downloads
+# too.
+fn why_stale(name, g, *, deep = false) {
+  let path = ledger_path(name)
+  if !FS.is_file(path) {
+    return stored_ids(name).empty()
+      ? ['no ledger']
+      : ['not in this checkout (just update takes it from the store, or bakes it)']
+  }
+  let l = TOML.parse(FS.read(path))
+  return ["no tool {l.tool}"] unless FS.is_file("{ROOT}/{l.tool}")
+  let out = []
+  out.extend(pure.code_moved(l, code_of(l.tool)))
+  let now_in = table(l.inputs.keys().map(|p| "{ROOT}/{p}"), ROOT)
+  out.extend(pure
+    .inputs_moved(l, now_in, g.early.get(name, {}))
+    .map(|p| "input {p}"))
+  out.extend(moved(l.cache, CACHE, 'download')) if deep
+  let rewrites = l.get('rewrites', []).to_set()
+  let paths = l.outputs.keys().sorted()
+  let now = states(paths.map(|p| "{ROOT}/{p}"))
+  for (i, p) in paths.enumerate() {
+    let may = g.written.get(p, [l.outputs[p]])
+    # a file another tool rewrites is that tool's to answer for
+    continue if !rewrites.contains(p) && !may.contains(l.outputs[p])
+    out.push("output {p}") unless may.contains(now[i])
+  }
+  # outputs git keeps lie in no folder git ignores
+  let left = path == here_path(name) ? strays(l) : []
+  out.push("{left.size()} files beside its outputs that no ledger names ({left[0]} first)") unless left.empty()
+  out
+}
+
+# The notes in git or about to be (world/data/**/*.meta.toml, beside each
+# asset a tool makes; one git ignores is not) no ledger has as an output: an
+# asset baked without tools/bake.cul, whose making nothing keeps.
+fn unbaked() {
+  let r = Proc.run([
+    'git',
+    '-C',
+    ROOT,
+    'ls-files',
+    '-z',
+    '--cached',
+    '--others',
+    '--exclude-standard',
+    '--',
+    'world/data',
+  ])
+  throw "git ls-files: {r.stderr}" unless r.ok
+  # what git does not keep it does not list either
+  let written = graph_of(in_git_ledgers()).written
+  r
+    .stdout
+    .split("\x00")
+    .filter(|p| p.ends_with('.meta.toml') && !written.has(p))
+    .sorted()
+}
+
+# Prints each note unbaked() names and what gives it a ledger; whether there
+# was none.
+fn say_unbaked() {
+  let notes = unbaked()
+  for p in notes {
+    println("{p}: no ledger made it (just bake <its tool>)")
+  }
+  notes.empty()
+}
+
+# {name: why} of the stale ledgers among `names`, each checked on a thread
+# of its own (most of a check is culebra --ast and git hash-object, run as
+# processes); `deep` as why_stale's.
+fn stale(names, *, deep = false) {
+  # the ledgers in git and those here name no output in common (in_git): those
+  # in git are checked against theirs alone (T1's, where none is here)
+  let git = in_git_ledgers()
+  let g = graph_of(names.all(|n| git.contains(n)) ? git : baked())
+  let checks = names.map(|n| Isolate.spawn(|| why_stale(n, g, deep: deep)))
+  let out = {}
+  for (i, n) in names.enumerate() {
+    let why = checks[i].join()
+    out[n] = why unless why.empty()
+  }
+  out
+}
+
+# The tools that follow any of `names` (follows', near or far), not named,
+# that this checkout holds a bake of and that are stale, sorted. One kept here and
+# not in this checkout yet (a new worktree's ground) is not named: what draws
+# it brings it up to date.
+fn stale_after(names) {
+  let named = names.to_set()
+  let before = order.ancestors(follows())
+  let after = before
+    .keys()
+    .filter(|n| !named.contains(n) &&
+      names.any(|m| before[n].contains(m)) &&
+      FS.is_file(ledger_path(n)))
+  stale(after).keys().sorted()
+}
+
+# What the ledgers of tools `names` say of their outputs and their order
+# (tests/lib/ledgers.cul graph), those with a ledger (one kept here may have
+# none yet).
+fn graph_of(names) {
+  let ledgers = {}
+  for n in names {
+    let l = ledger_of(n)
+    ledgers[n] = l if l != nil
+  }
+  pure.graph(ledgers)
+}
+
+# {name: [the tools it follows]} of every ledger (tests/lib/ledgers.cul
+# graph).
+fn follows() {
+  graph_of(baked()).follow
+}
+
+# The downloads tool `name`'s ledger read that are not here now.
+fn missing_downloads(name) {
+  let l = ledger_of(name)
+  l.cache.keys().filter(|p| !FS.exists("{CACHE}/{p}")).sorted()
+}
+
+# --- the store of the bakes git does not keep ---------------------------------
+
+# The ids of tool `name`'s stored bakes, the most recently used first (an id
+# counts once its ledger is beside its outputs: put writes it last).
+fn stored_ids(name) {
+  let dir = store_of(name)
+  return [] unless FS.is_dir(dir)
+  FS
+    .list_dir(dir)
+    .filter(|f| f.ends_with('.toml') && FS.is_dir("{dir}/{FS.stem(f)}"))
+    .map(|f| FS.stem(f))
+    .sorted_by(|id| -FS.stat("{dir}/{id}").mtime)
+}
+
+# Marks a stored bake used now, so that the store keeps it longest.
+fn used(name, id) {
+  Proc.run(['touch', '-c', "{store_of(name)}/{id}"], check: true)
+}
+
+# The id of a stored bake of tool `name` made of the code and the inputs as
+# they are now, the most recently used first, or nil when none is.
+fn in_store(name) {
+  let ids = stored_ids(name)
+  return nil if ids.empty()
+  let ledgers = ids.map(|id| TOML.parse(FS.read("{store_of(name)}/{id}.toml")))
+  # the arguments this checkout bakes it with: its ledger's, or none
+  let here = here_path(name)
+  let args = FS.is_file(here) ? TOML.parse(FS.read(here)).args : []
+  # each file's state taken once, whichever ledgers name it
+  let now = table(
+    ledgers
+      .flat_map(|l| l.inputs.keys())
+      .to_set()
+      .to_array()
+      .map(|p| "{ROOT}/{p}"),
+    ROOT,
+  )
+  let code = {}
+  for l in ledgers {
+    code[l.tool] = code_of(l.tool) if !code.has(l.tool) &&
+      FS.is_file("{ROOT}/{l.tool}")
+  }
+  let i = pure.first_made_of(ledgers, code, now, args)
+  i == nil ? nil : ids[i]
+}
+
+# Takes stored bake `id` of tool `name` into the checkout: the outputs of the
+# ledger here go, the stored ones come, and the ledger last (a copy cut short
+# leaves none). False, and the checkout as it was, when another checkout's
+# prune took the bake away since it was found.
+fn fetch(name, id) {
+  let dir = store_of(name)
+  # used first: from now on a prune keeps it
+  used(name, id)
+  return false unless FS.is_dir("{dir}/{id}") && FS.is_file("{dir}/{id}.toml")
+  let l = TOML.parse(FS.read("{dir}/{id}.toml"))
+  drop_here(name)
+  for p in l.outputs.keys() {
+    FS.remove("{ROOT}/{p}") if FS.is_file("{ROOT}/{p}")
+  }
+  Proc.run(['cp', '-R', "{dir}/{id}/.", "{ROOT}/"], check: true)
+  write_here(name, FS.read("{dir}/{id}.toml"), id)
+  sweep(l)
+  true
+}
+
+# Stores the bake of tool `name` that ledger `l` says the checkout holds, or,
+# when one of its id is stored already, checks that its outputs are the same
+# bytes: another is a ledger that misses an input, or a culebra that makes
+# other bytes now (a fresh bake of every asset finds either). The exit
+# code: 1 when they differ.
+fn put(name, l) {
+  let dir = store_of(name)
+  FS.mkdir(dir) unless FS.is_dir(dir)
+  let id = id_of(l)
+  if stored_ids(name).contains(id) {
+    let differ = pure.differing(
+      TOML.parse(FS.read("{dir}/{id}.toml")).outputs,
+      l.outputs,
+    )
+    used(name, id)
+    if !differ.empty() {
+      println("{name}: this bake differs from the stored one of its inputs ({id}) in {differ.size()} files, {differ[0]} first:")
+      println('  its ledger misses an input, or culebra makes other bytes now')
+      return 1
+    }
+    println("{name}: the bake is the stored one ({id}), byte for byte")
+    return 0
+  }
+  let tmp = "{dir}/.tmp.{id}.{Time.now().unix_nanos()}"
+  FS.remove(tmp, recursive: true) if FS.exists(tmp)
+  for p in l.outputs.keys() {
+    FS.mkdir(FS.dirname("{tmp}/{p}"))
+    FS.copy("{ROOT}/{p}", "{tmp}/{p}")
+  }
+  # a put cut short between the two leaves the outputs with no ledger
+  FS.remove("{dir}/{id}", recursive: true) if FS.exists("{dir}/{id}")
+  FS.rename(tmp, "{dir}/{id}")
+  FS.write("{dir}/{id}.toml", TOML.stringify(l, true))
+  println("{name}: stored as {id}")
+  prune(name, id)
+  0
+}
+
+# Clears out tool `name`'s stored bakes unused for KEEP_DAYS, and past
+# KEEP_SETS the least recently used, each ledger first; and what a put cut
+# short left. The bake `stored` was just put, so it counts as the most
+# recently used whatever the clock says (mtimes are in whole seconds).
+fn prune(name, stored) {
+  let dir = store_of(name)
+  let ids = [stored, ...stored_ids(name).filter(|i| i != stored)]
+  let old = Time.now().unix() - KEEP_DAYS * 86400
+  for (i, id) in ids.enumerate() {
+    continue unless i >= KEEP_SETS || FS.stat("{dir}/{id}").mtime < old
+    FS.remove("{dir}/{id}.toml")
+    FS.remove("{dir}/{id}", recursive: true)
+  }
+  let day = Time.now().unix() - 86400
+  for f in FS.list_dir(dir) {
+    let p = "{dir}/{f}"
+    # a put cut short, or outputs whose ledger went
+    let left = f.starts_with('.tmp.') ||
+      FS.is_dir(p) && !f.starts_with('.') && !FS.is_file("{p}.toml")
+    FS.remove(p, recursive: true) if left && FS.stat(p).mtime < day
+  }
+}
+
+# Bakes again what is stale, each tool after the stale ones it follows (a tool
+# in a cycle with another goes by name), and checks again after each: a bake
+# that gives the same bytes leaves what follows it as it was, and the order is
+# the ledgers' as each bake leaves them. A tool kept here is taken from the
+# store when a stored bake is made of the checkout as it is. A tool is run
+# with the arguments its ledger kept. The downloads are not checked (just
+# stale --deep says which moved; just data bakes again from them).
+#
+# `only` names the tools to bring up to date (and none other): by default
+# every one. With `all` (just data), every ledger's tool in git is baked once
+# too, each with `args`, and a tool fetches the downloads it does not find.
+# Without, a tool whose downloads are not here, or whose program is gone, is
+# named and not run, and nothing more is baked. With `fresh`, a tool kept
+# here is baked once too, from its inputs alone (bake's fresh), and not taken
+# from the store; put checks it against a stored bake of the same id.
+#
+# `unstored` says what becomes of a stale tool the store has none of: 'bake'
+# it; 'keep' it as it is, stale (just ground: baking it is the heavy lock's);
+# or 'drop' its outputs (a tool that only looks draws without them). The exit code: 0 when
+# nothing is stale, or all that is was dropped, and (without `only`) every asset has
+# a ledger (say_unbaked names those with none).
+fn update(
+  *,
+  all = false,
+  args = [],
+  only = nil,
+  fresh = false,
+  unstored = 'bake',
+) {
+  throw "update: unstored is bake, keep or drop, not {unstored}" unless [
+    'bake',
+    'keep',
+    'drop',
+  ].contains(unstored)
+  let names = only ?? baked()
+  # what no ledger names beside the outputs goes first: none of a bake's, it
+  # calls for no copy and no bake
+  for n in names.filter(|n| FS.is_file(here_path(n))) {
+    let gone = sweep(TOML.parse(FS.read(here_path(n))))
+    println("{n}: took away {gone.size()} files beside its outputs that no ledger names ({gone[0]} first)") unless gone.empty()
+  }
+  let here = kept_here().to_set()
+  mut owed = all ? in_git_ledgers().to_set() : [].to_set()
+  if fresh {
+    names.filter(|n| !in_git_ledgers().contains(n)).for_each(|n| owed.add(n))
+  }
+  # the stale tools left as they are (unstored keep or drop)
+  let left = [].to_set()
+  mut runs = 0
+  let most = 3 * owed.size() + 3 * names.size()
+  while true {
+    let why = stale(names)
+    for w in why.keys() {
+      owed.add(w) unless left.contains(w)
+    }
+    if owed.empty() {
+      if !left.empty() {
+        return unstored == 'drop' ? 0 : 1
+      }
+      println("{names.size()} bakes as they were made")
+      # an asset with no ledger is not this one's to bake
+      let ledgered = only != nil || say_unbaked()
+      # the tools named are baked, not those after them (make's way), but a
+      # stale one after them is named, whether this run or an earlier change
+      # made it so (a tool that writes a file another rewrites, footings over
+      # buildings, would leave the rest stale unseen)
+      let late = only != nil && unstored == 'bake' ? stale_after(only) : []
+      if !late.empty() {
+        println("{late.size()} after them stale: {late.join(', ')}: just update bakes them, or name them too")
+      }
+      return ledgered && late.empty() ? 0 : 1
+    }
+    if runs >= most {
+      println("still stale after {runs} bakes: {owed.to_array().sorted().join(', ')}")
+      return 1
+    }
+    # a tool with no ledger yet follows nothing the ledgers know of
+    let follow = follows()
+    owed.to_array().for_each(|o| follow.get_or_put(o, || []))
+    let n = order.next_of(owed.to_array(), order.ancestors(follow))
+    let reasons = why.get(n, ['baked once with the rest'])
+    if reasons.any(|r| r.starts_with('no tool')) {
+      println("{n}: {reasons.join(', ')}; remove {ledger_path(n)}")
+      return 1
+    }
+    runs += 1
+    let id = !fresh && here.contains(n) ? in_store(n) : nil
+    if id != nil && fetch(n, id) {
+      println("== {n}: {reasons.join(', ')}: from the store ({id})")
+      owed.remove(n)
+      continue
+    }
+    if unstored != 'bake' {
+      println("{n}: {reasons.join(', ')}, and the store has none made of the checkout as it is")
+      if unstored == 'drop' {
+        drop_here(n)
+        println("{n}: going without it (just update bakes it)")
+      }
+      left.add(n)
+      owed.remove(n)
+      continue
+    }
+    # a tool with no ledger yet is baked as it is named, with no arguments
+    let l = ledger_of(n)
+    let gone = all || l == nil ? [] : missing_downloads(n)
+    if !gone.empty() {
+      println("{n}: not baked, {gone.size()} of its downloads are not here ({gone[0]}; just data fetches them)")
+      return 1
+    }
+    println("== {n}: {reasons.join(', ')}")
+    let kept = l?.args ?? []
+    let code = bake(n, all && !here.contains(n) ? args : kept, fresh: fresh)
+    return code if code != 0
+    owed.remove(n)
+  }
+}
+
+export {ROOT, name_of, store_of, bake, here_id, ledger_of, in_git_ledgers, baked, graph_of, stale, say_unbaked, follows, update}

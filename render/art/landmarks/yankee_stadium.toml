@@ -1,0 +1,26 @@
+# Yankee Stadium: the limestone grandstand curving round home plate (to the
+# south-west, where the outline curves), blue seats, the low bleachers and
+# the scoreboard in centre field (north-east, River Avenue's side).
+name = "Yankee Stadium"
+at = [40.82965, -73.92646]
+bins = [2114490]
+
+# the outfield, beyond the line from 60 m east to 60 m north of the middle
+# (x + y over 60 m), a third as high
+[[part]]
+kind = "stands"
+ring = { oval = [108, 118] }
+tiers = [
+  { scale = [0.62, 0.75], height = 14, look = "window" },
+  { scale = [0.75, 0.88], height = 26, look = "window" },
+  { scale = [0.88, 1.0], height = 38, look = "stone" },
+]
+field = "grass"
+low = { beyond = [[60, 0], [0, 60]], rise = 0.35 }
+
+# the scoreboard
+[[part]]
+kind = "prism"
+ring = { rect = [30, 6], turn = -45, at = [66, 72] }
+z = [0, 32]
+look = "dark"

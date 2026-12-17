@@ -1,0 +1,180 @@
+# How tools/roads.cul reads OpenStreetMap's roads (outside the five boroughs)
+# into roads.bin's terms: each highway value the
+# tool reads (tools/lib/osm.cul HIGHWAYS) is a `class` of roads.bin (1
+# highway, 2 major road, 3 street, 4 ramp, 5 track; its bridge and tunnel
+# tags are flags beside it), and is as wide as its `width` tag, else its `lanes`
+# (default `lanes`, or `oneway_lanes` where it is one-way and the table gives
+# one) x `lane` plus `shoulders` (the both sides' together: a carriageway's
+# paved shoulders, a street's parking lanes), in metres. A sidewalk is where
+# its tags say one is, else `sidewalk` decides: "built" where most of the way
+# runs on built land (the NLCD classes render/art/ground.toml's
+# [roads.sidewalk] makes sidewalks for), "never" not at all; a way's
+# sidewalks are made for the built class most of its built land is
+# (tools/roads.cul place_of). A kind with a `surface` reads its way's
+# (world/data.cul ROAD_SURFACES) from the `surface` tag, else the
+# `tracktype`, by [surface], and is `surface` when neither says;
+# a kind with none is paved. A way goes one way as its oneway tag says, else
+# as its kind's `oneway` (a motorway is one way). Its lanes are marked
+# where its kind is `marked`: as many as its
+# lanes tag counts (OpenStreetMap's lanes are the marked ones), else its
+# kind's usual lanes; a kind not marked (a residential street, a track) has
+# none.
+
+# metres along a way between the land cover's samples
+sample_m = 30.0
+
+# A motorway's lanes are a carriageway's (OpenStreetMap draws each direction
+# a way of its own); its shoulders are 3 m outside and 1.2 m by the median
+# (FHWA, Interstate design standards).
+[highway.motorway]
+oneway = true
+marked = true
+class = 1
+lanes = 2
+lane = 3.6
+shoulders = 4.2
+sidewalk = 'never'
+
+[highway.trunk]
+marked = true
+class = 1
+lanes = 2
+lane = 3.6
+shoulders = 3.0
+sidewalk = 'never'
+
+[highway.primary]
+marked = true
+class = 2
+lanes = 2
+lane = 3.4
+shoulders = 1.0
+sidewalk = 'built'
+
+[highway.secondary]
+marked = true
+class = 2
+lanes = 2
+lane = 3.3
+shoulders = 1.0
+sidewalk = 'built'
+
+[highway.tertiary]
+marked = true
+class = 3
+lanes = 2
+oneway_lanes = 1
+lane = 3.2
+shoulders = 0.8
+sidewalk = 'built'
+
+# a rural road of two narrow lanes (Henry Hudson Drive is one)
+[highway.unclassified]
+marked = true
+class = 3
+lanes = 2
+oneway_lanes = 1
+lane = 3.0
+shoulders = 0.5
+sidewalk = 'built'
+
+# two lanes and a parking lane each side: about 30 ft between the curbs, as
+# a suburban street with parking on both sides
+[highway.residential]
+class = 3
+lanes = 2
+oneway_lanes = 1
+lane = 3.0
+shoulders = 3.0
+sidewalk = 'built'
+
+[highway.living_street]
+class = 3
+lanes = 2
+oneway_lanes = 1
+lane = 2.8
+shoulders = 0.4
+sidewalk = 'built'
+
+# a ramp: one lane and its shoulders
+[highway.motorway_link]
+marked = true
+class = 4
+lanes = 1
+lane = 3.6
+shoulders = 2.4
+sidewalk = 'never'
+
+[highway.trunk_link]
+marked = true
+class = 4
+lanes = 1
+lane = 3.6
+shoulders = 2.4
+sidewalk = 'never'
+
+[highway.primary_link]
+marked = true
+class = 4
+lanes = 1
+lane = 3.4
+shoulders = 1.6
+sidewalk = 'never'
+
+[highway.secondary_link]
+marked = true
+class = 4
+lanes = 1
+lane = 3.3
+shoulders = 1.4
+sidewalk = 'never'
+
+[highway.tertiary_link]
+marked = true
+class = 4
+lanes = 1
+lane = 3.2
+shoulders = 1.2
+sidewalk = 'never'
+
+# a track of the woods and fields: a car's width of bare ground, no
+# shoulders
+[highway.track]
+class = 5
+lanes = 1
+lane = 3.0
+shoulders = 0.0
+sidewalk = 'never'
+surface = 'dirt'
+
+# OpenStreetMap's surface and tracktype values -> roads.bin's surface (one of
+# world/data.cul ROAD_SURFACES); a value not listed says nothing. tracktype:
+# grade1 solid, grade2 gravel, grade3 a mix of hard and soft, grade4 mostly
+# soft, grade5 soft (OSM wiki, Key:tracktype).
+[surface.surface]
+paved = 'paved'
+asphalt = 'paved'
+concrete = 'paved'
+paving_stones = 'paved'
+sett = 'paved'
+gravel = 'gravel'
+fine_gravel = 'gravel'
+compacted = 'gravel'
+pebblestone = 'gravel'
+rock = 'gravel'
+unpaved = 'dirt'
+dirt = 'dirt'
+ground = 'dirt'
+earth = 'dirt'
+mud = 'dirt'
+sand = 'dirt'
+woodchips = 'dirt'
+grass = 'grass'
+grass_paver = 'grass'
+
+[surface.tracktype]
+grade1 = 'gravel'
+grade2 = 'gravel'
+grade3 = 'dirt'
+grade4 = 'dirt'
+grade5 = 'grass'

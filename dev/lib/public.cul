@@ -1,0 +1,85 @@
+# What of this repository goes public: the files the
+# public repository flight-break-releases is a copy of, and builds and bakes
+# the game's folders from. A list of what goes, not of what stays: a file is
+# private unless a line below names it or a folder it is in. dev/licences.cul
+# checks that each file of it has a licence.
+
+# The game, the tools that bake its data, and what building it, packing the
+# ny package and putting the two together run: a
+# folder ends in /, a file is named whole
+let PUBLIC = [
+  'main.cul',
+  'sim/',
+  'world/',
+  'pilots/',
+  'render/',
+  'input/',
+  'ui/',
+  'audio/',
+  # every bake, as the ledgers of the assets in git name their tools, which
+  # the package's check of world/data/ reads (tools/bake.cul --stale)
+  'tools/',
+  'dev/aot_build.sh',
+  'dev/assemble.sh',
+  'dev/build_stamp.sh',
+  'dev/dist.sh',
+  'dev/ny_package.sh',
+  'dev/heavy.sh',
+  'dev/quiet.sh',
+  'dev/install_just.sh',
+  'dev/culebra_release.sh',
+  'dev/lib/cache.sh',
+  'dev/lib/lock.sh',
+  'dev/lib/macho.cul',
+  'dev/lib/ny.cul',
+  'dev/lib/platform.sh',
+  'dev/lib/public.cul',
+  'dev/licences.cul',
+  # what the tools above import from the tests' library
+  'tests/lib/imports.cul',
+  'tests/lib/ledgers.cul',
+  'tests/lib/order.cul',
+  'tests/lib/reach.cul',
+  # the public repository's build (its own CI; this one's ci.yml stays)
+  '.github/workflows/build.yml',
+  'justfile',
+  'README.md',
+  'LICENSE',
+  'NOTICE.md',
+  '.gitattributes',
+  '.gitignore',
+]
+
+# The file a copy has beside what PUBLIC names: which commit of this
+# repository it is a copy of (dev/build_stamp.sh), written by the mirror
+let SOURCE = 'SOURCE'
+
+fn public(path) {
+  PUBLIC.any(|p| p.ends_with('/') ? path.starts_with(p) : path == p)
+}
+
+# The files git keeps or would keep under `root` that go public, sorted
+fn files(root) {
+  Proc
+    .run(
+      [
+        'git',
+        '-C',
+        root,
+        'ls-files',
+        '-z',
+        '--cached',
+        '--others',
+        '--exclude-standard',
+      ],
+      check: true,
+    )
+    .stdout
+    .split("\x00")
+    .filter(|p| !p.empty() && public(p))
+    .to_set()
+    .to_array()
+    .sorted()
+}
+
+export {PUBLIC, SOURCE, public, files}

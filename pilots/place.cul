@@ -1,0 +1,183 @@
+# Where a flight begins in the air: the aircraft put into a State and its
+# Controls, trimmed in calm air with the model's own step (sim/trim.cul),
+# the wind there added. Plain functions of the model, with nothing of the
+# area's ground or buildings, so a landing measured on many cores
+# (tests/lib/landing.cul) begins as a flight in the game does
+# (pilots/flight.cul).
+#
+#   on_final(model, s, c, bot, out)  on `bot`'s final, as it flies it there
+#   in_air(model, s, c, a)           level where `a` asks
+#   takeoff_setting(ac, water:)      the flaps and the trim a take-off begins with
+#   level(ac, kt, alt)               the steady level flight at a speed and height
+#   put(model, s, c, v, x, y, alt, heading)
+#                                    a steady flight put where asked, the wind added
+
+import fdm from '../sim/fdm.cul'
+import envm from '../sim/env.cul'
+import trim from '../sim/trim.cul'
+import windm from '../sim/wind.cul'
+import units from '../sim/units.cul'
+
+let KT = units.KT
+# A start in the air: no lower than this over the ground under it, and the
+# most throttle it is trimmed at (higher up, the speed that holds level)
+let AIR_CLEAR_M = 500.0 * units.FT
+let AIR_THROTTLE_MAX = 0.9
+
+# The aircraft (`s`, and the controls `c`) `out` m short of the arrival's
+# threshold on `bot`'s final, flown as it flies the final there
+# (pilots/bot.cul ScriptBot.on_final: its path, flap stage and speed), so
+# the bot taken over flies on with the flaps and the speed it has: the
+# steady approach down the path, solved in calm air with the model's own
+# step, the wind there added (`with_wind`). A start on final begins here,
+# and so does the bot's landing that tests/lib/landing.cul measures.
+fn on_final(model, s, c, bot, out) {
+  let f = bot.on_final(out)
+  let tas = f.kt * KT / model.env.eas_per_tas(f.alt)
+  let trimmer = trim.Trimmer(fdm.Model(model.ac, envm.Env()))
+  let approach = trimmer.solve(
+    {alt: f.alt, tas, flaps: f.flaps, gear_down: f.gear_down},
+    ['alpha', 'theta', 'trim', 'throttle'],
+    gamma: -f.path_deg,
+  )
+  trimmer.setup(
+    {...approach, x: f.x, y: f.y, alt: f.alt, heading: f.heading},
+    s,
+    c,
+  )
+  with_wind(model, s, f.x, f.y, f.alt)
+}
+
+# Level at `a`: x, y, alt (m above sea level, at
+# least AIR_CLEAR_M over the ground there) and heading (grid degrees), at
+# the aircraft's cruise speed (higher up, the speed AIR_THROTTLE_MAX holds
+# level), the flaps and a retractable gear up, trimmed with the ball
+# centred (the aileron and rudder held against the propeller's pull,
+# trim.BALL), the wind there added (`with_wind`)
+fn in_air(model, s, c, a) {
+  let ac = model.ac
+  let alt = Math.max(a.alt, model.env.ground_height(a.x, a.y) + AIR_CLEAR_M)
+  mut v = level(ac, ac.pilot.cruise_kt, alt)
+  # high up, where the cruise speed would take (nearly) full power: the
+  # speed AIR_THROTTLE_MAX holds level, a little power left to climb with
+  if v == nil || v.throttle > AIR_THROTTLE_MAX {
+    let env = envm.Env()
+    v = trim
+      .Trimmer(fdm.Model(ac, env))
+      .solve(
+        {
+          ...level_fixed(ac, ac.pilot.cruise_kt, alt, env),
+          throttle: AIR_THROTTLE_MAX,
+        },
+        ['tas', ...LEVEL_BALL],
+        gamma: 0.0,
+      )
+  }
+  put(model, s, c, v, a.x, a.y, alt, a.heading)
+}
+
+# The level flights solved (`level`), by aircraft, speed, height, flaps
+# and gear
+let LEVEL = {}
+# What a level flight solves for besides the throttle (or the speed): the
+# pitch, its trim and, the ball centred, the aileron and rudder held
+# against the propeller's pull with the wings level (trim.BALL)
+let LEVEL_BALL = ['alpha', 'theta', 'trim', ...trim.BALL]
+
+# What a level flight of `ac` at `kt` (KIAS) `alt` m up holds: the flap
+# stage `flaps`, and the gear down if `gear_down` (a fixed gear always)
+fn level_fixed(ac, kt, alt, env, flaps = 0, gear_down = false) {
+  {
+    alt,
+    tas: kt * KT / env.eas_per_tas(alt),
+    flaps,
+    gear_down: gear_down || !ac.retracts,
+  }
+}
+
+# `ac` level at `kt` (KIAS) `alt` m up, the flaps and a retractable gear
+# up unless `flaps` and `gear_down` say otherwise (level_fixed), trimmed with the ball centred (LEVEL_BALL), the throttle what holds
+# it: solved once for each in calm air with the model's own step, the
+# values sim/trim.cul's Trimmer sets up (`put`); nil past what full power
+# holds level there. A start in the air flies at it (`in_air`), and the
+# autopilot's checks (tests/lib/ap_flight.cul).
+fn level(ac, kt, alt, *, flaps = 0, gear_down = false) {
+  let key = "{ac.name} {kt} {alt} {flaps} {gear_down}"
+  if !LEVEL.has(key) {
+    let env = envm.Env()
+    LEVEL[key] = try {
+      trim
+        .Trimmer(fdm.Model(ac, env))
+        .solve(
+          level_fixed(ac, kt, alt, env, flaps, gear_down),
+          ['throttle', ...LEVEL_BALL],
+          gamma: 0.0,
+        )
+    } catch _ {
+      nil
+    }
+  }
+  LEVEL[key]
+}
+
+# The steady flight `v` (sim/trim.cul's values, solved in calm air) put
+# into `s` and `c` at (x, y, alt) on `heading` (grid degrees), the wind
+# there added (`with_wind`)
+fn put(model, s, c, v, x, y, alt, heading) {
+  trim.Trimmer(model).setup({...v, x, y, alt, heading}, s, c)
+  with_wind(model, s, x, y, alt)
+}
+
+# What a pilot sets before a take-off (the checklist's "flaps: take-off,
+# elevator trim: take-off"): the take-off's flaps (fdm Aircraft.takeoff:
+# the table's, or from the water its own) and the trim that holds its
+# initial climb speed with them, so after the rotation the
+# aircraft settles at the climb speed with the stick let go of, and a pull
+# on it is a pull off that. The speed held at full power, as the climb is
+# flown: where the thrust pitches the nose, the power moves the trim, and a
+# trim found level would hold another speed in the climb. Solved once for
+# each aircraft and surface, in calm air at TAKEOFF_TRIM_M, out of ground
+# effect, with the ball centred, as the auto rudder flies it
+# (pilots/auto_rudder.cul), the gear as it takes off (up from the water);
+# `climb` is that steady climb, the values sim/trim.cul's Trimmer sets up.
+# One setting for every field, as a handbook gives it: the fields' heights
+# (4N1's 790 ft the most) move the speed it holds a little.
+let TAKEOFF = {}
+# The height the take-off trim is solved at: halfway up the initial climb
+# (400 ft) from a field at sea level
+let TAKEOFF_TRIM_M = 200.0 * units.FT
+
+fn takeoff_setting(ac, *, water = false) {
+  let key = "{ac.name} {water}"
+  return TAKEOFF[key] if TAKEOFF.has(key)
+  let env = envm.Env()
+  let trimmer = trim.Trimmer(fdm.Model(ac, env))
+  let flaps = ac.takeoff(water).flaps
+  let alt = TAKEOFF_TRIM_M
+  let climb = trimmer.solve(
+    {
+      alt,
+      tas: ac.takeoff(water).climb_kt * KT / env.eas_per_tas(alt),
+      flaps: flaps,
+      gear_down: !water,
+      throttle: 1.0,
+    },
+    ['alpha', 'theta', 'trim', ...trim.BALL],
+  )
+  TAKEOFF[key] = {flaps: flaps, trim: climb.trim, climb: climb}
+  TAKEOFF[key]
+}
+
+# The wind at (x, y, alt) added to the aircraft placed there in calm air,
+# so its airspeed is the trimmed one, and the turbulence in its steady
+# state from the first step (sim/wind.cul settle, as fdm.Model's park and
+# launch leave it)
+fn with_wind(model, s, x, y, alt) {
+  let env = model.env
+  let share = windm.share(alt - env.ground_height(x, y))
+  s.vx += env.wind.x10 * share
+  s.vy += env.wind.y10 * share
+  env.wind.settle(s)
+}
+
+export {on_final, in_air, takeoff_setting, level, put}

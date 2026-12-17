@@ -1,0 +1,42 @@
+# The film looks of the outside view: what the whole
+# picture is graded with once, as the frame lays it into the window
+# (render/frame.cul); the HUD, the instruments, the map and the text go on
+# after it in their own colours. render/film.cul reads it.
+#
+# The first look is the one a flight and the tools take when none is named.
+#   name      the look's name, as the flight's settings show it
+#   colour    the formula its colours go through (render/film.cul: 'sepia',
+#             'vintage'), made into a 3D LUT; none leaves them as they are
+#   aged      with 'vintage': how much of the aged print is mixed over it
+#             (0 the print new, 1 aged whole)
+#   amount    how much of the LUT's colour the picture takes (0 to 1)
+#   vignette  the corners darkened: the picture times
+#             1 - vignette * smoothstep(0.35, 1.0, d), d the distance from
+#             its centre with half its diagonal as 1
+#   grain     the film's grain: a brightness of up to this much, more or
+#             less, on each of the frame's pixels (not the window's)
+
+# the LUT's cells a side: lut_size slices of lut_size x lut_size, sampled
+# trilinearly between them
+lut_size = 32
+
+[[look]]
+name = 'none'
+amount = 0.0
+vignette = 0.0
+grain = 0.0
+
+[[look]]
+name = 'sepia'
+colour = 'sepia'
+amount = 1.0
+vignette = 0.45
+grain = 0.03
+
+[[look]]
+name = 'vintage'
+colour = 'vintage'
+aged = 0.6
+amount = 1.0
+vignette = 0.35
+grain = 0.025

@@ -1,0 +1,405 @@
+# A near heap's body: the spheres it is grown of
+# (render/cumulus.cul's spheres) as meshes, each wearing an image of its own
+# surface, over its plate (render/cloudscape.cul's plate_of), the base seen
+# from straight below. Makes values only: nothing here draws.
+#
+# Its spheres are its plate's (cumulus.seen's of the plate's texels). A
+# sphere is a mesh of rings and segments some EDGE_M apart, cut where the
+# heap begins (its base where its plate lies, plate_height's, as the white
+# within takes it): a vertex under it is moved up its meridian, on the
+# sphere, to where the sphere comes out of it (LIFT_M over it), and a
+# triangle wholly under it left out, so the mesh never leaves the sphere,
+# from below the plate is what shows, and the body stands on it. A triangle
+# wholly within another sphere's mesh is never seen from outside the heap,
+# and is left out too: its three corners within the ball the same one's
+# mesh holds (inner), which holds every line between two of its points.
+# Each sphere's surface is opened by latitude and longitude
+# into texels about the plate's (a card's) across, each lit where it is in
+# the heap by the heap's light (render/cumulus.cul's Shine, as a card's
+# texels are), not by the way the sphere faces, so where two spheres meet
+# both take the same light and the seam does not show; its tone dithered in
+# its texels as a card's are (cloudscape's painted), read point-sampled, so
+# the body shows the card's dots. A sphere's texels are its own, with a
+# texel of gutter round them (the texel across the seam, the nearest at the
+# poles), packed with the others into one image (cloudscape's atlas). The
+# body stands still in the air, so it is made once, however the eye goes
+# round it, under it or into it.
+#
+#   let p = cloudscape.plate_of(cu, lt, eddies)
+#   let b = cloud_body.of(p)
+#   b.meshes                  # [{positions, uvs, normals (f32), indices (u16)}]: x
+#                             # east, y up from the base, z south, metres
+#   b.image                   # {w, h, px}: the spheres' texels, packed tones
+import cloudscape from './cloudscape.cul'
+import cumulus from './cumulus.cul'
+
+# a sphere's edges about this long (metres), its segments round within
+# SEG_MIN and SEG_MAX, its rings half as many
+let EDGE_M = 20.0
+let SEG_MIN = 8
+let SEG_MAX = 32
+# a vertex under the plate lifted to this far over it (metres)
+let LIFT_M = 1.0
+let CAP = cloudscape.MAX_VERTICES
+
+# the cells of the grid the spheres are found by (metres), and the most of a
+# sphere's neighbours a corner is weighed within (a bit each of a Long)
+let CELL_M = 80.0
+let NEIGHBOURS = 63
+
+# The spheres `body` overlaps, each's: [[the indices of the others it
+# overlaps, NEIGHBOURS at most]]
+fn neighbours(body) {
+  let n = body.size()
+  return [] if n == 0
+  mut (
+    x0,
+    y0,
+    z0,
+    x1,
+    y1,
+    z1,
+  ) = (Math.inf, Math.inf, Math.inf, -Math.inf, -Math.inf, -Math.inf)
+  for (x, y, z, r) in body {
+    (
+      x0,
+      y0,
+      z0,
+    ) = (Math.min(x0, x - r), Math.min(y0, y - r), Math.min(z0, z - r))
+    (
+      x1,
+      y1,
+      z1,
+    ) = (Math.max(x1, x + r), Math.max(y1, y + r), Math.max(z1, z + r))
+  }
+  let cell = |v, lo| to_long(Math.floor((v - lo) / CELL_M))
+  let (nx, ny) = (cell(x1, x0) + 1, cell(y1, y0) + 1)
+  let nz = cell(z1, z0) + 1
+  let cells = range(nx * ny * nz).map(|_| []).collect()
+  # each sphere's cells: (from, to) each way
+  let span = body.map(fn ((x, y, z, r)) {
+    (
+      cell(x - r, x0),
+      cell(x + r, x0),
+      cell(y - r, y0),
+      cell(y + r, y0),
+      cell(z - r, z0),
+      cell(z + r, z0),
+    )
+  })
+  for k in range(n) {
+    let (i0, i1, j0, j1, l0, l1) = span[k]
+    for l in l0..l1 + 1 {
+      for j in j0..j1 + 1 {
+        for i in i0..i1 + 1 {
+          cells[i + nx * (j + ny * l)].push(k)
+        }
+      }
+    }
+  }
+  let mark = repeat(n, -1)
+  range(n).map(fn (k) {
+    let (x, y, z, r) = body[k]
+    let (i0, i1, j0, j1, l0, l1) = span[k]
+    let out = []
+    mark[k] = k
+    for l in l0..l1 + 1 {
+      for j in j0..j1 + 1 {
+        for i in i0..i1 + 1 {
+          for o in cells[i + nx * (j + ny * l)] {
+            continue if mark[o] == k || out.size() >= NEIGHBOURS
+            mark[o] = k
+            let (x2, y2, z2, r2) = body[o]
+            let (dx, dy, dz) = (x - x2, y - y2, z - z2)
+            out.push(o) if dx * dx + dy * dy + dz * dz < (r + r2) * (r + r2)
+          }
+        }
+      }
+    }
+    out
+  }).collect()
+}
+
+# The corners of the mesh of the sphere (cx, cy, cz, r) over the plate `p`
+# (plate_of's or plate_map's), ring by ring from the top, (rings + 1) *
+# (seg + 1) (grid's): each (x, y, z, t (its latitude, normal_at's), low,
+# left). One under where the heap begins (low) is moved up its meridian (or
+# down, if none over it is out) to where the sphere comes out of it, LIFT_M
+# over it, found by halving: on the sphere still, at that latitude; one on a
+# meridian wholly under it is left where it is (left), and a triangle with
+# such a corner left out.
+fn corners((cx, cy, cz, r), p) {
+  let (seg, rings) = grid(r)
+  let at = |t, u| {
+    let (nx, ny, nz) = normal_at(t, u)
+    (cx + r * nx, cy + r * ny, cz + r * nz)
+  }
+  # (a sphere whose bottom is over the most its base rises has none under)
+  let reaches = cy - r < p.top + LIFT_M
+  let under = fn (t, u) {
+    return false unless reaches
+    let (x, y, z) = at(t, u)
+    y < cloudscape.plate_height(p, x, z) + LIFT_M
+  }
+  let n = seg + 1
+  let low = range((rings + 1) * n)
+    .map(|v| under((v / n) / to_float(rings), (v % n) / to_float(seg)))
+    .collect()
+  range((rings + 1) * n).map(fn (v) {
+    let (i, j) = (v / n, v % n)
+    let u = j / to_float(seg)
+    mut t = i / to_float(rings)
+    mut left = false
+    if low[v] {
+      # the nearest ring out of the base on the meridian, over it or under
+      let up = range(i - 1, -1, step: -1).find(|ii| !low[ii * n + j])
+      let out = up ?? range(i + 1, rings + 1).find(|ii| !low[ii * n + j])
+      if out != nil {
+        mut (a, b) = (out / to_float(rings), t)
+        for _ in range(HALVINGS) {
+          let m = (a + b) / 2.0
+          if under(m, u) {
+            b = m
+          } else {
+            a = m
+          }
+        }
+        t = a
+      } else {
+        left = true
+      }
+    }
+    let (x, y, z) = at(t, u)
+    (x, y, z, t, low[v], left)
+  }).collect()
+}
+
+# the halvings that find where a meridian comes out of the base: to a
+# thousandth of the way between two rings
+let HALVINGS = 10
+
+# The unit normal at latitude `t` (0 the top, 1 the bottom) and longitude
+# `u` (0 to 1 round, from east toward south)
+fn normal_at(t, u) {
+  let th = Math.pi * t
+  let ph = 2.0 * Math.pi * u
+  (Math.sin(th) * Math.cos(ph), Math.cos(th), Math.sin(th) * Math.sin(ph))
+}
+
+# A sphere of radius `r`'s texels round and down, (w, h), `s` metres a texel
+fn texels(r, s) {
+  (
+    Math.max(4, to_long(Math.round(2.0 * Math.pi * r / s))),
+    Math.max(2, to_long(Math.round(Math.pi * r / s))),
+  )
+}
+
+# A sphere of radius `r`'s mesh: (segments round, rings down)
+fn grid(r) {
+  let seg = Math.clamp(
+    to_long(Math.round(2.0 * Math.pi * r / EDGE_M)),
+    SEG_MIN,
+    SEG_MAX,
+  )
+  (seg, seg / 2)
+}
+
+# The radius of the ball within a sphere of radius `r`'s mesh (grid): its
+# triangles' planes are no nearer its middle, each's corners within half
+# its diagonal (a ring and a segment apart) of its middle's
+fn inner(r) {
+  let (seg, rings) = grid(r)
+  let (dt, dp) = (Math.pi / rings, 2.0 * Math.pi / seg)
+  r * Math.cos(Math.sqrt(dt * dt + dp * dp) / 2.0)
+}
+
+# The light of each texel of the sphere `sphere` (x, y, z, r) opened into
+# `w` by `h` texels (texels), rows from its top, each round from its seam, in
+# the heap's light `shine` (render/cumulus.cul's Shine, in the sphere's axes):
+# {light, warm (the share of the time's warm light each takes, Shine's warm;
+# nil with none)}, a
+# value a texel. Worked out at the corners of its mesh's grid (grid) and
+# drawn straight between them to each texel's middle: the heap's light
+# changes over its shape, slowly beside the mesh's edges; then mottled where
+# that middle is (render/cumulus.cul's mottled), finer than the corners.
+fn lights(sphere, (w, h), shine) {
+  let (cx, cy, cz, r) = sphere
+  let (seg, rings) = grid(r)
+  let warmed = shine.warms
+  let n = seg + 1
+  let at = range((rings + 1) * n).map(fn (v) {
+    let (
+      nx,
+      ny,
+      nz,
+    ) = normal_at((v / n) / to_float(rings), (v % n) / to_float(seg))
+    (cx + r * nx, cy + r * ny, cz + r * nz)
+  }).collect()
+  # the shape's way out at each corner, worked out once for both lights
+  let ways = at.map(|(x, y, z)| shine.normal(x, y, z))
+  let corner_light = range(at.size()).map(fn (v) {
+    let (x, y, z) = at[v]
+    shine.at(x, y, z, ways[v])
+  }).collect()
+  let corner_warm = warmed ? range(at.size()).map(fn (v) {
+    let (x, y, z) = at[v]
+    shine.warm(x, y, z, ways[v])
+  }).collect() : nil
+  # each texel's corners and the share of the way to the next, round and down
+  let round = range(w).map(fn (i) {
+    let u = (i + 0.5) / w * seg
+    let b = Math.min(to_long(Math.floor(u)), seg - 1)
+    (b, u - b)
+  }).collect()
+  # each texel's middle round (its longitude's cosine and sine) and down
+  let ring = range(w).map(|i| 2.0 * Math.pi * (i + 0.5) / w).collect()
+  let (cs, sn) = (ring.map(|u| Math.cos(u)), ring.map(|u| Math.sin(u)))
+  let light = repeat(w * h, 0.0)
+  let warm = warmed ? repeat(w * h, 0.0) : nil
+  for j in range(h) {
+    let t = (j + 0.5) / h * rings
+    let a = Math.min(to_long(Math.floor(t)), rings - 1)
+    let ft = t - a
+    let th = Math.pi * (j + 0.5) / h
+    let (st, ct) = (Math.sin(th), Math.cos(th))
+    for i in range(w) {
+      let (b, fu) = round[i]
+      let v = a * n + b
+      # (between's, written out: it is worked out for every texel)
+      let c = corner_light
+      let top = c[v] + (c[v + 1] - c[v]) * fu
+      let low = c[v + n] + (c[v + n + 1] - c[v + n]) * fu
+      # mottled where the texel's middle is (normal_at's way out)
+      let (px, py, pz) = (cx + r * st * cs[i], cy + r * ct, cz + r * st * sn[i])
+      let m = shine.mottle(px, py, pz)
+      light[j * w + i] = cumulus.mottled(top + (low - top) * ft, m)
+      warm[j * w +
+        i] = cumulus.warm_mottled(
+        between(corner_warm, v, n, fu, ft),
+        m,
+      ) if warmed
+    }
+  }
+  {light, warm}
+}
+
+# The value `c` (a value a corner of a grid `n` corners across) straight
+# between the four corners from `v`, `fu` of the way across and `ft` down
+fn between(c, v, n, fu, ft) {
+  let top = c[v] + (c[v + 1] - c[v]) * fu
+  let low = c[v + n] + (c[v + n + 1] - c[v + n]) * fu
+  top + (low - top) * ft
+}
+
+# The image of the sphere `sphere` opened into `w` by `h` texels (texels), lit
+# by the heap's light `shine` (lights) in the tone sets `sets`
+# (cloudscape's tone_sets), each texel's light mottled (cloudscape's
+# painted): {w, h, px} with a texel of gutter round them (render/cloudscape.cul's
+# atlas takes it as one card)
+fn skin(sphere, (w, h), shine, sets) {
+  let lt = lights(sphere, (w, h), shine)
+  let (light, warm) = (lt.light, lt.warm)
+  let gw = w + 2
+  let px = repeat(gw * (h + 2), 0)
+  for j in range(h) {
+    let row = (j + 1) * gw
+    for i in range(w) {
+      let k = j * w + i
+      px[row +
+        1 +
+        i] = cloudscape.painted(light[k], warm == nil ? nil : warm[k], sets)
+    }
+    px[row] = px[row + w]
+    px[row + w + 1] = px[row + 1]
+  }
+  for i in range(gw) {
+    px[i] = px[gw + i]
+    px[(h + 1) * gw + i] = px[h * gw + i]
+  }
+  {w: gw, h: h + 2, px}
+}
+
+# The body of the heap of the plate `p` (plate_of's), its spheres, light,
+# tones and texels the plate's: {meshes, image}, each sphere's texels its
+# own (skin), lit where they are in the heap. A vertex's normal is its
+# sphere's way out there: where a pixel of one sphere is seen edge-on and
+# thinned (render/clouds.cul), what is behind it shows, another sphere
+# seen squarely if the line goes into one, so a sphere's outline within
+# the heap's is not seen as an edge, as on its card (render/cumulus.cul's
+# picture's facing).
+fn of(p) {
+  let (shine, sets, body) = (p.shine, p.sets, p.body)
+  let sz = body.map(|(_, _, _, r)| texels(r, p.s))
+  let atlas = cloudscape.atlas(range(body.size())
+    .map(|k| skin(body[k], sz[k], shine, sets))
+    .collect())
+  let (iw, ih) = (to_float(atlas.w), to_float(atlas.h))
+  let near = neighbours(body)
+  let meshes = []
+  mut cur = {ps: [], us: [], ns: [], idx: []}
+  for k in range(body.size()) {
+    let (_, _, _, r) = body[k]
+    let (w, h) = sz[k]
+    let (x0, y0) = atlas.at[k]
+    let (seg, rings) = grid(r)
+    if cur.ps.size() / 3 + (rings + 1) * (seg + 1) > CAP {
+      packed(meshes, cur)
+      cur = {ps: [], us: [], ns: [], idx: []}
+    }
+    let (ps, us, ns, idx) = (cur.ps, cur.us, cur.ns, cur.idx)
+    let v0 = ps.size() / 3
+    let cs = corners(body[k], p)
+    let low = cs.map(|c| c[4])
+    let left = cs.map(|c| c[5])
+    # each corner's neighbours it is within, a bit each
+    let within = []
+    let others = near[k].map(fn (o) {
+      let (ox, oy, oz, orr) = body[o]
+      let ri = inner(orr)
+      (ox, oy, oz, ri * ri)
+    })
+    for v in range(cs.size()) {
+      let (x, y, z, t, _, _) = cs[v]
+      let u = (v % (seg + 1)) / to_float(seg)
+      mut bits = 0
+      for q in range(others.size()) {
+        let (ox, oy, oz, ri2) = others[q]
+        let (dx, dy, dz) = (x - ox, y - oy, z - oz)
+        bits = bits | 1 << q if dx * dx + dy * dy + dz * dz < ri2
+      }
+      within.push(bits)
+      ps.extend([x, y, z])
+      # (a lifted corner is on its sphere still, at its latitude t)
+      let (nx, ny, nz) = normal_at(t, u)
+      ns.extend([nx, ny, nz])
+      us.extend([(x0 + 1 + u * w) / iw, (y0 + 1 + t * h) / ih])
+    }
+    for i in range(rings) {
+      for j in range(seg) {
+        let a = i * (seg + 1) + j
+        let b = a + seg + 1
+        for (t0, t1, t2) in [(a, b, a + 1), (a + 1, b, b + 1)] {
+          continue if low[t0] && low[t1] && low[t2]
+          continue if left[t0] || left[t1] || left[t2]
+          continue if within[t0] & within[t1] & within[t2] != 0
+          idx.extend([v0 + t0, v0 + t1, v0 + t2])
+        }
+      }
+    }
+  }
+  packed(meshes, cur)
+  {meshes, image: {w: atlas.w, h: atlas.h, px: atlas.px}}
+}
+
+# The mesh `m` ({ps, us, ns, idx}) packed onto `meshes`, unless it has none
+fn packed(meshes, m) {
+  return nil if m.idx.empty()
+  meshes.push({
+    positions: String.pack('f32', m.ps),
+    uvs: String.pack('f32', m.us),
+    normals: String.pack('f32', m.ns),
+    indices: String.pack('u16', m.idx),
+  })
+}
+
+export {of, corners, neighbours, inner, texels, grid, lights, skin, normal_at, LIFT_M, CAP}

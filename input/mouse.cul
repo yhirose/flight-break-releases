@@ -1,0 +1,145 @@
+# The mouse as a stick: a left click takes it, another
+# lets it go. Held, the pointer is hidden and locked to the window, and how
+# far the mouse has moved since it was taken is the stick's deflection, right
+# to roll right and toward the player to raise the nose; stopped, the stick
+# stays where it is. The wheel turns the elevator's trim, rolled toward the
+# player to raise the nose, or the other way when the player reverses it
+# (devices/mouse.toml, set by controls.cul). Let go of, the stick comes
+# back to centre at RETURN.
+#
+# It reads a view only where it is asked to (ui/play.cul, while the hands
+# fly), not with the devices' rows (controls.cul), which the menus' views
+# need not have a mouse for: Scene's mouse_pressed, mouse_dx, mouse_dy,
+# mouse_wheel and mouse_capture.
+
+# each axis's travel from the centre to full deflection, in window points,
+# and the curve it is shaped by (1 straight, more softer about the centre):
+# the pitch softer, as the gamepad's and the keys' are
+let ROLL = {travel: 400.0, curve: 1.8}
+let PITCH = {travel: 500.0, curve: 2.0}
+# how fast a surface let go of comes back to centre, deflections a second:
+# the mouse's stick (the keys' are each surface's own: pilot.cul's KEYS)
+let RETURN = 3.0
+# frames after the pointer is locked whose motion is not the player's (the
+# pointer's own jump to where it is locked)
+let SETTLE = 1
+
+class MouseStick {
+  new() {
+    @held = false
+    @settle = 0
+    # the travel from the centre, -1..1: right, and toward the player
+    @x = 0.0
+    @y = 0.0
+    @wheel = 0.0      # wheel notches not yet taken, nose up positive
+    @wheel_s = 0.0    # the player's seconds they were turned over
+    @reverse = false  # the wheel read the other way
+  }
+
+  get held() {
+    @held
+  }
+
+  # Read the wheel the other way from now on, or not
+  reverse_wheel(on) {
+    @reverse = on
+  }
+
+  # A frame of `dt` seconds with the hands flying
+  poll(view, dt) {
+    if view.mouse_pressed('left') {
+      return self.release(view) if @held
+      return self.take(view)
+    }
+    if !@held {
+      let back = RETURN * dt
+      @x = returned(@x, ROLL.curve, back)
+      @y = returned(@y, PITCH.curve, back)
+      return nil
+    }
+    if @settle > 0 {
+      @settle -= 1
+      return nil
+    }
+    @x = Math.clamp(@x + view.mouse_dx() / ROLL.travel, -1.0, 1.0)
+    @y = Math.clamp(@y + view.mouse_dy() / PITCH.travel, -1.0, 1.0)
+    # rolled toward the player (a negative delta) is nose up, as a trim
+    # wheel is, unless reversed
+    let notches = view.mouse_wheel()
+    @wheel += @reverse ? notches : -notches
+    @wheel_s += dt
+  }
+
+  # Taken, from the centre
+  take(view) {
+    view.mouse_capture(true)
+    @held = true
+    @settle = SETTLE
+    @x = 0.0
+    @y = 0.0
+    @wheel = 0.0
+    @wheel_s = 0.0
+  }
+
+  # Let go of: the pointer back, the stick coming back as it is polled on
+  release(view) {
+    return nil unless @held
+    view.mouse_capture(false)
+    @held = false
+    @wheel = 0.0
+    @wheel_s = 0.0
+  }
+
+  # Let go of and at centre at once (a flight started again, the bot taking
+  # over)
+  reset(view) {
+    self.release(view)
+    @x = 0.0
+    @y = 0.0
+  }
+
+  # The deflection of 'pitch' (nose up positive) or 'roll' (right
+  # positive), nil at centre, where the other devices have the surface
+  axis(action) {
+    let (at, shape) = match action {
+      'pitch' => (@y, PITCH),
+      'roll' => (@x, ROLL),
+      _ => (0.0, ROLL),
+    }
+    return nil if at == 0.0
+    shaped(at, shape.curve)
+  }
+
+  # Where the stick is while held, (right, toward the player), else nil
+  get position() {
+    @held ? (self.axis('roll') ?? 0.0, self.axis('pitch') ?? 0.0) : nil
+  }
+
+  # The wheel's notches since the last take, nose up positive, and the
+  # player's seconds they were turned over (the frames polled since), as
+  # (notches, seconds)
+  take_wheel() {
+    let out = (@wheel, @wheel_s)
+    @wheel = 0.0
+    @wheel_s = 0.0
+    out
+  }
+}
+
+# `v`'s size raised to `curve`, its sign kept
+fn shaped(v, curve) {
+  (v > 0.0 ? 1.0 : -1.0) * Math.abs(v) ** curve
+}
+
+# The travel whose deflection is `step` nearer centre than `travel`'s: it is
+# the surface that comes back at an even rate, not the travel under its curve
+fn returned(travel, curve, step) {
+  shaped(toward_zero(shaped(travel, curve), step), 1.0 / curve)
+}
+
+# `x` brought `step` nearer 0, not past it
+fn toward_zero(x, step) {
+  x > 0.0 ? Math.max(x - step, 0.0) : Math.min(x + step, 0.0)
+}
+
+export {MouseStick, ROLL, PITCH, RETURN}

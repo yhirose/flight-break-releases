@@ -1,0 +1,605 @@
+# The benches the steep roads lie on: the
+# terrain is a 100 m grid and a road is drawn on it, so a road across a
+# slope would lean with it, and the wheels with it. Where a road runs
+# across a slope steeper than ON (tools/benches.cul picks the sections, with
+# `sections`), its ground is cut and filled: the road's top, as wide as the
+# road and its sidewalks, lies level across at the road's height along it,
+# and from its edges banks go down or up at SLOPE to the ground. A bank
+# reaches BANK_M at the most: where the ground is steeper than the bank
+# would meet it there, a retaining wall stands at the bank's outer line,
+# drawn concrete as a pier's edge is (world/cut.cul walled).
+#
+# The ground of the benches is one rule, a cone of each piece of a road's
+# middle line: within the top's half width of it the road's height there,
+# beyond it SLOPE a metre up or down from that. A point the outer lines of
+# some benches hold is at the ground clamped between the highest of their
+# cones from below and the lowest from above, so where roads cross, run side
+# by side or a section ends, the ground goes on without a step. Where the
+# cones leave no room (two roads close at heights the banks cannot join),
+# the two that bind weigh by how near each is, its bank's rise: a top has
+# none and stays level, and between two tops the ground goes straight from
+# one to the other.
+#
+# A building on a slope steeper than its walls can take stands on a bench
+# too (world/footings.cul picks them): its
+# pad. A pad's middle line is a ring, closed (its lot, the rectangle round
+# the building, world/footings.cul box), and its top is the ring's inside,
+# level at one height; its banks and walls go out from the ring as a road's
+# go out from its top's edges, and its cones are a road's of no width, but
+# that a point inside the ring is on its top. So the pads of a row of houses
+# up a hill, and a pad by a road's bench, join by the one rule above.
+#
+# The terrain's cells are cut along each bench's top edges and outer line
+# (world/cut.cul cut_tile, tools/mesh.cul), a face of a cell holding the
+# benches whose outer line it is inside: `TileBenches` gives a tile's lines,
+# which benches a point's face is under and the ground they make there.
+
+import data from './data.cul'
+import poly from './polygon.cul'
+
+# The cross slope of the ground (its rise across the road over the road's
+# width) a section of a road begins over and runs on above: a road leaning
+# less (0.2 is 0.7 m across 7 m) shows no lean at the scenery's scale.
+let ON = 0.2
+let OFF = 0.1
+# Sections of a road closer than this along it are one.
+let GAP_M = 40.0
+# How far apart along a road its cross slope is looked at.
+let SAMPLE_M = 10.0
+# The banks' slope, metres a metre (56 degrees, steeper than the hills'
+# steepest bit of ground the grid has, gentler than world/cut.cul's walls).
+let SLOPE = 1.5
+# How far out from the top's edge a bank reaches at the most: its outer line.
+let BANK_M = 15.0
+# How far out from the top's edge a bench's cone is looked at: its outer
+# line and a margin (the line's point on a bend's inner side can stand off
+# a short piece's end).
+let REACH_M = BANK_M + 2.0
+# The largest turn between two points of a round of a bench's lines: a join
+# on a bend's outer side, and an end, which a point ahead closes. Each point
+# of the lines is a few triangles more in the terrain's meshes.
+let ARC = Math.pi / 4.0
+let END_ARC = Math.pi / 2.0
+# How far, metres, a bench's middle line may be straightened before its
+# lines are drawn round it: its points where it crosses the grid's lines
+# (tools/benches.cul) lie on its straight pieces, but for a rounding.
+let STRAIGHT_M = 0.02
+
+# The sections of a road to bench, from its samples along it in order,
+# [(cross slope, length along)]: [(start, end)] metres along, each from the
+# sample over `on` to the next at `off` or under, those less than `gap`
+# apart one.
+fn sections(samples, on = ON, off = OFF, gap = GAP_M) {
+  let found = []
+  mut at = 0.0
+  mut open = nil
+  for (g, len) in samples {
+    if open == nil && g > on {
+      open = at
+    } else if open != nil && g <= off {
+      found.push((open, at))
+      open = nil
+    }
+    at += len
+  }
+  found.push((open, at)) if open != nil
+  let out = []
+  for (a, b) in found {
+    if !out.empty() && a - out[-1][1] < gap {
+      out[out.size() - 1] = (out[-1][0], b)
+    } else {
+      out.push((a, b))
+    }
+  }
+  out
+}
+
+# --- a bench's lines ----------------------------------------------------------
+
+# The points round `(px, py)` at `d` from it, from the way `a` to the way
+# `b` (unit vectors), turning clockwise (`dir` -1) or counter-clockwise (1),
+# `arc` at the most between two; with the ends when `ends`.
+fn round(px, py, a, b, d, dir, ends, arc = ARC) {
+  let from = Math.atan2(a[1], a[0])
+  mut sweep = to_float(dir) * (Math.atan2(b[1], b[0]) - from)
+  sweep -= 2.0 * Math.pi * Math.floor(sweep / (2.0 * Math.pi))
+  # a join turns less than half round: more is a rounding the wrong way
+  sweep = 0.0 if ends && sweep > Math.pi
+  let steps = Math.max(1, to_long(Math.ceil(sweep / arc - 1.0e-9)))
+  let out = []
+  for k in (ends ? 0 : 1)..=(ends ? steps : steps - 1) {
+    let t = from + to_float(dir) * sweep * to_float(k) / to_float(steps)
+    out.push(px + d * Math.cos(t))
+    out.push(py + d * Math.sin(t))
+  }
+  out
+}
+
+# The line round the polyline `xy` (a flat [x, y, ...]) at `d` from it, a
+# ring: its left side, round its end, its right side back and round its
+# start, round on a bend's outer side; its points on whole units, the
+# polyline straightened within `straight` first. Clockwise, and where `d` is
+# more than a bend's radius its inner side crosses itself: a point is inside
+# where it winds round it (`winds`).
+fn outline(xy, d, straight = 0.0) {
+  let p = straightened(xy, straight)
+  let n = p.size() / 2
+  if n == 1 {
+    # a point: round it
+    let east = [1.0, 0.0]
+    let west = [-1.0, 0.0]
+    return rounded(round(p[0], p[1], east, west, d, -1, true) +
+      round(p[0], p[1], west, east, d, -1, false))
+  }
+  # each segment's way and the normal on its left
+  let way = range(n - 1).map(fn (i) {
+    let (dx, dy) = (p[2 * i + 2] - p[2 * i], p[2 * i + 3] - p[2 * i + 1])
+    let l = Math.sqrt(dx * dx + dy * dy)
+    [dx / l, dy / l]
+  }).collect()
+  let left = way.map(|w| [-w[1], w[0]])
+  let at = |i, v| [p[2 * i] + d * v[0], p[2 * i + 1] + d * v[1]]
+  let joined = |i, a, b| joined_at(p[2 * i], p[2 * i + 1], a, b, d)
+  let l_side = at(0, left[0])
+  let r_side = at(0, neg(left[0]))
+  for i in 1..n - 1 {
+    let (a, b) = (left[i - 1], left[i])
+    let turn = way[i - 1][0] * way[i][1] - way[i - 1][1] * way[i][0]
+    if turn < 0.0 {
+      # a bend to the right: the left side round it
+      l_side.extend(round(p[2 * i], p[2 * i + 1], a, b, d, -1, true))
+      r_side.extend(joined(i, neg(a), neg(b)))
+    } else {
+      l_side.extend(joined(i, a, b))
+      r_side.extend(round(p[2 * i], p[2 * i + 1], neg(a), neg(b), d, 1, true))
+    }
+  }
+  let last = left[n - 2]
+  l_side.extend(at(n - 1, last))
+  r_side.extend(at(n - 1, neg(last)))
+  let back = range(r_side.size() / 2).flat_map(|i| {
+    let j = r_side.size() / 2 - 1 - i
+    [r_side[2 * j], r_side[2 * j + 1]]
+  }).collect()
+  rounded(l_side +
+    round(p[2 * n - 2], p[2 * n - 1], last, neg(last), d, -1, false, END_ARC) +
+    back +
+    round(p[0], p[1], neg(left[0]), left[0], d, -1, false, END_ARC))
+}
+
+fn neg(v) {
+  [-v[0], -v[1]]
+}
+
+# The one point at `d` from (px, py) between the normals `a` and `b` (unit
+# vectors) on a bend's inner side: where the two sides meet (their mean's
+# way, as far as the bend lets them meet), no further than twice `d` (a
+# hairpin's sides cross far off).
+fn joined_at(px, py, a, b, d) {
+  let (mx, my) = (a[0] + b[0], a[1] + b[1])
+  let l = Math.sqrt(mx * mx + my * my)
+  return [px + d * a[0], py + d * a[1]] if l < 1.0e-9
+  let far = Math.min(2.0, 2.0 / l) * d / l
+  [px + far * mx, py + far * my]
+}
+
+# The line round the ring `xy` (a flat [x, y, ...], closed, either way
+# round) at `d` outside it, a ring counter-clockwise: round each corner that
+# turns out, one point at each that turns in; its points on whole units. A
+# point is inside it (`winds`) where it is within `d` of the ring or inside
+# the ring.
+fn grown(xy, d) {
+  let p = poly.ccw(xy)
+  let n = p.size() / 2
+  let way = range(n).map(fn (i) {
+    let j = (i + 1) % n
+    let (dx, dy) = (p[2 * j] - p[2 * i], p[2 * j + 1] - p[2 * i + 1])
+    let l = Math.sqrt(dx * dx + dy * dy)
+    [dx / l, dy / l]
+  }).collect()
+  # the normal of each edge out of the ring (on its right, as it runs
+  # counter-clockwise)
+  let out = way.map(|w| [w[1], -w[0]])
+  let pts = []
+  for i in 0..n {
+    let (a, b) = (out[(i + n - 1) % n], out[i])
+    let w = way[(i + n - 1) % n]
+    let turn = w[0] * way[i][1] - w[1] * way[i][0]
+    let (px, py) = (p[2 * i], p[2 * i + 1])
+    pts.extend(turn > 0.0
+      ? round(px, py, a, b, d, 1, true)
+      : joined_at(px, py, a, b, d))
+  }
+  rounded(pts)
+}
+
+# The polyline `xy` without a point twice in a row, nor a point within `tol`
+# of the line from the point kept before it to the next.
+fn straightened(xy, tol) {
+  let n = xy.size() / 2
+  let p = [xy[0], xy[1]]
+  for i in 1..n {
+    let (x, y) = (xy[2 * i], xy[2 * i + 1])
+    continue if p[-2] == x && p[-1] == y
+    if i < n - 1 && tol > 0.0 {
+      let (ax, ay, bx, by) = (p[-2], p[-1], xy[2 * i + 2], xy[2 * i + 3])
+      let (dx, dy) = (bx - ax, by - ay)
+      let l = Math.sqrt(dx * dx + dy * dy)
+      let along = ((x - ax) * dx + (y - ay) * dy) / (l * l)
+      continue if l > 0.0 &&
+        along > 0.0 &&
+        along < 1.0 &&
+        Math.abs(dx * (y - ay) - dy * (x - ax)) / l < tol
+    }
+    p.push(x)
+    p.push(y)
+  }
+  p
+}
+
+# The ring `pts` on whole units, no point twice in a row (nor the last as the
+# first).
+fn rounded(pts) {
+  mut out = []
+  for i in 0..pts.size() / 2 {
+    let (
+      x,
+      y,
+    ) = (to_float(Math.round(pts[2 * i])), to_float(Math.round(pts[2 * i + 1])))
+    continue if !out.empty() && out[-2] == x && out[-1] == y
+    out.push(x)
+    out.push(y)
+  }
+  while out.size() > 2 && out[0] == out[-2] && out[1] == out[-1] {
+    out = out.slice(0, out.size() - 2)
+  }
+  out
+}
+
+# Whether (x, y) is inside the ring `pts`: it winds round the point.
+fn winds(pts, x, y) {
+  let m = pts.size() / 2
+  mut w = 0
+  for k in 0..m {
+    let l = (k + 1) % m
+    let (
+      ax,
+      ay,
+      bx,
+      by,
+    ) = (pts[2 * k], pts[2 * k + 1], pts[2 * l], pts[2 * l + 1])
+    let side = (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+    if ay <= y {
+      w += 1 if by > y && side > 0.0
+    } else {
+      w -= 1 if by <= y && side < 0.0
+    }
+  }
+  w != 0
+}
+# `v` on `line` when it is within a rounding of it
+fn on(v, line) {
+  Math.abs(v - line) < 1.0e-6 ? line : v
+}
+
+# The ring `pts` cut to the square from (0, 0) to (side, side): [{pts,
+# closed}], the ring itself when it is all inside, else its pieces inside,
+# each ending on the square's border, exactly on it; and each of its points
+# on the border alone, a piece of one point. Where the ring only touches the
+# border or runs along it, the tile on its other side has no piece there,
+# and the cells of both have its points on their sides (world/cut.cul
+# cut_tile) from these.
+fn clipped(pts, side) {
+  let m = pts.size() / 2
+  let inside = |x, y| x >= 0.0 && y >= 0.0 && x <= side && y <= side
+  let lone = range(m).filter(fn (k) {
+    let (x, y) = (pts[2 * k], pts[2 * k + 1])
+    inside(x, y) && (x == 0.0 || y == 0.0 || x == side || y == side)
+  }).map(|k| {pts: [pts[2 * k], pts[2 * k + 1]], closed: false}).collect()
+  return [{pts, closed: true}] +
+    lone if range(m).all(|k| inside(pts[2 * k], pts[2 * k + 1]))
+  let pieces = []
+  mut cur = []
+  let flush = fn () {
+    pieces.push(cur) if cur.size() >= 4
+    cur = []
+  }
+  # whether the first piece begins at the ring's first point, so the last
+  # piece, ending there, goes on into it
+  mut first_open = false
+  for k in 0..m {
+    let l = (k + 1) % m
+    let (
+      ax,
+      ay,
+      bx,
+      by,
+    ) = (pts[2 * k], pts[2 * k + 1], pts[2 * l], pts[2 * l + 1])
+    let part = poly.part_in(ax, ay, bx, by, 0.0, 0.0, side, side)
+    if part == nil || part[1] <= part[0] {
+      flush()
+      continue
+    }
+    let (t0, t1) = part
+    let (dx, dy) = (bx - ax, by - ay)
+    let point = |t| t == 0.0
+      ? [ax, ay]
+      : t == 1.0
+        ? [bx, by]
+        : [on(on(ax + t * dx, 0.0), side), on(on(ay + t * dy, 0.0), side)]
+    if t0 > 0.0 || cur.empty() {
+      flush()
+      first_open = true if k == 0 && t0 == 0.0
+      cur = point(t0)
+    }
+    cur.extend(point(t1))
+    flush() if t1 < 1.0
+  }
+  if first_open && !pieces.empty() && cur.size() >= 4 {
+    # the last piece runs on into the first
+    pieces[0] = cur + pieces[0].slice(2, pieces[0].size())
+  } else {
+    flush()
+  }
+  pieces.map(|q| {pts: q, closed: false}) + lone
+}
+
+# --- a tile's benches -------------------------------------------------------------
+
+# Whether the ground of a section's bench can reach the square (x0, y0)-(x1,
+# y1): a piece of its middle line `xy` (a flat [x, y, ...], `unit` a metre)
+# comes within its cones' reach (`TileBenches.height`'s: its top's half
+# width `half` and REACH_M, metres) of it. A tile keeps every section that
+# reaches it whole (tools/benches.cul), so the tiles that share one draw the
+# same lines round it (`outline`, its ends and straightening its own) and
+# give the ground there the height of the same cones. A pad's (`closed`) is
+# its ring, its last point joined to its first.
+fn reaches(xy, half, unit, x0, y0, x1, y1, closed = false) {
+  let r = (half + REACH_M) * unit
+  let n = xy.size() / 2
+  range(closed ? n : n - 1).any(fn (i) {
+    let j = (i + 1) % n
+    poly.part_in(
+      xy[2 * i],
+      xy[2 * i + 1],
+      xy[2 * j],
+      xy[2 * j + 1],
+      x0 - r,
+      y0 - r,
+      x1 + r,
+      y1 + r,
+    ) !=
+      nil
+  })
+}
+
+# Whether (x, y) is inside the ring `ring` whose box is `e` (poly.extent's),
+# nil for none.
+fn within(e, ring, x, y) {
+  e != nil &&
+    x >= e[0] &&
+    x <= e[1] &&
+    y >= e[2] &&
+    y <= e[3] &&
+    winds(ring, x, y)
+}
+
+# The benches whose ground reaches a tile, in the units its cells are cut in:
+# `runs` [{half, xy, h, closed}] (data.benches': the half width of a bench's
+# top in metres, its middle line in units from the tile's south-west corner,
+# its height at each point, and whether it is a pad, its middle line a
+# building's lot, closed, and its top the ring's inside), the tile `side`
+# units across, `unit` units a metre, its cells `cell` units across.
+class TileBenches {
+  new(@runs, @side, @unit, cell) {
+    # each bench's outer line, its box, the benches filed by the cells their
+    # box covers, and the lines the tile's cells are cut along, drawn when
+    # first asked for (`drawn`)
+    @outer = nil
+    @boxes = nil
+    @cones = nil
+    @drawn_lines = nil
+    # a pad's box (nil for a road's), for whether a point is on its top
+    @pad_boxes = runs.map(|r| r.closed ? poly.extent(r.xy) : nil)
+    # the pieces of the middle lines (ax, ay, bx, by, ha, hb), their bench
+    # and their number along its line, filed by the cells they can reach a
+    # point of
+    @n = to_long(Math.round(side / cell))
+    @cell = cell
+    @segs = []
+    @bench = []
+    @piece = []
+    @filed = range(@n * @n).map(|_| []).collect()
+    for b, r in runs.enumerate() {
+      let reach = (r.half + REACH_M) * unit
+      let n = r.xy.size() / 2
+      for i in 0..(r.closed ? n : n - 1) {
+        let next = (i + 1) % n
+        let (
+          ax,
+          ay,
+          bx,
+          by,
+        ) = (r.xy[2 * i], r.xy[2 * i + 1], r.xy[2 * next], r.xy[2 * next + 1])
+        let s = @bench.size()
+        @segs.extend([ax, ay, bx, by, r.h[i], r.h[next]])
+        @bench.push(b)
+        @piece.push(i)
+        let cells = |lo, hi| (
+          Math.max(0, to_long(Math.floor((lo - reach) / cell))),
+          Math.min(@n - 1, to_long(Math.floor((hi + reach) / cell))),
+        )
+        # a pad's piece reaches every point on its top too, however far
+        # inside the ring: filed by the ring's box
+        let (
+          x0,
+          x1,
+          y0,
+          y1,
+        ) = r.closed
+          ? @pad_boxes[b]
+          : (
+            Math.min(ax, bx),
+            Math.max(ax, bx),
+            Math.min(ay, by),
+            Math.max(ay, by),
+          )
+        let (i0, i1) = cells(x0, x1)
+        let (j0, j1) = cells(y0, y1)
+        for j in j0..=j1 {
+          for i in i0..=i1 {
+            @filed[j * @n + i].push(s)
+          }
+        }
+      }
+    }
+  }
+
+  # Each bench's outer line and its box, the benches filed by the cells
+  # their box covers, and the lines the tile's cells are cut along: each
+  # bench's top edges and outer line, cut to the tile (a pad's top edge is
+  # its ring).
+  drawn() {
+    return if @outer != nil
+    let straight = STRAIGHT_M * @unit
+    @outer = @runs.map(|r| r.closed
+      ? grown(r.xy, BANK_M * @unit)
+      : outline(r.xy, (r.half + BANK_M) * @unit, straight))
+    @boxes = @outer.map(|o| poly.extent(o))
+    @cones = range(@n * @n).map(|_| []).collect()
+    for b, (x0, x1, y0, y1) in @boxes.enumerate() {
+      let (i0, j0) = self.cell_of(x0, y0)
+      let (i1, j1) = self.cell_of(x1, y1)
+      for j in j0..=j1 {
+        for i in i0..=i1 {
+          @cones[j * @n + i].push(b)
+        }
+      }
+    }
+    @drawn_lines = []
+    for b, r in @runs.enumerate() {
+      let top = r.closed ? r.xy : outline(r.xy, r.half * @unit, straight)
+      for ring in [top, @outer[b]] {
+        for piece in clipped(ring, @side) {
+          @drawn_lines.push({pts: piece.pts, closed: piece.closed, level: nil})
+        }
+      }
+    }
+  }
+
+  # the lines to cut the tile's cells along (world/cut.cul cut_tile's)
+  get lines() {
+    self.drawn()
+    @drawn_lines
+  }
+
+  # The cell (i, j) that holds (x, y), the tile's edge cells holding what is
+  # past them.
+  cell_of(x, y) {
+    (
+      Math.clamp(to_long(Math.floor(x / @cell)), 0, @n - 1),
+      Math.clamp(to_long(Math.floor(y / @cell)), 0, @n - 1),
+    )
+  }
+
+  # The benches whose outer line holds (x, y), by their number, in order.
+  cones_at(x, y) {
+    self.drawn()
+    let (i, j) = self.cell_of(x, y)
+    @cones[j * @n + i].filter(|b| within(@boxes[b], @outer[b], x, y))
+  }
+
+  # The ground at (x, y) the benches whose outer line holds it make of the
+  # ground `base` under them.
+  ground(x, y, base) {
+    let cones = self.cones_at(x, y)
+    cones.empty() ? base : self.height(x, y, base, cones)
+  }
+
+  # The pieces of the middle lines filed for (x, y): those that can reach it.
+  near(x, y) {
+    let (i, j) = self.cell_of(x, y)
+    @filed[j * @n + i]
+  }
+
+  # How far (x, y) is from piece `s` of the middle lines, in units, and how
+  # far along it from its start it is across from it, the piece's share.
+  off(s, x, y) {
+    let q = 6 * s
+    let (ax, ay, bx, by) = (@segs[q], @segs[q + 1], @segs[q + 2], @segs[q + 3])
+    let (dx, dy) = (bx - ax, by - ay)
+    let l2 = dx * dx + dy * dy
+    let t = l2 > 0.0
+      ? Math.clamp(((x - ax) * dx + (y - ay) * dy) / l2, 0.0, 1.0)
+      : 0.0
+    let (ex, ey) = (ax + t * dx - x, ay + t * dy - y)
+    (Math.sqrt(ex * ex + ey * ey), t)
+  }
+
+  # Whether (x, y) is on bench `b`'s top inside its edges: inside a pad's
+  # outline (never on a road's, whose top is its width about its line).
+  inside(b, x, y) {
+    within(@pad_boxes[b], @runs[b].xy, x, y)
+  }
+
+  # How far (x, y) is from the top of piece `s`'s bench about the piece, in
+  # units (0 on its top), and how far along the piece it is across from it.
+  from_top(s, x, y) {
+    let b = @bench[s]
+    let (d, t) = self.off(s, x, y)
+    (self.inside(b, x, y) ? 0.0 : Math.max(0.0, d - @runs[b].half * @unit), t)
+  }
+
+  # The pieces of the benches' middle lines whose top comes within `margin`
+  # metres of (x, y) (REACH_M at the most): [(bench, piece)], a piece by its
+  # number along its bench's middle line.
+  tops_at(x, y, margin = 0.0) {
+    self
+      .near(x, y)
+      .filter(|s| self.from_top(s, x, y)[0] <= margin * @unit)
+      .map(|s| (@bench[s], @piece[s]))
+  }
+
+  # The ground at (x, y) the benches `cones` make of the ground `base`
+  # there, metres: `base` clamped between the highest of their cones from
+  # below and the lowest from above; where those cross, between the two,
+  # each weighing as the other's rise there (the nearer's the more).
+  height(x, y, base, cones) {
+    mut (lo, hi) = (-Math.inf, Math.inf)
+    # the rise of the cone each of them is
+    mut (lo_rise, hi_rise) = (0.0, 0.0)
+    for s in self.near(x, y) {
+      let b = @bench[s]
+      continue if !cones.contains(b)
+      let (d, t) = self.from_top(s, x, y)
+      continue if d > REACH_M * @unit
+      let q = 6 * s
+      let h = @segs[q + 4] + t * (@segs[q + 5] - @segs[q + 4])
+      let rise = d / @unit * SLOPE
+      if h - rise > lo {
+        lo = h - rise
+        lo_rise = rise
+      }
+      if h + rise < hi {
+        hi = h + rise
+        hi_rise = rise
+      }
+    }
+    cond {
+      lo == -Math.inf => base,
+      lo <= hi => Math.clamp(base, lo, hi),
+      lo_rise + hi_rise == 0.0 => (lo + hi) / 2.0,
+      _ => (lo * hi_rise + hi * lo_rise) / (lo_rise + hi_rise),
+    }
+  }
+}
+
+# The benches of tile `k` in benches.bin `src` (its bytes or a data.Tiled),
+# in the decimetres its cells are cut in (tools/mesh.cul), the cells `cell`
+# metres across.
+fn of_tile(src, k, tile, cell) {
+  let unit = 1.0 / data.DM
+  TileBenches(data.benches(src, k), tile * unit, unit, cell * unit)
+}
+
+export {ON, OFF, GAP_M, SAMPLE_M, SLOPE, BANK_M, REACH_M, sections, outline, grown, winds, clipped, reaches, TileBenches, of_tile}

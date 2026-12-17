@@ -1,0 +1,87 @@
+# One of the Goethals Bridge's two spans (the replacement, 2017), the north:
+# as the south span (goethals_south.toml), its own approaches.
+#
+# On its carriageway's line in OpenStreetMap (© OpenStreetMap contributors),
+# the middle of the Arthur Kill between the shores of the water polygons; the
+# approaches measured as the south span's.
+name = "Goethals Bridge, north span"
+at = [40.634136, -74.194507]
+angle = -35.1
+kind = "cable_stayed"
+main = 274
+side = 153
+
+# Three 12 ft lanes, a 12 ft shoulder on the right and a 5 ft one on the
+# left, 53 ft (16.15 m) between the barriers (HNTB, "Goethals Bridge
+# Replacement Program"). The shared path 10 ft (3.0 m) wide outside the
+# stays on its north edge (HNTB; Pedelta, "Goethals Bridge Replacement
+# Project"; photographed: Commons "Goethals Br empty walkway jeh.jpg"),
+# carried out past the deck's edge beyond a band of steel grating about 1 m
+# wide where the stays are anchored (Pedelta; the photograph), its tall
+# outer fence not drawn (a strip starts from the deck's edge).
+[deck]
+# 53 ft between the barriers (HNTB) and the barriers (estimated)
+width = 17.4
+z = [42, 45]
+look = "concrete"
+roadways = [
+  # three 12 ft lanes between the 5 ft and the 12 ft shoulders (HNTB)
+  { y = -1.05, width = 11.0, lanes = 3, way = -1 },
+]
+strips = [
+  # the barriers along the edges, concrete posts and steel rails (the
+  # photograph above); their size estimated
+  { y = -8.35, width = 0.55, z = [0, 1.07], look = "concrete" },
+  { y = 8.35, width = 0.55, z = [0, 1.07], look = "concrete" },
+  # the path out from the edge: the grating band (about 1 m, estimated)
+  # and the path 10 ft wide (HNTB) beyond it, as one slab; its depth and
+  # its step estimated
+  { y = 10.7, width = 4.0, z = [-0.4, 0.1], look = "concrete", road = "sidewalk" },
+  # the grating band over its inner metre
+  { y = 9.2, width = 1.0, z = [-0.3, 0.11], look = "steel" },
+]
+
+# each station [beyond the deck's end, across, height], west then east
+[approach]
+ends = [
+  [
+    [275, 0.0, 27.7],
+    [348, -0.1, 23.3],
+    [442, 3.9, 17.7],
+    [525, 13.0, 12.7],
+    [599, 25.9, 8.2],
+    [683, 45.8, 3.0],
+  ],
+  [
+    [99, -0.2, 39.1],
+    [172, 0.1, 34.7],
+    [245, 2.0, 30.3],
+    [318, 5.2, 25.9],
+    [390, 9.9, 21.6],
+    [463, 16.3, 17.2],
+    [572, 26.2, 10.7],
+    [699, 37.3, 3.0],
+  ],
+]
+look = "concrete"
+piers = { every = 60, size = 3, look = "concrete" }
+
+[tower]
+type = "legged"
+legs = [-8.5, 8.5]
+foot = [5, 4]
+head = [3.5, 3]
+lean = 3
+top = 83
+struts = [[60, 64, 3]]
+look = "concrete"
+pier = { top = 6, look = "concrete" }
+
+[stays]
+y = [-8.5, 8.5]
+count = 8
+from = [48, 80]
+main = [25, 130]
+side = [25, 120]
+radius = 0.3
+look = "white"

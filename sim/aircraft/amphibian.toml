@@ -1,0 +1,357 @@
+# Amphibious light-sport aircraft (ICON A5 class): a high wing, a pusher
+# propeller above the cabin and a retractable gear. Published figures where
+# the comments say so (the A5's sample POH, ICON's site, Plane & Pilot); the
+# stall, the drag and the speeds the bot flies are fitted to
+# the class's published performance (tests/sim/test_amphibian_performance.cul);
+# every other number is a textbook estimate scaled from the trainer.
+# Units: SI, radians. Control commands are -1..1 (throttle, brake 0..1).
+# Signs follow the body frame (x forward, y right, z down):
+#   +elevator nose up, +aileron roll right, +rudder nose right.
+
+name = "amphibian"
+
+[mass]
+mass = 685.0           # kg, max takeoff weight (1,510 lb, published)
+# the trainer's, scaled by the mass and the squares of the span and length
+ixx = 785.0            # kg m^2
+iyy = 800.0
+izz = 1350.0
+
+[geometry]
+wing_area = 12.54      # m^2 (135 ft^2, published)
+span = 10.61           # m (34.8 ft, published)
+chord = 1.18           # m, area / span
+wing_z = -0.9          # a high wing: above the CG, body z (m)
+
+[lift]
+cl0 = 0.50
+cl_alpha = 5.0         # per rad (aspect ratio 9)
+cl_q = 3.9
+alpha_stall = 0.32     # rad, flaps up: VS1 45 KCAS (published)
+alpha_stall_flap = -0.04
+stall_sharpness = 40.0
+post_stall_cl = 1.0
+flap_cl = 0.60         # at full flap: VS0 39 KCAS (published)
+ground_effect_cl = 0.2
+
+[drag]
+cd0 = 0.042            # gear up: full throttle at sea level makes the published 95 KTAS
+induced_k = 0.050      # 1 / (pi e AR), e 0.7
+flap_cd = 0.040
+beta_cd = 0.17
+post_stall_cd = 1.3
+
+[side]
+cy_beta = -0.31
+cy_rudder = -0.05
+
+[pitch]
+cm0 = 0.04
+cm_alpha = -0.89
+cm_q = -12.4
+cm_elevator = 0.45
+cm_trim = 0.20
+cm_flap = 0.02
+
+[roll]
+cl_beta = -0.089
+cl_p = -0.47
+cl_r = 0.096
+cl_aileron = 0.046
+cl_rudder = -0.004
+
+[yaw]
+cn_beta = 0.065
+cn_r = -0.099
+cn_p = -0.03
+# adverse yaw: 0.035 of cl_aileron, as the trainer's (none is published
+# for the A5)
+cn_aileron = -0.0016
+cn_beta_fin = 0.10     # the fin's own cn_beta: the fuselage takes some 0.035 back
+cn_rudder = 0.018
+
+[engine]
+kind = "piston"
+# 100 hp (74.6 kW) at the propeller's 2,400 rpm, as the trainer's table has
+# it: the torque is the same at any rpm and the power follows the rpm
+power = 74600.0        # W
+rpm_power = 2400.0
+prop_efficiency = 0.75
+static_thrust = 1700.0 # N, standing still at full power (none is published: about 380 lbf, fitted to the POH 5.6 runway ground roll, 640 ft at sea level on a standard day, flown as its 4.10.1 has it; the bot lifts off some 4 kt past its rotation, so it rolls a fifth further)
+prop_drag_area = 0.2   # m^2 of drag from a windmilling prop at idle
+static_rpm = 2250.0
+rpm_idle = 1000.0
+rpm_max = 2450.0
+rpm_tau = 0.4          # s
+# The thrust line runs high above the CG (the propeller sits above the
+# cabin), but the A5 shows "the near total absence of pitch/power coupling
+# related to its high thrust line ... adding power doesn't create a
+# noticeable nose-down moment" (AOPA Pilot, 2015-08-05, "Icon A5"); "power
+# changes in the pattern required no real trim changes" (Plane & Pilot):
+# its T-tail sits in the propeller's slipstream ("keeps the elevator and
+# rudder in the propeller slipstream", AOPA), whose push on the tail grows
+# with the thrust and balances the high line's. The model's slipstream
+# scales only the elevator's and the trim's bite (fdm.air_forces); the
+# thrust's one height stands for the high line and the tail's own load in
+# the slipstream together: the CG's
+thrust_z = 0.0         # m below the CG: the thrust line and the tail's load in the slipstream together
+# What the cockpit hears its periods by (sim/sound.cul): the Rotax 912 iS
+# is a four-cylinder four-stroke that turns the propeller through a
+# reduction gearbox of 2.43 (Rotax's 912 iS Sport datasheet), its
+# crankshaft at some 5,800 rpm to the propeller's 2,400
+cylinders = 4
+gear_ratio = 2.43      # the crankshaft's revolutions to each of the propeller's
+
+# A pusher turning counter-clockwise seen from the cockpit: the Rotax 912's
+# propeller shaft turns counter-clockwise seen facing its flange (Rotax 912
+# Operator's Manual), which faces aft here, and the A5's Sensenich
+# 3B0R5L68C is the 68 in three-blade made for pushers, "a counter-clockwise
+# version ... for pusher aircraft" (Sensenich; the POH's preflight turns
+# it "CCW (behind prop facing forward)"): its torque rolls it right and
+# P-factor yaws it right, the mirror of the trainer's. The propeller sits
+# behind the wing, so its swirl does not roll the wing back (the whole of
+# the engine's torque rolls the airframe). The T-tail sits in the
+# slipstream ("keeps the elevator and rudder in the propeller slipstream",
+# AOPA): the elevator and the rudder bite harder with the power.
+# The swirl on the fin yaws it left, not right: the fin stands across the
+# slipstream's axis, more of it below. The POH's side view (figure 6-1,
+# scaled by its fuselage stations; its 3-view gives the stabilizer's 7.3
+# ft) has the propeller's axis 5.6 ft up and the fin from the boom at some
+# 2.9 ft up to the stabilizer: in the slipstream (at the fin, 1.4
+# diameters behind the disc, momentum theory's far wake of 0.7 of its
+# radius), 0.45 m of the fin stands above the axis and 0.6 m below,
+# its chord there near twice the top's, so the mean height of its area in
+# the slipstream is -0.42 of a fin's standing wholly above it (engine.cul;
+# the share of it in the slipstream is tail_in_slipstream's); nothing ahead of the
+# propeller takes the swirl back. Standing at full power it wants about a
+# quarter of right rudder (the trainer's a third), and right rudder holds
+# the take-off roll straight, as a tractor's does. In print no account says
+# which way it swings: the POH's take-offs ask no rudder ("Throttle—MAX",
+# 4.10 and 4.11; the short field's brakes held to full power and let go),
+# "the rudder is authoritative with moderate pressure" in the water
+# take-off (AOPA), and it "had no problem tracking straight" in a 7-knot
+# crosswind (Plane & Pilot). No rudder or aileron trim: a tab bent at the
+# factory on one aileron ("the tab length is selected at the factory", the
+# A5-B POH 7.3.2), set in cruise (below).
+[propeller]
+diameter = 1.73        # m (68 in, Sensenich 3B0R5L68C)
+blades = 3             # the A5's composite three-blade, as built until the four-blade of 2023 (AIN, 2023-07-28)
+clockwise = false      # seen from the cockpit: counter-clockwise, a pusher's
+torque_roll = 1.0      # share of the engine's torque left to roll the airframe
+# about half of the T-tail's elevator and rudder in it (above)
+tail_in_slipstream = 0.5  # share of the elevator and the rudder in the slipstream (engine.cul)
+swirl_at_fin = -0.42   # the torque's swirl left at the fin: all of it, on a fin more below the axis than above (above)
+p_factor = 5.5
+torque_j1 = 0.2
+torque_j2 = -0.6
+
+# The engine's torque rolls the aircraft right, and the swirl on the fin
+# yaws it left more than P-factor yaws it right at cruise: the factory's
+# aileron tab and the fin's offset balance them there (80 KIAS level, the ball centred with neither aileron nor
+# rudder), as the A5's maintenance manual sets its tab in trimmed level
+# flight at 75 KIAS
+[rigging]
+cn0 = 0.001110         # yaw coefficient, nose right (the fin's offset)
+cl0 = -0.002173        # roll coefficient, left wing down (the aileron tab)
+
+[flaps]
+detents = [0.0, 15.0, 30.0]  # degrees: up, takeoff, landing
+labels = ['UP', '15', '30']  # the stages as the cockpit names them, for the HUD
+full = 30.0
+rate = 4.3
+
+# The retractable gear (sim/README.md, "Gear"); on water the hull carries it
+[gear]
+transit_s = 8.0        # s, up or down
+cd = 0.006             # drag coefficient of the gear down
+
+# Contact points in the body frame (m from the CG, z down). Eight at most
+# (fdm.MAX_CONTACTS). Oleo struts on the three legs, about 0.5 of critical
+# damping for what each carries (some 335 kg on each main, 100 on the nose).
+# The nose wheel casters freely, and the aircraft steers on the ground by
+# its brakes, left and right apart (Plane & Pilot: "its free-castoring
+# nosewheel and differential braking"); the mains' track is 5.8 ft (the
+# sample POH; Plane & Pilot 5 ft 8 in).
+[[contacts]]
+name = "nose"
+pos = [1.5, 0.0, 1.0]
+wheel = true
+caster = true
+spring = 25000.0
+damper = 2400.0
+brake = false
+
+[[contacts]]
+name = "left main"
+pos = [-0.35, -0.885, 1.0]
+wheel = true
+steer = 0.0
+spring = 42000.0
+damper = 3700.0
+brake = true
+
+[[contacts]]
+name = "right main"
+pos = [-0.35, 0.885, 1.0]
+wheel = true
+steer = 0.0
+spring = 42000.0
+damper = 3700.0
+brake = true
+
+# The hull's keel, what a gear-up landing slides on. On the water the hull
+# carries the aircraft ([hull] below): the keel's points, the tail and the
+# wingtips meet no ground there (`water = false`), the tail and the
+# wingtips dipping in to scrape
+[[contacts]]
+name = "belly front"
+pos = [1.2, 0.0, 0.85]
+wheel = false
+water = false
+belly = true
+
+[[contacts]]
+name = "belly rear"
+pos = [-1.0, 0.0, 0.8]
+wheel = false
+water = false
+belly = true
+
+[[contacts]]
+name = "tail"
+pos = [-4.2, 0.0, -0.2]
+wheel = false
+water = false
+
+[[contacts]]
+name = "left wingtip"
+pos = [-0.2, -5.3, -0.9]
+wheel = false
+water = false
+
+[[contacts]]
+name = "right wingtip"
+pos = [-0.2, 5.3, -0.9]
+wheel = false
+water = false
+
+# The hull on the water (sim/fdm.cul's `hull`): its
+# stations, each with the waterplane it floats on and its beam, and the
+# water's coefficients on them. The keel's two stations are the belly's
+# points; the sponsons beside the cabin hold the wings level. Fitted to the
+# published distances on the water (ICON's site: takeoff 840 ft, landing
+# 700 ft; tests/sim/test_amphibian_water.cul).
+[hull]
+side_drag = 1.0        # across the keel, on the same terms as a station's drag
+damping = 1500.0       # N s/m per m^2 of waterplane, the heave's
+depth = 0.6            # m: deeper, the station is all under
+
+# `area`: m^2 of waterplane; `beam`: m; `drag`: along the keel, per
+# (rho / 2) v^2 x beam x depth; `planing`: the lift on the same terms
+[[hull.stations]]
+name = "bow"
+pos = [1.6, 0.0, 0.75]
+area = 0.8
+beam = 1.0
+drag = 0.045
+planing = 0.2
+
+[[hull.stations]]
+name = "step"
+pos = [0.5, 0.0, 0.85]
+area = 1.4
+beam = 1.2
+drag = 0.045
+planing = 1.0
+
+[[hull.stations]]
+name = "stern"
+pos = [-1.6, 0.0, 0.6]
+area = 1.0
+beam = 1.0
+drag = 0.2
+planing = 0.2
+steer = -0.3          # rad at full rudder: the water rudder
+
+[[hull.stations]]
+name = "left sponson"
+pos = [-0.3, -1.6, 0.55]
+area = 0.5
+beam = 0.4
+drag = 0.06
+planing = 0.2
+
+[[hull.stations]]
+name = "right sponson"
+pos = [-0.3, 1.6, 0.55]
+area = 0.5
+beam = 0.4
+drag = 0.06
+planing = 0.2
+
+[tyres]
+roll = 0.02
+brake = 0.35
+lateral = 0.8
+stiffness = 150000.0
+damping = 3000.0
+relaxation = 0.12
+max_compression = 0.3
+
+[structure]
+spring = 120000.0
+damper = 12000.0
+friction = 0.5
+unload = 0.05
+slip_speed = 0.3
+crash_fpm = 1200.0
+
+[pilot]
+approach_kt = 51.9     # KIAS: the final's speed, 1.3 VS0 (the ACS's, not the POH's)
+approach_per_vs0 = 1.3
+touch_per_vs0 = 1.0
+fast_per_vs0 = 1.1
+# The landing (sim/landing_target.cul): flown onto the runway with no float,
+# touching down a little over its stall (40 to 43 KIAS). Held off to the
+# stall as the trainer is, the 15 kt crosswinds touch down at 125 to 135
+# fpm, over the 120 a skilled landing allows; flown on, at 89 to 105.
+flare_aim_m = -0.3
+alpha_max_deg = 9.0
+takeoff_flaps = 0      # flaps up from a runway (the A5-B POH 4.10.1: "Flaps—UP (0°)")
+rotate_kt = 50.0       # KIAS (the POH 4.10.1: "Rotate at 50 KIAS")
+initial_climb_kt = 58.0 # KIAS: VY (published)
+climb_kt = 58.0
+cruise_kt = 80.0
+final_kt = [62.0, 55.0]
+rotate_deg = 8.0
+rotate_dps = 3.0
+nose_down_dps = 2.0
+bank_max_deg = 25.0
+roll_dps = 5.0
+climb_fpm = 300.0      # some 0.8 of the full power climb at its cruise speed at 3000 ft (363 fpm), as the trainer's
+# The auto rudder's (pilots/auto_rudder.cul) rudder per aileron held off
+# the steady one: the adverse yaw met as a roll begins. Rolled in by the
+# keys at 65 and 85 kt clean and 55 kt at full flap, either way, it keeps
+# the most sideslip of the first 2 s at 0.8 deg, against some 3.4 deg with
+# none. tests/input/test_pilot.cul checks the roll-in at 65 kt
+rudder_per_aileron = 0.5
+# From the water (the POH 4.11.1, "Step Taxi/Takeoff"): full flap, and the
+# climb at 50 KIAS until the obstacles are cleared (its table 5.7: "climb
+# at 50 KIAS"). No rotation speed is given: off the water at 45 KIAS, 1.15
+# times the stall at full flap (39), as its short-field runway take-off
+# with half flap rotates (4.10.2)
+water_takeoff = {flaps = 2, rotate_kt = 45.0, climb_kt = 50.0}
+
+[speeds]
+# KIAS. No limit for the gear down is taken from the POH: none is flown
+# to
+flaps_extended = [85.0, 85.0]  # VFE at each stage past UP
+max_structural = 100.0
+never_exceed = 120.0   # VNE (published)
+
+# The stall warning the cockpit hears (sim/sound.cul): an
+# electric horn on the overhead console, set off by the angle of attack
+# some 3 kt above the stall (the A5 Founder's Edition POH, section 7). How
+# it sounds is not published
+[stall_warning]
+sound = "horn"

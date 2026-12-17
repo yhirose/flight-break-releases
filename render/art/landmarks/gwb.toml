@@ -1,0 +1,125 @@
+# The George Washington Bridge: x along it to Manhattan. Two towers of open
+# steel lattice 184 m over the water, 1067 m apart, each two tapering legs
+# under a portal; the deck from anchorage to anchorage (side spans of 186 m)
+# at 55 to 66 m, the upper deck's sides plain plate, under it the lower
+# deck's trusses; the cables in pairs over its edges, sagging to 80 m mid-span,
+# straight down the side spans.
+#
+# Along I-95's two carriageways on the bridge (roads.bin), centred on the
+# Hudson's water polygon there, which the main span spans, and across on the
+# middle of the bridge roads over the river.
+name = "George Washington Bridge"
+at = [40.851825, -73.953371]
+angle = -14.92
+kind = "suspension"
+main = 1067
+side = 186
+
+# The upper deck's sides a plain band of plate. Across it, from the middle:
+# a concrete median barrier, four 11 ft (3.35 m) lanes each way (Wikipedia,
+# George Washington Bridge: all lanes 11 ft; the upper level 90 ft, 27.4 m,
+# between its curbs), a steel railing, and a sidewalk on each side between
+# the two cables of its pair, their suspenders along both its railings
+# (photographed: Commons "George Washington Bridge Northwalk wb at NJ end,
+# June 2026.jpg"), fenced 11 ft (3.4 m) high on its outer side (Wikipedia).
+[deck]
+# 119 ft (Wikipedia)
+width = 36.3
+z = [62, 66]
+look = "steel"
+roadways = [
+  # four 11 ft lanes beside the median barrier (Wikipedia)
+  { y = -7.0, width = 13.4, lanes = 4, way = 1 },
+  { y = 7.0, width = 13.4, lanes = 4, way = -1 },
+]
+strips = [
+  # the median barrier (Wikipedia: a fixed median since 1970; concrete in
+  # the photograph above); its size a standard barrier's, estimated
+  { y = 0, width = 0.6, z = [0, 0.8], look = "concrete" },
+  # the steel railing between the roadway and the sidewalk, on a curb (the
+  # photograph above); its height estimated
+  { y = -14.6, width = 0.3, z = [0, 1.1], look = "steel" },
+  { y = 14.6, width = 0.3, z = [0, 1.1], look = "steel" },
+  # the sidewalks, a step over the roadway; their width (about 3 m) and the
+  # step estimated from the photograph above (Streetsblog 2016-07-22: under
+  # 7 ft at the towers' pinch points)
+  { y = -16.25, width = 3.0, z = [0, 0.25], look = "concrete", road = "sidewalk" },
+  { y = 16.25, width = 3.0, z = [0, 0.25], look = "concrete", road = "sidewalk" },
+  # the fences 11 ft high on the sidewalks' outer sides (Wikipedia)
+  { y = -17.95, width = 0.2, z = [0, 3.4], look = "steel" },
+  { y = 17.95, width = 0.2, z = [0, 3.4], look = "steel" },
+]
+
+# Three 11 ft lanes each way (Wikipedia), either side of a median barrier
+# (estimated: hidden under the upper deck, not seen in a photograph).
+[lower]
+z = [55, 56]
+look = "steel"
+roadways = [
+  { y = -5.33, width = 10.05, lanes = 3, way = 1 },
+  { y = 5.33, width = 10.05, lanes = 3, way = -1 },
+]
+strips = [
+  { y = 0, width = 0.6, z = [0, 0.8], look = "concrete" },
+]
+
+# the stiffening trusses under the upper deck, round the lower
+[truss]
+z = [55, 62]
+panel = 10
+posts = true
+diagonals = "v"
+radius = { chord = 0.6, web = 0.35 }
+look = "steel"
+
+[approach]
+ends = [[], [[260, 0, 51]]]
+look = "steel"
+
+# 215 by 75 ft at the deck, 180 by 50 ft at the top (Structure, "Othmar
+# Ammann's George Washington Bridge"): the legs' outer faces 32.8 m out at
+# the deck, outside the deck
+[tower]
+type = "legged"
+legs = [-26, 26]
+foot = [20, 12]
+head = [12, 9]
+top = 184
+struts = [[166, 184, 10], [100, 108, 8]]
+look = "steel"
+
+# the legs' lattice, crossed and beamed in fine panels, and the portals
+[tower.lattice]
+of = ["legs", "struts"]
+panel = 10
+posts = true
+diagonals = "x"
+radius = { chord = 0.8, web = 0.4 }
+look = "steel"
+
+# Two cables a side, 9 ft (2.7 m) apart, the pairs 106 ft (32.3 m) apart
+# (Johns Hopkins, GW Geometry, a model of the bridge), a sidewalk between
+# the two of each pair (the photograph above). The towers are 215 ft wide
+# at the deck (Structure, "Othmar Ammann's George Washington Bridge"), the
+# legs outside the deck: the cables meet the top strut inside the legs, as
+# the planes here are upright (estimated: the real ones lean in from the
+# saddles on the legs to the deck's edges).
+[cables]
+y = [-17.53, -14.78, 14.78, 17.53]
+top = 182
+low = 80
+anchor = 70
+segments = 8
+radius = 1.0
+look = "steel"
+
+# At night (render/art/landmarks/README.md, [lights]): the necklace of cool
+# white lamps along the main cables, every night, and the deck's lamps along
+# its edges, the highways' orange (render/art/lights.toml's street lamps);
+# the towers lit from inside their lattice by some 760 LED fixtures, every
+# night from dusk to 10 pm since 29 June 2026 (Port Authority, reported by
+# The Maritime Executive and Secret NYC), their colour not published: white
+[lights]
+cables = { every = 20, colour = { mix = [27, 12], t = 0.3 } }
+deck = { every = 40, colour = 25 }
+towers = { colour = 27, strength = 0.5 }

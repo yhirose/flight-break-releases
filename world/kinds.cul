@@ -1,0 +1,20 @@
+# The kinds of ground, as small numbers so the
+# flight model indexes its tables by them: the larger, the worse to touch.
+# world/ground.cul says which kind a point of the area is; sim/env.cul's
+# level ground is pavement. Imports nothing, so the flight model reads the
+# numbers without the data.
+
+let PAVED = 0
+let OPEN = 1  # grass and dirt
+let WATER = 2
+let OBSTACLE = 3  # the woods and built-up land
+# the kind a step's Obs.ground has when nothing touches
+let NONE = -1
+let NAMES = ['paved', 'open', 'water', 'obstacle']
+
+# The name of kind `k`, '' for NONE
+fn name(k) {
+  k == NONE ? '' : NAMES[k]
+}
+
+export {PAVED, OPEN, WATER, OBSTACLE, NONE, NAMES, name}

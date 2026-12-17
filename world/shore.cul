@@ -1,0 +1,95 @@
+# The ground at the shores of the lakes the amphibian lands on
+# (world/surfaces.cul): a cell of the terrain meshes a lake's shore crosses
+# is cut along it (world/cut.cul), so the lake's side of it is flat at its
+# surface and the land's side climbs from the shore to the grid's nodes,
+# held to the bank (`holds`).
+
+import cut_mod from './cut.cul'
+
+# The lines of the bodies' pieces `pieces` ([{rings, level, shared}], each
+# ring a flat [x, y, ...] cut to the tile, in the units cut, `shared` the
+# edges no shore) for world/cut.cul cut_tile: the rings, each a shore at its
+# body's surface.
+fn lines(pieces) {
+  pieces.flat_map(|p| p.rings.map(|ring| {
+    pts: ring,
+    closed: true,
+    level: p.level,
+    shared: p.shared ?? Set(),
+  }))
+}
+
+# The sides held to the bank, as world/cut.cul cut_tile's `hold` asks for
+# them in the tile's n x n grid of cells `c` across: where a shore's point
+# comes nearer a cell's side than the side, straight between its points, can
+# climb at `bank` (the most the land may climb from a shore, metres a unit
+# across; tools/heights.cul holds the nodes to it) from it, the side has a
+# point of its own across from it, as high as `bank` lets it be: a side two
+# nodes up on the bank would otherwise stand a wall over the water beside
+# it. `beyond`: the shore's points of the tiles round this one, [(x, y,
+# level)] in this tile's units; `land_at(x, y)`: the land's height where it
+# is set, which no bank holds.
+fn holds(n, c, bank, beyond = [], land_at = |_, _| nil) {
+  |own, node_z, on_v, on_h| {
+    # the height a line has at `t` along it, between the nodes `a` and
+    # `a` + 1 (the line's points so far, the shore's on it)
+    let height_on = fn (points, a, za, zb, t) {
+      let (lo, hi) = (to_float(a) * c, to_float(a + 1) * c)
+      let line = [(lo, za)] + points.filter(|(u, _)| u > lo && u < hi).sorted_by(|(u, _)| u) + [(hi, zb)]
+      let q = range(line.size() - 1).find(|r| line[r + 1][0] >= t)
+      let ((u0, z0), (u1, z1)) = (line[q], line[q + 1])
+      z0 + (z1 - z0) * (t - u0) / (u1 - u0)
+    }
+    let held = {}
+    let hold = fn (x, y, z, w, level) {
+      let (lo, hi) = (level - bank * w, level + bank * w)
+      return if z >= lo && z <= hi || land_at(x, y) != nil
+      let key = "{x},{y}"
+      let want = Math.clamp(z, lo, hi)
+      let had = held.get(key, nil)
+      let kept = cond {
+        had == nil => want,
+        z > hi => Math.min(had[2], want),
+        _ => Math.max(had[2], want),
+      }
+      held[key] = (x, y, kept)
+    }
+    for (px, py, level) in beyond + own {
+      # a point on a line is a side's own; across from one off the lines,
+      # the vertical lines either side of it and the horizontal ones
+      continue if cut_mod.on_line(px, c) || cut_mod.on_line(py, c)
+      let (fi, fj) = (to_long(Math.floor(px / c)), to_long(Math.floor(py / c)))
+      for i in [fi, fi + 1] {
+        continue if i < 0 || i > n || fj < 0 || fj >= n
+        let w = Math.abs(px - to_float(i) * c)
+        hold(to_float(i) * c, py, height_on(on_v.get(i, []), fj, node_z(i, fj), node_z(i, fj + 1), py), w, level)
+      }
+      for j in [fj, fj + 1] {
+        continue if j < 0 || j > n || fi < 0 || fi >= n
+        let w = Math.abs(py - to_float(j) * c)
+        hold(px, to_float(j) * c, height_on(on_h.get(j, []), fi, node_z(fi, j), node_z(fi + 1, j), px), w, level)
+      }
+    }
+    held.values().collect()
+  }
+}
+
+# The cells of a tile's n x n grid of cells `c` across that the shores of
+# the bodies' pieces `pieces` cross or touch, cut along them
+# (world/cut.cul cut_tile, which says what it returns): `corner_z(i, j)` the
+# ground at the grid's node (i, j), `level_at(x, y)` the surface of the lake
+# at (x, y) or nil on land, and `bank`, `beyond` and `land_at` as `holds`
+# takes them.
+fn cut_tile(pieces, n, c, corner_z, level_at, bank, beyond = [], land_at = |_, _| nil) {
+  cut_mod.cut_tile(
+    n,
+    c,
+    corner_z,
+    lines(pieces),
+    level_at:,
+    land_at:,
+    hold: holds(n, c, bank, beyond, land_at),
+  )
+}
+
+export {lines, holds, cut_tile}

@@ -1,0 +1,71 @@
+# The land cover as the flight model reads it: whether each 30 m cell of
+# the land (landcover.bin with tools/land.cul's cells over it, world/data.cul
+# `land`: the water on the land and the airports' mown grass decided there,
+# for the ground images to read the same) is an obstacle (the woods, the
+# houses, the town, a pier's deck), a bit a cell. Which class is which is
+# tools/cover.toml; world/ground.cul reads the bits (`Cover`) for the kind of
+# the ground. Written to world/data/cover.bin.
+#
+#   culebra --jit tools/cover.cul
+#
+# cover.bin (world/data.cul `cover` reads it), little-endian: u32 nx, u32 ny, f32 x0, f32 y0, f32 step (the
+# grid of landcover.bin, which is world/area.cul's lattice at 30 m), then
+# ceil(nx * ny / 64) i64 words: cell k = j * nx + i (south row first) is an
+# obstacle when bit k % 64 of word k / 64 is set. The bits past the last cell
+# are clear.
+
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import data from '../world/data.cul'
+
+let t0 = Time.monotonic()
+let TABLE = TOML.parse(FS.read("{common.ROOT}/tools/cover.toml"))
+
+# class (0..255) -> true for an obstacle, false otherwise, nil unknown
+let IS_OBSTACLE = repeat(256, nil)
+for (
+  list,
+  value,
+) in [(TABLE.open, false), (TABLE.obstacle, true), (TABLE.water, false)] {
+  for c in list {
+    throw "tools/cover.toml lists class {c} twice" if IS_OBSTACLE[c] != nil
+    IS_OBSTACLE[c] = value
+  }
+}
+
+let bytes = data.load('landcover.bin')
+let land = data.land(bytes, data.load('land.bin'))
+let (nx, ny) = (land.nx, land.ny)
+let n = nx * ny
+
+let words = repeat((n + 63) / 64, 0)
+mut obstacles = 0
+for k in 0..n {
+  let c = land.values[k]
+  let o = IS_OBSTACLE[c]
+  throw "the land has class {c}, which tools/cover.toml does not list" if o ==
+    nil
+  continue unless o
+  words[k >> 6] |= 1 << (k & 63)
+  obstacles += 1
+}
+
+FS.write(
+  "{common.DATA}/cover.bin",
+  bytes.slice(0, 20).to_string() + String.pack('i64', words),
+)
+notes.write(
+  'cover',
+  {
+    source: 'landcover.bin (USGS NLCD 2021) with land.bin (tools/land.cul) over it, classes by tools/cover.toml',
+    nx,
+    ny,
+    x0: land.x0,
+    y0: land.y0,
+    step: land.step,
+    obstacle_classes: TABLE.obstacle,
+    obstacle_cells: obstacles,
+    open_cells: n - obstacles,
+  },
+)
+println("cover.bin: {nx} x {ny}, {obstacles} of {n} cells obstacles, {Time.monotonic() - t0:.1f} s")

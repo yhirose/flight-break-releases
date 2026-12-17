@@ -1,0 +1,235 @@
+# The base of a tile's ground image (tools/ground.cul): the land cover under
+# each pixel painted in its material (render/art/ground.toml), and rock where
+# the ground is steep. It follows the heights, the land cover and the
+# materials alone, and is most of a bake's time, so a bake keeps the bases of
+# a key of their own (tools/ground.cul's base_key: this module's code, the
+# files grids() reads, values() below) and reads them back when the base key
+# is the same.
+
+import area from '../../world/area.cul'
+import art from '../../render/ground_art.cul'
+import data from '../../world/data.cul'
+import noise from '../../world/noise.cul'
+import raster from './raster.cul'
+
+let SIZE = area.GROUND_PX
+let RES = area.TILE / to_float(SIZE)  # metres a pixel
+let ground = art.ART
+let colour_of = art.colour
+
+# The macro noise shades a material in this many steps (render/ground_art.cul):
+# few colours, so the images pack small.
+let SHADES = ground.shade.steps
+
+# A material of render/art/ground.toml with its colours as (r, g, b) and a seed
+# for each of its noises, named after it (noise.seed).
+fn material(name, index) {
+  let m = ground.material[name]
+  let seed = |part| noise.seed("material.{name}.{part}")
+  {
+    index,
+    macro: {size: m.macro.size, seed: seed('macro')},
+    shades: art.shades(name),
+    clumps: range(m.clumps.size()).map(fn (i) {
+      {
+        ...m.clumps[i],
+        colours: m.clumps[i].colours.map(colour_of),
+        seed: seed("clump.{i}"),
+      }
+    }).collect(),
+    grain: {...m.grain, colour: colour_of(m.grain.colour), seed: seed('grain')},
+  }
+}
+let NAMES = ground.material.keys().sorted()
+let MATERIALS = range(NAMES.size())
+  .map(|i| (NAMES[i], material(NAMES[i], i)))
+  .to_object()
+# class of the land (0..255: NLCD's and world/data.cul's LAND_FLOOR,
+# LAND_MOWN and LAND_PARK) -> material; a class the table does not list is
+# grass
+let LAND = repeat(256, MATERIALS.grass)
+for c in ground.nlcd.keys() {
+  LAND[to_long(c)] = MATERIALS[ground.nlcd[c]]
+}
+
+# The classes of the land a park's polygon paints the park over, to the
+# pixel: ground.toml's [parks], which tools/land.cul made LAND_PARK where a
+# cell's centre is in the polygon, and LAND_PARK itself. Its lawns and
+# paths, not its woods, its marshes or a pier's deck. Past the polygon a
+# LAND_PARK cell is the park too (LAND, ground.toml's [nlcd]), as it is open
+# ground: the park reaches as far as the kind of the ground has it.
+let PARK_OVER = repeat(256, false)
+for c in ground.parks.over + [data.LAND_PARK] {
+  PARK_OVER[c] = true
+}
+
+# Where the ground is steep, from the heights the game uses (ground.toml's
+# [rock]).
+let ROCK = ground.rock
+let (
+  SLOPE_REACH,
+  SLOPE_FROM,
+  SLOPE_TO,
+) = (ROCK.reach, ROCK.slope.from, ROCK.slope.to)
+let (
+  STAND_REACH,
+  STAND_FROM,
+  STAND_TO,
+) = (ROCK.position.reach, ROCK.position.from, ROCK.position.to)
+
+# The slope (rise over run) of `heights` at (x, y), over ROCK.reach each way.
+fn slope_at(heights, x, y) {
+  let reach = SLOPE_REACH
+  Math.sqrt(((heights.at(x + reach, y) - heights.at(x - reach, y)) ** 2 +
+    (heights.at(x, y + reach) - heights.at(x, y - reach)) ** 2) /
+    (4.0 * reach * reach))
+}
+
+# Whether the ground at (x, y) of `heights` is bare rock where the rock's
+# noise is `mix` (0..1): under the share of the ground there that is rock,
+# the one account of where the rock is. The
+# base paints a pixel rock by its noise; a road is the road on rock's where
+# the share is over half (`mix` 0.5, tools/ground.cul). The share grows with
+# the slope
+# (ROCK.slope) and with how high the point stands over the ground round it,
+# ROCK.position.reach away each way (its topographic position, Weiss 2001):
+# a cliff's face and the brow of a steep slope stand out of it, the talus at
+# a cliff's foot and a hollow lie under it. So the Palisades' wall is stone
+# and the wooded talus under it is not, and a steep wooded mountainside is
+# rock only where it breaks out over the slope. The slope's share is
+# taken first, and the standing's (more reads of the heights) only where
+# `mix` is under it: the share is no more than the slope's.
+fn is_rock(heights, x, y, mix) {
+  let steep = Math.clamp(
+    (slope_at(heights, x, y) - SLOPE_FROM) / (SLOPE_TO - SLOPE_FROM),
+    0.0,
+    1.0,
+  )
+  return false if mix >= steep
+  let r = STAND_REACH
+  let round = (heights.at(x + r, y) +
+    heights.at(x - r, y) +
+    heights.at(x, y + r) +
+    heights.at(x, y - r)) /
+    4.0
+  let above = heights.at(x, y) - round
+  mix <
+    steep * Math.clamp((above - STAND_FROM) / (STAND_TO - STAND_FROM), 0.0, 1.0)
+}
+
+# The grids the base reads, {heights, land, parks}: the game's heights (its
+# finest grid) and the land (landcover.bin with tools/land.cul's cells over
+# it, world/data.cul `land`), frozen (Shared) so the isolates that bake
+# share one copy. Read here, so the base's key follows how they are read
+# (world/data.cul) as well as what.
+fn grids() {
+  {
+    heights: data.terrain(data.load('heights.bin'))[0].shared(),
+    land: data.land(data.load('landcover.bin'), data.load('land.bin')).shared(),
+    parks: data.load('parks.bin'),
+  }
+}
+
+# The base of tile k on `img` (SIZE a side), of `grids` (grids()): the land
+# under each pixel (world/data.cul Grid.majority), looked up where noise moves it (ground.toml's
+# warp) so the 30 m cells' edges wander, painted in its material: the base
+# shaded by the macro noise, the clumps, the grain. A share of the steep
+# ground (is_rock) is the rock material instead, and a park's polygon the
+# park material where its land is a park's (PARK_OVER). Every noise is fixed
+# to the plane (world/noise.cul), so tiles meet without a seam.
+fn paint(img, k, grids) {
+  let (heights, land) = (grids.heights, grids.land)
+  let (ox, oy) = area.tile_origin(k)
+  let y_top = oy + area.TILE
+  let field = |seed, size| noise.Field(seed, size, ox, y_top, RES, SIZE)
+  let (
+    warp_x,
+    warp_y,
+  ) = (
+    field(noise.seed('warp.x'), ground.warp.size),
+    field(noise.seed('warp.y'), ground.warp.size),
+  )
+  let amount = 2.0 * ground.warp.amount
+  let rock_mix = field(noise.seed('rock.mix'), ROCK.size)
+  # the pixels in a park's polygon, nil when the tile has none
+  let parks = data.polygons(grids.parks, k)
+  let park = parks.empty() ? nil : repeat(SIZE * SIZE, false)
+  for p in parks {
+    raster.spans(SIZE, SIZE, p.rings.map(|r| raster.project(
+      r,
+      ox,
+      y_top,
+      RES,
+    )), fn (row, c0, c1) {
+      for col in c0..=c1 {
+        park[row * SIZE + col] = true
+      }
+    })
+  }
+  # the fields of every material, made when a tile first needs one
+  let fields = repeat(NAMES.size(), nil)
+  let fields_of = fn (m) {
+    fields[m.index] = {
+      macro: field(m.macro.seed, m.macro.size),
+      clumps: m.clumps.map(|l| field(l.seed, l.size)),
+    } if fields[m.index] == nil
+    fields[m.index]
+  }
+  # the pixels' centres, and their indices in the plane's grid of pixels
+  let xs = range(SIZE)
+    .map(|col| area.ground_pixel_centre(k, col, 0)[0])
+    .collect()
+  let ys = range(SIZE)
+    .map(|row| area.ground_pixel_centre(k, 0, row)[1])
+    .collect()
+  let gis = xs.map(|x| to_long(Math.floor(x / RES)))
+  let gjs = ys.map(|y| to_long(Math.floor(y / RES)))
+  for row in 0..SIZE {
+    let y = ys[row]
+    for col in 0..SIZE {
+      let x = xs[col]
+      let wx = x + (warp_x.at(col, row) - 0.5) * amount
+      let wy = y + (warp_y.at(col, row) - 0.5) * amount
+      let steep = is_rock(heights, x, y, rock_mix.at(col, row))
+      let cls = to_long(land.majority(wx, wy))
+      let m = cond {
+        steep => MATERIALS.rock,
+        park != nil &&
+          park[row * SIZE + col] &&
+          PARK_OVER[cls] => MATERIALS.park,
+        _ => LAND[cls],
+      }
+      let f = fields_of(m)
+      let level = to_long(Math.round(f.macro.at(col, row) * to_float(SHADES)))
+      mut c = m.shades[level]
+      for li in 0..m.clumps.size() {
+        let layer = m.clumps[li]
+        if f.clumps[li].at(col, row) < layer.share {
+          let i = to_long(Math.floor(x / layer.size))
+          let j = to_long(Math.floor(y / layer.size))
+          c = layer.colours[noise.pick(layer.seed, i, j, layer.colours.size())]
+        }
+      }
+      c = m.grain.colour if noise.lattice(m.grain.seed, gis[col], gjs[row]) <
+        m.grain.share
+      img.pixel(col, row, c[0], c[1], c[2])
+    }
+  }
+}
+
+# What of the art the base paints with, resolved: the materials (their
+# colours and seeds), the land cover's, the rock, the warp. The base key
+# (tools/ground.cul's base_key) hashes it rather than the art's files, so a
+# change to the roads' colours bakes no base.
+fn values() {
+  {
+    materials: MATERIALS,
+    land: LAND.map(|m| m.index),
+    rock: ROCK,
+    parks: ground.parks,
+    warp: ground.warp,
+    shades: SHADES,
+  }
+}
+
+export {ROCK, grids, paint, values, is_rock}

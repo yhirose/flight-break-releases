@@ -1,0 +1,44 @@
+# LaGuardia's control tower: the shaft out of the round end of its base,
+# 71 m; its cab's glass flaring out 1.2 times from the shaft, its roof and
+# the mast. The base's longest edge is a hair past 45 degrees from east: its
+# x is held.
+name = "LaGuardia control tower"
+at = [40.77348, -73.87349]
+bins = [4542143]
+angle = -44.67
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 12]
+look = "whitewall"
+tint = 1
+
+[[part]]
+kind = "group"
+at = [0, -20]
+
+[[part.part]]
+kind = "prism"
+ring = { ngon = 8, radius = 5, start = 22.5 }
+z = [0, 58]
+look = "white"
+
+[[part.part]]
+kind = "loft"
+ring = { ngon = 8, radius = 5, start = 22.5 }
+upper = { ngon = 8, radius = 6, start = 22.5 }
+z = [58, 64]
+look = "window"
+
+[[part.part]]
+kind = "prism"
+ring = { ngon = 8, radius = 6.25, start = 22.5 }
+z = [64, 66]
+look = "white"
+
+[[part.part]]
+kind = "mast"
+radius = [0.4, 0.15]
+z = [66, 71]
+look = "steel"

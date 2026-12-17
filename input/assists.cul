@@ -1,0 +1,107 @@
+# The assists: each one on its own, and the tiers
+# that set where they start. A tier only chooses the combination; each
+# assist can then be switched by itself. None changes the physics:
+# an assist changes what the machine helps the hands with,
+# and the flight model is the same at every tier. None holds the attitude
+# either: the aircraft comes back to the speed it is trimmed for, and the
+# throttle moves it up and down, at every tier and on every device (the
+# devices' own ways of moving the surfaces are pilot.cul's, not a tier's).
+#
+#   coordinate    the auto rudder: the right rudder for the power and the
+#                 speed held, and the aileron's share (the rudder the
+#                 pilot holds wins; pilots/auto_rudder.cul)
+#   auto_trim     the trim follows the elevator held
+#   phugoid       a little elevator with the airspeed's rate, so the slow
+#                 swing of speed and height (the phugoid) dies out; not the
+#                 speed it comes back to (pilots/attitude.cul PhugoidDamper)
+#   stall_guard   the angle of attack kept under the stall's
+#   readout       the wheels' height called out before the flare (50, 30,
+#                 10 ft: pilots/callouts.cul's scenes, which ui/play.cul
+#                 voices in the instructor's voice only with it on)
+#   turbulence    the factor on the weather's turbulence
+#   rewind        going back some tens of seconds
+#
+# They are of four kinds: the hands' (coordinate to
+# stall_guard), the eyes' (readout), the sky's
+# (turbulence) and the result's (rewind).
+#
+# The tiers below are named as coffee (their names and lines are
+# ui/i18n/en.toml's): latte, where the machine minds the trim, the phugoid
+# and the stall margin and the air is calmer; blend, the aircraft trimmed
+# and flown by hand, the feet helped and the heights called; espresso, no
+# help. The approach guide (render/guide.cul) is none of them: its own on
+# and off, whatever the tier (ui/play.cul).
+# A tier is where the assists start: switched one by one, they are no
+# tier's, and the tier shown is 'custom' (tier_of). Of the rows, the hand
+# pilot (pilot.cul) reads coordinate, auto_trim, phugoid and stall_guard;
+# turbulence is the Env's (sim/env.cul), given to it by whatever builds
+# the flight, as sim/ reads nothing of input/; readout the play's
+# (ui/play.cul); rewind is for the part that reads it, as it comes.
+
+let TIERS = {
+  latte: {
+    coordinate: true,
+    auto_trim: true,
+    phugoid: true,
+    stall_guard: true,
+    readout: true,
+    turbulence: 0.5,
+    rewind: true,
+  },
+  blend: {
+    coordinate: true,
+    auto_trim: false,
+    phugoid: false,
+    stall_guard: false,
+    readout: true,
+    turbulence: 1.0,
+    rewind: true,
+  },
+  espresso: {
+    coordinate: false,
+    auto_trim: false,
+    phugoid: false,
+    stall_guard: false,
+    readout: false,
+    turbulence: 1.0,
+    rewind: true,
+  },
+}
+
+# Each row in its kind's order, and the values it is switched through (on
+# and off, or the turbulence's factors); `live`, whether anything reads it
+# yet (a row nothing reads is kept, as its tier sets it, and not offered)
+let ROWS = [
+  {id: 'coordinate', kind: 'hands', values: [true, false], live: true},
+  {id: 'auto_trim', kind: 'hands', values: [true, false], live: true},
+  {id: 'phugoid', kind: 'hands', values: [true, false], live: true},
+  {id: 'stall_guard', kind: 'hands', values: [true, false], live: true},
+  {id: 'readout', kind: 'eyes', values: [true, false], live: true},
+  {id: 'turbulence', kind: 'sky', values: [0.5, 1.0], live: true},
+  {id: 'rewind', kind: 'result', values: [true, false], live: false},
+]
+
+# The tier's assists, with `changes` (a row each) switched from there
+fn assists(tier = 'blend', **changes) {
+  throw "no assist tier {tier}" unless TIERS.has(tier)
+  let base = TIERS[tier]
+  for k, v in changes {
+    throw "no assist {k}" unless base.has(k)
+  }
+  {...base, ...changes}
+}
+
+# The tier `a` is (its rows all the tier's), or 'custom'
+fn tier_of(a) {
+  TIERS.keys().find(|t| ROWS.all(|r| a[r.id] == TIERS[t][r.id])) ?? 'custom'
+}
+
+# `a` with row `id` switched `by` values on (1) or back (-1)
+fn switch(a, id, by) {
+  let vs = ROWS.find(|r| r.id == id).values
+  let at = vs.index_of(a[id])
+  let next = vs[Math.wrap((at < 0 ? 0 : at) + by, vs.size())]
+  a.iter().map(|(k, v)| (k, k == id ? next : v)).to_object()
+}
+
+export {TIERS, ROWS, assists, tier_of, switch}

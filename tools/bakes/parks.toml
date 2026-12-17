@@ -1,0 +1,32 @@
+args = []
+culebra = "culebra 0.10.0 (vm+jit)"
+machine = "Linux x86_64"
+rewrites = []
+tool = "tools/parks.cul"
+
+[cache]
+"raw/nyc/enfh-gkve-de5c8a34/0.geojson" = "a083272f7ab59ac1883db7fdeb604da64937e681"
+"raw/nyc/enfh-gkve-de5c8a34/view.json" = "4a18fed57ce5aa122182e1b68d27ea1eeea3aac6"
+
+[code]
+"sim/units.cul" = "081b33347ef3de46fece21f679398de6587c71f2cb2cb616eb79f8c0b26a830e"
+"tools/lib/clip.cul" = "fce90631bdc6cbc07bc481516f924c178f87e2640beb3033e682389154073e92"
+"tools/lib/common.cul" = "b834266b92f6c5dc4c7f491606713c2838ffe411db0dcf06526593cb4c8982a6"
+"tools/lib/notes.cul" = "7181eefd8cb37cb6543b99a47ea0f91fb1f196db9546c2e689307428d1d13c17"
+"tools/lib/polygons.cul" = "7236c159eaf0ac0c1451d6ae997656bb86a07ec186266f0a677a55e33e199234"
+"tools/lib/socrata.cul" = "02a876e81f1a82178cd6d39a8aa3b1faba791f23d14c11d2759119231cc864e8"
+"tools/lib/tiled.cul" = "6b5b9654151f97ef6932ad8fcee84f57f666bcad0a1c3865dc425891a3e5dfe1"
+"tools/parks.cul" = "ebcc9acbf3dd7b68be96061ff9db623e952c812cd482c58b6de580c25228f0b4"
+"world/area.cul" = "6dc72cc87b76c09e5ba97855f86c9d34adc06be5d4702c320581a61efad0c6af"
+"world/data_dir.cul" = "69170c276d9239ce34a5e81ad3d810be97bcf7c37116e15e8bac72c1d354e021"
+"world/geo.cul" = "97a95aa9b3d6b72f26295aa52aec1d1d9e09f284e4509e1939ef7a685347b72a"
+"world/polygon.cul" = "2fdeb02181ea30db006682bab07dd80b805abbc2f5f8b14d6070f83788fe1a50"
+"world/runways.cul" = "bcf54c02665a90262e64066e88e994da57f3e1bdc58932d493117b068b19bd0b"
+
+[inputs]
+"world/data/rofa.toml" = "toml cff52f624cf3df4574b10ef7dd39f66e62bbec3012ffbbf9e6cc85085300730d"
+"world/data/runways.toml" = "toml 646a734dd304add4a530e66cca323d71f915235ba2bf51dab7a96b7344790ec0"
+
+[outputs]
+"world/data/parks.bin" = "d2afe17d270983e25c3c1ec1990d589f9124ba08"
+"world/data/parks.meta.toml" = "toml 7b2f3020051acd958e127557d3355bac12393a4666d6a621162f63f419f92f46"

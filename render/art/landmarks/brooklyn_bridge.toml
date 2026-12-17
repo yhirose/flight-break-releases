@@ -1,0 +1,173 @@
+# The Brooklyn Bridge: x from Manhattan to Brooklyn. Towers of granite and
+# limestone 84 m over the water, 486 m apart, the roadway through their two
+# pointed arches at 36 m; the deck's tan trusses; the cables at its edges and
+# either side of its promenade, and the
+# diagonal stays fanning from the towers; the limestone anchorages at the
+# ends of the side spans (283 m).
+#
+# On the middle of its bridge roads (roads.bin, class 5) between its towers,
+# and along them.
+name = "Brooklyn Bridge"
+at = [40.705692, -73.996339]
+angle = -46.30
+kind = "suspension"
+main = 486
+side = 283
+
+# Across, from the middle: the promenade over the space between the inner
+# trusses, the inner truss, a roadway, the outer truss. The trusses that
+# parted the old railway from the roadways came out in 1950-54, and each
+# roadway took three 10 ft (3.05 m) lanes (The Modernized Brooklyn Bridge,
+# 1954, archive.org modernizedbrookl00neuf). Since 2021 the Manhattan-bound
+# roadway's inner lane is a two-way bike lane 8 ft (2.4 m) wide behind a
+# 2 ft (0.6 m) concrete wall and a chain-link fence (Time Out 2021-01-29,
+# Brooklyn Magazine; amNY 2021-09-14): three lanes to Brooklyn, two to
+# Manhattan. The lanes' places across are estimated from those widths
+# between the trusses.
+[deck]
+# 85 ft (Wikipedia, Brooklyn Bridge)
+width = 25.9
+z = [35.5, 37]
+look = "tan"
+roadways = [
+  # three 10 ft lanes (modernizedbrookl00neuf); its place estimated
+  { y = -7.5, width = 9.15, lanes = 3, way = 1 },
+  # two 10 ft lanes outside the bike lane; its place estimated
+  { y = 9.05, width = 6.1, lanes = 2, way = -1 },
+]
+strips = [
+  # the low concrete curbs along the outer trusses' feet (photographed:
+  # Commons "Brooklyn Bridge - The Road.JPG"); height and width estimated
+  { y = -12.4, width = 0.4, z = [0, 0.6], look = "concrete" },
+  { y = 12.4, width = 0.4, z = [0, 0.6], look = "concrete" },
+  # the curbs along the inner trusses (the same photograph); estimated
+  { y = -2.75, width = 0.3, z = [0, 0.3], look = "concrete" },
+  { y = 2.75, width = 0.3, z = [0, 0.3], look = "concrete" },
+  # the bike lane's 2 ft concrete wall (Time Out 2021-01-29), its height
+  # estimated, and the chain-link fence on it (Brooklyn Magazine), its
+  # height estimated
+  { y = 5.65, width = 0.6, z = [0, 0.8], look = "concrete" },
+  { y = 5.65, width = 0.05, z = [0.8, 2.0], look = "steel" },
+  # the promenade 18 ft (5.5 m) over the roadways, 10 to 17 ft wide, 10 ft
+  # where the cables come down to it (Wikipedia); 15 ft 7 in (4.75 m)
+  # mid-span estimated; its plank floor 0.3 m thick estimated
+  { y = 0, width = 4.75, z = [5.2, 5.5], look = "tan", road = "sidewalk", ends = [
+    # down between the roadways to Centre St east of City Hall, 12 m
+    # (OSM ways 808611022, 439842773; the ground from the buildings'
+    # elevations about)
+    [[430, -0.7, 12.0]],
+    # down between them to the plaza at Tillary and Adams Sts, 20 m (OSM
+    # 808611045 to 808611029, 46177118)
+    [[245, 0.2, 23.2], [285, 1.5, 20.0]],
+  ] },
+  # its iron railings, about 1.2 m (photographed: Commons "Brooklyn Bridge
+  # promenade, New York City, 20231005 0933 2156.jpg"); estimated
+  { y = -2.35, width = 0.1, z = [5.5, 6.7], look = "tan" },
+  { y = 2.35, width = 0.1, z = [5.5, 6.7], look = "tan" },
+]
+
+# The stiffening trusses: a lattice of diagonals crossing two panels each,
+# and posts. Four are left (Wikipedia: six, two taken out in 1950-54), the
+# outer at the deck's edges and the inner either side of the promenade; the
+# roadways run between them. The 1950s work built the outer truss up to the
+# inner's height and braced them together overhead (modernizedbrookl00neuf):
+# their top a little over the promenade (4 ft, 1.2 m, under the crossbeams:
+# Wikipedia), 6.7 m over the roadway; 33 ft (10 m) deep (Wikipedia). The
+# inner trusses' places across estimated from the promenade's width.
+[truss]
+y = [-12.7, -2.5, 2.5, 12.7]
+z = [33.7, 43.7]
+panel = 6
+posts = true
+diagonals = "lattice"
+span = 2
+radius = { chord = 0.4, web = 0.2 }
+look = "tan"
+
+# The approaches, a ramp a roadway, the promenade coming down between them
+# (its own ends, above). Each the band from the outer truss to the inner;
+# its line along the roadway's main way down in OpenStreetMap, its height
+# from the deck's to the ground's evenly along it (the ground from the
+# buildings' elevations about: 12 m at Manhattan, 20 m at Brooklyn, 18 m
+# where the Brooklyn-bound ramp lands). Left out: the FDR Drive's ramps at
+# Manhattan, the single lanes on straight to Centre St and Adams St.
+[approach]
+look = "stone"
+
+# Brooklyn-bound: at Manhattan from Park Row, bending to -y (OSM 46177152,
+# 432550257, 1539100762, 959759458, 25564540); at Brooklyn down to Cadman
+# Plaza West (OSM 432550256, 808611043, 808611038, 298734351, 808611037,
+# 808611026)
+[[approach.ramps]]
+y = -7.6
+width = 10.2
+ends = [
+  [[365, -9.2, 17.4], [461, -36.8, 12.0]],
+  [[156, -9.9, 25.5], [215, -10.0, 21.1], [257, -16.0, 18.0]],
+]
+
+# Manhattan-bound: at Manhattan straight down to Centre St at Chambers St
+# (OSM 432550255, 1396464328, 46116316, 1329897839, 1396464325); at
+# Brooklyn up from Adams St (OSM 808611046, 298734352, 808611041, 808611042,
+# 122650450, 808611034, 40336235)
+[[approach.ramps]]
+y = 7.6
+width = 10.2
+ends = [[[424, 8.2, 12.0]], [[224, 9.0, 23.6], [285, 10.5, 20.0]]]
+
+[tower]
+type = "arched"
+foot = [18, 43]
+waist = [14.6, 39.9]
+neck = [13.1, 38.4]
+floor = 36.4
+spring = 63
+apex = 72
+cornice = 79
+top = 84
+arches = 2
+opening = 10.3
+look = "ashlar"
+tint = 1
+cap = "stone"
+
+# two at the edges and two in the middle (Wikipedia), the middle ones along
+# the promenade's edges, where it narrows to 10 ft as they come down to it
+# (Wikipedia): about 2.5 m out (estimated)
+[cables]
+y = [-12.5, -2.5, 2.5, 12.5]
+top = 82
+low = 40
+anchor = 28
+segments = 6
+radius = 0.5
+look = "tan"
+
+[anchorage]
+length = 39
+width = 36
+look = "ashlar"
+tint = 1
+cap = "stone"
+
+[stays]
+y = [-12.5, 12.5]
+count = 3
+from = [70, 70]
+main = [40, 120]
+side = [40, 120]
+radius = 0.5
+look = "tan"
+
+# At night (render/art/landmarks/README.md, [lights]): the necklace of warm
+# white lamps along the outer main cables (as night photographs show them),
+# and the deck's lamps along its edges,
+# the highways' orange (render/art/lights.toml's street lamps); the towers
+# floodlit a warm white by 56 LED fixtures since January 2024 (NYC DOT,
+# "Brooklyn Bridge glow-up", 2024), from the deck along the span: the faces
+# toward the spans and the arches bright, the sides about half as lit, the
+# piers under the deck less the lower (night photographs)
+[lights]
+cables = { every = 20, colour = 26, width = 2.0 }
+deck = { every = 40, colour = 25 }
+towers = { colour = { mix = [27, 26], t = 0.5 }, strength = 0.5, across = 0.5 }

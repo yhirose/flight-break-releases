@@ -1,0 +1,30 @@
+args = []
+culebra = "culebra 0.10.0 (vm+jit)"
+machine = "Linux x86_64"
+rewrites = []
+tool = "tools/cover.cul"
+
+[cache]
+
+[code]
+"sim/units.cul" = "081b33347ef3de46fece21f679398de6587c71f2cb2cb616eb79f8c0b26a830e"
+"tools/cover.cul" = "725b514632dcae080fae511c328ff1ffd73ae03f13a2ef3d4495bdfd0d22a3d3"
+"tools/lib/common.cul" = "da01e9118af63c22c925e6c30da0897838ac152c0d99cbcc3f6f711348f82a96"
+"tools/lib/notes.cul" = "7181eefd8cb37cb6543b99a47ea0f91fb1f196db9546c2e689307428d1d13c17"
+"world/area.cul" = "eb51bd929ba71ac44b03e026e96aaf3443ab2ecc49666539490b866726472eb1"
+"world/data.cul" = "ac7bae5a8e2e8eb31ca166824fd74730adf38d96b3dbfb29bb0d3b577cd59bf6"
+"world/data_dir.cul" = "69170c276d9239ce34a5e81ad3d810be97bcf7c37116e15e8bac72c1d354e021"
+"world/geo.cul" = "97a95aa9b3d6b72f26295aa52aec1d1d9e09f284e4509e1939ef7a685347b72a"
+"world/polygon.cul" = "47c764ff95ff34c0f81472e995e817e8525d7787cb0a8d063c140da14931d64c"
+"world/runways.cul" = "bcf54c02665a90262e64066e88e994da57f3e1bdc58932d493117b068b19bd0b"
+
+[inputs]
+"tools/cover.toml" = "toml 9c95bc0f2b7bb814c19fec9dc836f874cc75422f4aa53fd1370646d8b682024d"
+"world/data/land.bin" = "97acb90282c7d15fb7fcfd91c3b467dd30bcda50"
+"world/data/landcover.bin" = "b3d4fbb1a6560793bb1284d4c56e2af1234074e2"
+"world/data/rofa.toml" = "toml cff52f624cf3df4574b10ef7dd39f66e62bbec3012ffbbf9e6cc85085300730d"
+"world/data/runways.toml" = "toml 646a734dd304add4a530e66cca323d71f915235ba2bf51dab7a96b7344790ec0"
+
+[outputs]
+"world/data/cover.bin" = "11f29139b38dcdaf5d0e8838b62f26facbb49de9"
+"world/data/cover.meta.toml" = "toml 4b560c07f3438401fda4fe00301d2d68554ea6ba2270f860a55ff2ac085a7099"

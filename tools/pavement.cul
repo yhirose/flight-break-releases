@@ -1,0 +1,417 @@
+# The taxiways and aprons of the airports built, taken from the FAA's airport
+# diagrams (tools/pavement.toml says which), into world/data/pavement.bin.
+#
+#   culebra --jit tools/pavement.cul
+#
+# A diagram is a map: north up (or turned a quarter), to scale, its pavement
+# one grey fill per piece and its runways black bars of their length and
+# width. So the shapes are the diagram's own, not traced:
+#
+# 1. The grey fills of the page (tools/lib/pdf.cul) are the pieces, a ring
+#    each. A ring inside another of its fill is a hole: one smaller than
+#    HOLE_FILL_M2 (a few ground pixels, EWR's two) is filled and counted,
+#    and a bigger one, or an island in a hole, stops the tool.
+# 2. The pieces touch along shared seams, but one piece's corner can sit in
+#    the middle of its neighbour's side: on the page, corners closer than
+#    WELD_POINTS (the diagram's precision) are made one, and a corner on a
+#    side is put into that side too, so two pieces share every point of
+#    their seam and their triangles meet without a crack
+#    (no T-junctions). The steps after move each
+#    corner by where it is, so a corner shared stays shared.
+# 3. The runways' ends on the page (pavement.toml) are fitted to their ends
+#    in runways.toml by a similarity (scale, turn, shift): least squares,
+#    and the tool stops when an end is off by more than FIT_LIMIT.
+# 4. runways.toml and the diagram disagree by a few metres (JFK's lateral
+#    misfit is up to 10 m), and a taxiway must meet its runway's pavement,
+#    not stop short in the grass. So near each runway the plane is bent so
+#    the diagram's bar lands on the runway's own rectangle: a point's place
+#    along and across the bar becomes the same place along and across the
+#    runway, blended between runways by inverse distance, and faded out to
+#    nothing REACH from the bars. On the way, the runway's sides and ends
+#    are pushed OVERLAP into it, the EDGE metres outside them stretched to
+#    follow (`push`), so a piece that met the bar goes under the runway's
+#    pavement, which is drawn in front (render/pavement.cul). The bend is
+#    continuous and keeps corners apart.
+# 5. A piece that passes a corner twice is cut there into simple loops
+#    (`loops`), and each is cut into triangles (world/polygon.cul), once,
+#    here, in the f32 the file holds.
+#
+# The diagrams are kept in git, in tools/faa/d-tpp/<cycle>/ (tools/pavement.toml
+# says why); a diagram not there yet is downloaded there (a GET). Format and
+# sources: world/data/README.md.
+
+import data from '../world/data.cul'
+import poly from '../world/polygon.cul'
+import runways from '../world/runways.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import pdf from './lib/pdf.cul'
+
+let CONFIG = TOML.parse(FS.read("{common.ROOT}/tools/pavement.toml"))
+let OUT = "{common.DATA}/pavement.bin"
+
+# page points: corners this close are one (the diagrams give two decimals,
+# so the same corner drawn twice is up to 0.03 apart; the threshold sits
+# between two steps of them)
+let WELD_POINTS = 0.035
+# metres: the most a runway end may be from where the fit puts it
+let FIT_LIMIT = 25.0
+# metres a piece that meets a runway goes under its pavement
+let OVERLAP = 2.0
+# metres outside a runway's sides and ends stretched to follow the push
+let EDGE = 3.0
+# metres from a bar where the bend has faded to nothing
+let REACH = 300.0
+# twice the square metres of the smallest loop kept
+let MIN_AREA2 = 0.02
+# square metres: a hole in a piece smaller than this is filled (a 32 m
+# square, 8 pixels of a ground image a side)
+let HOLE_FILL_M2 = 1000.0
+
+# A point inside the ring `r`: the middle of its first triangle.
+fn inner_point(r) {
+  let c = poly.ccw(r)
+  let t = poly.triangulate(c)
+  (
+    (c[2 * t[0]] + c[2 * t[1]] + c[2 * t[2]]) / 3.0,
+    (c[2 * t[0] + 1] + c[2 * t[1] + 1] + c[2 * t[2] + 1]) / 3.0,
+  )
+}
+
+# The rings of `fills` that are pieces, and how many holes were filled. A
+# ring inside another of its fill is a hole when the fill is even-odd, or
+# when it turns the other way (nonzero, the fill the page names: pdf.cul
+# `even_odd`); one inside another that turns its way is pavement over
+# pavement, which no diagram draws, and stops the tool. A ring lies only in
+# a bigger one, so a point inside it (a ring's own hole can take in its
+# first triangle's middle) tells which. `m2` is the square metres of a
+# square page point.
+fn pieces_of(name, fills, m2) {
+  mut filled = 0
+  let out = []
+  for f in fills {
+    for r in f.rings {
+      let size = Math.abs(poly.area2(r))
+      let bigger = f.rings.filter(|o| Math.abs(poly.area2(o)) > size)
+      if bigger.empty() {
+        out.push(r)
+        continue
+      }
+      let (px, py) = inner_point(r)
+      let around = bigger.filter(|o| data.inside([o], px, py))
+      if around.empty() {
+        out.push(r)
+        continue
+      }
+      let area = size / 2.0 * m2
+      throw "{name}: an island in a hole at ({px}, {py})" if around.size() > 1
+      let turned = (poly.area2(r) > 0.0) != (poly.area2(around[0]) > 0.0)
+      throw "{name}: a piece inside a piece at ({px}, {py})" if !f.even_odd && !turned
+      throw "{name}: a hole of {area:.0f} m2 at ({px}, {py})" if area >= HOLE_FILL_M2
+      filled += 1
+    }
+  }
+  (out, filled)
+}
+
+# --- the fit ----------------------------------------------------------------------
+
+# The similarity that takes the points `from` onto `to` (pairs of (x, y)) in
+# least squares: a function of (x, y).
+fn similarity(from, to) {
+  let n = to_float(from.size())
+  let mean = |ps, k| ps.map(|p| p[k]).sum() / n
+  let (fx, fy) = (mean(from, 0), mean(from, 1))
+  let (tx, ty) = (mean(to, 0), mean(to, 1))
+  mut (a, b, d) = (0.0, 0.0, 0.0)
+  for k in range(from.size()) {
+    let (x, y) = (from[k][0] - fx, from[k][1] - fy)
+    let (u, v) = (to[k][0] - tx, to[k][1] - ty)
+    a += x * u + y * v
+    b += x * v - y * u
+    d += x * x + y * y
+  }
+  let (ca, cb) = (a / d, b / d)
+  {
+    scale: Math.sqrt(ca * ca + cb * cb),
+    turn_deg: Math.atan2(cb, ca) * 180.0 / Math.pi,
+    map: |x, y| (
+      tx + ca * (x - fx) - cb * (y - fy),
+      ty + cb * (x - fx) + ca * (y - fy),
+    ),
+  }
+}
+
+# --- the bend ---------------------------------------------------------------------
+
+# `x` on a line where a runway spans lo..hi, pushed OVERLAP into the span at
+# both of its ends: the span shrinks to lo + OVERLAP .. hi - OVERLAP and the
+# EDGE outside each end stretches to meet it. Continuous and increasing, so
+# no piece folds and corners stay apart.
+fn push(x, lo, hi) {
+  let out = EDGE + OVERLAP
+  cond {
+    x <= lo - EDGE || x >= hi + EDGE => x,
+    x < lo => lo - EDGE + (x - lo + EDGE) * out / EDGE,
+    x > hi => hi + EDGE - (hi + EDGE - x) * out / EDGE,
+    _ => lo + OVERLAP + (x - lo) * (hi - lo - 2.0 * OVERLAP) / (hi - lo),
+  }
+}
+
+# A runway as the fit puts its bar, from (x0, y0) to (x1, y1), and as
+# runways.toml has it: `end`, the RunwayEnd at the bar's start.
+fn bar((x0, y0), (x1, y1), end) {
+  let len = Math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2)
+  {x0, y0, len, ux: (x1 - x0) / len, uy: (y1 - y0) / len, end}
+}
+
+# The bend of (x, y) by one bar: (dx, dy, distance from the bar). Across is
+# positive to the right, as RunwayEnd's frame and point have it.
+fn bend_by(b, x, y) {
+  let e = b.end
+  let half = e.width_m / 2.0
+  let along = (x - b.x0) * b.ux + (y - b.y0) * b.uy
+  let across = (x - b.x0) * b.uy - (y - b.y0) * b.ux
+  let (
+    tx,
+    ty,
+  ) = e.point(
+    push(along * e.len / b.len, 0.0, e.len),
+    push(across, -half, half),
+  )
+  let du = Math.max(-along, along - b.len, 0.0)
+  let dv = Math.max(Math.abs(across) - half, 0.0)
+  (tx - x, ty - y, Math.sqrt(du * du + dv * dv))
+}
+
+# (x, y) bent by all the airport's bars.
+fn bend(bars, x, y) {
+  mut (sx, sy, sw, keep) = (0.0, 0.0, 0.0, 0.0)
+  for b in bars {
+    let (dx, dy, dist) = bend_by(b, x, y)
+    let w = 1.0 / ((dist + 1.0) * (dist + 1.0))
+    sx += w * dx
+    sy += w * dy
+    sw += w
+    let f = Math.clamp(dist / REACH, 0.0, 1.0)
+    keep = Math.max(keep, 1.0 - f * f * (3.0 - 2.0 * f))
+  }
+  (x + sx / sw * keep, y + sy / sw * keep)
+}
+
+# --- the seams --------------------------------------------------------------------
+
+# The rings with every corner within `weld` of an earlier one moved onto it, and every corner that lies inside a side put into that side.
+# Rings are [x0, y0, x1, y1, ...]; the counts of welds and insertions come
+# back with them.
+fn conform(rings, weld) {
+  # the corners kept, [x, y] by number, and their numbers by `weld` cell
+  let pts = []
+  let cells = {}
+  mut (welded, inserted) = (0, 0)
+  let cell = |v| to_long(Math.floor(v / weld))
+  let key = |i, j| j * 100_000_000 + i
+  let weld_at = fn (x, y) {
+    let (i, j) = (cell(x), cell(y))
+    for dj in -1..=1 {
+      for di in -1..=1 {
+        for id in cells.get(key(i + di, j + dj), []) {
+          let p = pts[id]
+          if Math.abs(p[0] - x) <= weld && Math.abs(p[1] - y) <= weld {
+            welded += 1 unless p[0] == x && p[1] == y
+            return id
+          }
+        }
+      }
+    }
+    pts.push([x, y])
+    cells.get_or_put(key(i, j), []).push(pts.size() - 1)
+    pts.size() - 1
+  }
+  # each ring as corner numbers, a corner made one with the next dropped
+  let numbered = rings.map(fn (r) {
+    let ids = []
+    for k in range(r.size() / 2) {
+      let id = weld_at(r[2 * k], r[2 * k + 1])
+      ids.push(id) if ids.empty() || ids[-1] != id
+    }
+    ids.pop() if ids.size() > 1 && ids[0] == ids[-1]
+    ids
+  }).filter(|r| r.size() >= 3)
+
+  # the corners by a coarse cell, for a side to look up those that may lie
+  # on it: another piece's, or the piece's own where its outline touches
+  # itself
+  let coarse = |v| to_long(Math.floor(v / (100.0 * weld)))
+  let near = {}
+  for id, p in pts.enumerate() {
+    near.get_or_put(key(coarse(p[0]), coarse(p[1])), []).push(id)
+  }
+  let out = numbered.map(fn (r) {
+    let n = r.size()
+    let ring = []
+    for k in range(n) {
+      let (ia, ib) = (r[k], r[(k + 1) % n])
+      ring.push(ia)
+      let (a, b) = (pts[ia], pts[ib])
+      let (dx, dy) = (b[0] - a[0], b[1] - a[1])
+      let len2 = dx * dx + dy * dy
+      let len = Math.sqrt(len2)
+      # the corners on this side, by how far along
+      let on = []
+      for j in coarse(Math.min(a[1], b[1]) - weld)..=coarse(Math.max(a[1], b[1]) + weld) {
+        for i in coarse(Math.min(a[0], b[0]) - weld)..=coarse(Math.max(a[0], b[0]) + weld) {
+          for id in near.get(key(i, j), []) {
+            continue if id == ia || id == ib
+            let p = pts[id]
+            let t = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2
+            continue if t <= 0.0 || t >= 1.0
+            continue if Math.abs((p[0] - a[0]) * dy - (p[1] - a[1]) * dx) /
+              len >
+              weld
+            on.push((t, id))
+          }
+        }
+      }
+      for (_, id) in on.sorted() {
+        ring.push(id)
+        inserted += 1
+      }
+    }
+    ring.flat_map(|id| pts[id])
+  })
+  (out, {welded, inserted})
+}
+
+# The ring `r` cut where it passes a corner twice (a neck the diagram draws
+# narrower than WELD_POINTS, now one point): a loop each time, so every ring
+# is simple and its triangles cover it once. A loop with no area (a side
+# drawn out and back) is dropped. Loops side by side are pavement however
+# they turn (the page fills even-odd); a loop inside another would be a
+# hole, and stops the tool.
+fn loops(r) {
+  let out = []
+  let open = []
+  for k in range(r.size() / 2) {
+    let p = [r[2 * k], r[2 * k + 1]]
+    let at = open.index_of(p)
+    if at >= 0 {
+      let loop = []
+      while open.size() > at + 1 {
+        loop.push(open.remove_at(at + 1))
+      }
+      out.push([p, ...loop])
+    } else {
+      open.push(p)
+    }
+  }
+  out.push(open)
+  let kept = out
+    .map(|ring| ring.flat_map(|p| p))
+    .filter(|ring| ring.size() >= 6 && Math.abs(poly.area2(ring)) > MIN_AREA2)
+  for i, l in kept.enumerate() {
+    # a point inside the loop: the middle of its first triangle
+    let c = poly.ccw(l)
+    let t = poly.triangulate(c)
+    let x = (c[2 * t[0]] + c[2 * t[1]] + c[2 * t[2]]) / 3.0
+    let y = (c[2 * t[0] + 1] + c[2 * t[1] + 1] + c[2 * t[2] + 1]) / 3.0
+    for j, o in kept.enumerate() {
+      throw "a piece has a hole at ({x}, {y})" if i != j &&
+        data.inside([o], x, y)
+    }
+  }
+  kept
+}
+
+# --- the airports -----------------------------------------------------------------
+
+let cycle = CONFIG.cycle
+let airports = CONFIG.airport.map(fn (a) {
+  let url = "https://aeronav.faa.gov/d-tpp/{cycle}/{a.chart}.PDF"
+  let path = "{common.ROOT}/tools/faa/d-tpp/{cycle}/{a.chart}.PDF"
+  let page = pdf.fills(common.fetch(url, path, valid: common.pdf_ok, refresh: false))
+  let fill = (a.fill[0], a.fill[1], a.fill[2])
+
+  # each runway end: its ident, where the page has it, its RunwayEnd
+  let ends = a.runways.flat_map(|r| range(2)
+    .map(|i| {
+      ident: r.idents[i],
+      page: r.ends[i],
+      end: runways.RUNWAYS["{a.name} {r.idents[i]}"],
+    })
+    .collect())
+  let fit = similarity(ends.map(|e| e.page), ends.map(|e| [e.end.x, e.end.y]))
+  let misfit = ends.map(fn (e) {
+    let (x, y) = fit.map(e.page[0], e.page[1])
+    Math.sqrt((x - e.end.x) ** 2 + (y - e.end.y) ** 2)
+  })
+  for k, e in ends.enumerate() {
+    println("{a.name} {e.ident}: {misfit[k]:.1f} m off the fit")
+  }
+  throw "{a.name}: a runway end is {misfit.max()} m off the fit" if misfit.max() >
+    FIT_LIMIT
+
+  let (
+    rings,
+    holes_filled,
+  ) = pieces_of(a.name, page.filter(|f| f.fill == fill), fit.scale * fit.scale)
+  let (drawn, counts) = conform(rings, WELD_POINTS)
+
+  let bars = range(ends.size(), step: 2).map(fn (k) {
+    let (p0, p1) = (ends[k].page, ends[k + 1].page)
+    bar(fit.map(p0[0], p0[1]), fit.map(p1[0], p1[1]), ends[k].end)
+  }).collect()
+  let placed = drawn.map(|r| range(r.size() / 2).flat_map(fn (k) {
+    let (x, y) = fit.map(r[2 * k], r[2 * k + 1])
+    let (bx, by) = bend(bars, x, y)
+    [bx, by]
+  }).collect())
+  # cut and checked as the file will hold them: in f32, where a sliver of a
+  # triangle can turn the other way
+  let stored = placed.map(|r| String.unpack('f32', String.pack('f32', r)))
+  let pieces = stored
+    .flat_map(loops)
+    .map(poly.ccw)
+    .map(|r| {ring: r, tris: poly.triangulate(r)})
+  let meta = {
+    url,
+    pieces: pieces.size(),
+    corners: pieces.map(|p| p.ring.size() / 2).sum(),
+    triangles: pieces.map(|p| p.tris.size() / 3).sum(),
+    ...counts,
+    holes_filled,
+    metres_per_point: fit.scale,
+    turn_deg: fit.turn_deg,
+    worst_end_off_m: misfit.max(),
+  }
+  println("{a.name}: {meta.pieces} pieces, {meta.corners} corners ({meta.welded} welded, {meta.inserted} put into a side), {meta.triangles} triangles, {fit.scale:.3f} m a point, turned {fit.turn_deg:.2f} deg")
+  {name: a.name, pieces, meta}
+})
+
+let parts = [String.pack('u32', [airports.size()])]
+for a in airports {
+  parts.push(String.pack('u8', (a.name + "\0\0\0\0").bytes().take(4).collect()))
+  parts.push(String.pack('u32', [a.pieces.size()]))
+  for p in a.pieces {
+    parts.push(String.pack('u32', [p.ring.size() / 2]))
+    parts.push(String.pack('f32', p.ring))
+    parts.push(String.pack('u32', [p.tris.size() / 3]))
+    parts.push(String.pack('u16', p.tris))
+  }
+}
+FS.write(OUT, parts.join(''))
+notes.write(
+  'pavement',
+  {
+    source: "FAA airport diagrams, d-TPP cycle {cycle}: the pavement's grey fills, fitted to runways.toml",
+    cycle,
+    weld_points: WELD_POINTS,
+    overlap_m: OVERLAP,
+    edge_m: EDGE,
+    reach_m: REACH,
+    hole_fill_m2: HOLE_FILL_M2,
+    curve_steps: pdf.CURVE_STEPS,
+    airport: airports.map(|a| {name: a.name, ...a.meta}),
+  },
+)
+println("pavement.bin: {FS.stat(OUT).size} bytes")

@@ -1,0 +1,38 @@
+source = "cut_cells.bin, heights.bin and the buildings' outlines"
+plinth_m = 4.0
+reach_m = 6.0
+buildings_buildings = 1071878
+buildings_out_buildings = 1691993
+area = "f42bee69a16d"
+
+[buildings_fall_m]
+"<0.5" = 903600
+"<1.0" = 119121
+"<2.0" = 38386
+"<4.0" = 10257
+"<5.0" = 431
+"<6.0" = 66
+">=6.0" = 17
+
+[buildings_set_into_slope_m]
+"<1.0" = 14
+"<2.0" = 8
+"<4.0" = 5
+"<8.0" = 1
+">=8.0" = 1
+
+[buildings_out_fall_m]
+"<0.5" = 939800
+"<1.0" = 362589
+"<2.0" = 278287
+"<4.0" = 108213
+"<5.0" = 2669
+"<6.0" = 376
+">=6.0" = 59
+
+[buildings_out_set_into_slope_m]
+"<1.0" = 65
+"<2.0" = 26
+"<4.0" = 18
+"<8.0" = 7
+">=8.0" = 0

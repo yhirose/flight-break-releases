@@ -1,0 +1,286 @@
+# The wind: the mean wind in its boundary layer and the
+# turbulence it makes, plus turbulence aloft.
+#
+#   mean        as reported at 10 m: from `wind_from` (grid degrees) at
+#               `wind_kt`. Near the ground it follows the boundary layer's
+#               1/7 power law, held between 1 m and 600 m.
+#   turbulence  MIL-F-8785C's Dryden model (section 3.7), in the discrete
+#               form MIL-HDBK-1797 gives it: one first-order filter of
+#               white noise for each of u, v, w (v and w at half the time
+#               constant, which keeps Dryden's transverse scale) and the
+#               roll gust p (MIL-F-8785C's own spectrum: its intensity
+#               grows as L_w shrinks near the ground, its time constant is
+#               4b / (pi V)). The pitch and yaw gusts, small for a light
+#               aircraft, are left out. u and w are what the span feels:
+#               their variance averaged over it (`span_share`), which near
+#               the ground, where the eddies are smaller than the wing, the
+#               point model would overstate. u and v lie along and across
+#               the relative mean wind (MIL-F-8785C's axes: the air's
+#               horizontal flow past the aircraft, which for a parked one is
+#               the wind), w is vertical, p is about the body's x. The noise
+#               drives the filters at the pace of the airspeed through the
+#               mean wind (Taylor's frozen turbulence): along the path
+#               through the air, the gust along it has the longitudinal
+#               spectrum and the gust across it the transverse one.
+#
+# Up to 1000 ft the turbulence is the wind's own: MIL-F-8785C's
+# low-altitude intensity is sigma_w = 0.1 W20, W20 the mean wind at 20 ft,
+# which at 10 m is the turbulence of a neutral surface layer over open
+# ground (sigma_u 0.18 and sigma_w 0.09 of the mean wind: the similarity
+# laws' 2.4 and 1.25 u*, Eurocode's 1 / ln(z / z0)). A METAR's gusts (G,
+# the highest 3-second wind in 10 minutes) are this turbulence's peaks,
+# about 1.43 times the mean over open ground; gusts given above that make
+# the air rougher by a factor on the intensity, and so does the lee
+# of buildings and ridges (Env.lee); the assists' factor makes it calmer
+# (Env.turbulence_share). From 2000 ft the intensity is the
+# turbulence aloft, `aloft`, from MIL-F-8785C's table of exceedance (figure
+# 7); between, linear. `steady` air has no turbulence at all: the
+# idealisation tests and lessons ask for.
+#
+# Same seed, same wind. Nothing draws from a shared generator: the noise is
+# a hash of (seed, tick, channel) (sim/counter.cul), and the
+# four filters are in State (`turb_u`, `turb_v`, `turb_w`, `turb_p`, each
+# scaled to unit variance), so a flight restored from a saved State blows
+# on bit for bit. Each filter is discretised exactly (a = exp(-dt/tau), the
+# noise scaled by sqrt(1 - a^2)), so its variance and correlation are the
+# model's at any step and any speed.
+
+import counter from './counter.cul'
+import table from './table.cul'
+import units from './units.cul'
+import geo from '../world/geo.cul'
+
+let KT = units.KT
+let FT = units.FT
+
+# MIL-F-8785C figure 7: sigma (ft/s) against altitude (ft) at the
+# exceedance of each intensity (light 1e-2, moderate 1e-3, severe 1e-5)
+let POE_ALT_FT = [500.0, 1750.0, 3750.0, 7500.0, 15000.0]
+let POE_FPS = {
+  none: [0.0, 0.0, 0.0, 0.0, 0.0],
+  light: [6.6, 6.9, 7.4, 6.7, 4.6],
+  moderate: [8.6, 9.6, 10.6, 10.1, 8.0],
+  severe: [15.6, 17.6, 23.0, 23.6, 22.1],
+}
+let ALOFT = POE_FPS.keys()
+# The height W20 is the mean wind at (m)
+let H20 = 20.0 * FT
+# A 3-second gust's expected 10-minute peak over the mean wind at 10 m, in
+# sigma_u there (tests/sim/test_wind.cul measures it on the model)
+let GUST_PEAK = 2.45
+# Under this airspeed (m/s) an aircraft has no path through the air: the
+# eddies change on their own scale, and u lies along the wind
+let STILL_MS = 1.0
+# A METAR gives gusts that pass the mean by this much (kt)
+let GUST_REPORTED = 10.0
+
+# The mean wind's share at `agl` m over the ground of its value at 10 m:
+# it grows to the top of the layer the ground slows, TOP_M up, and stays.
+let TOP_M = 600.0
+fn share(agl) {
+  (Math.clamp(agl, 1.0, TOP_M) / 10.0) ** 0.142857
+}
+
+# The share of a gust's variance the whole span feels, for a gust across
+# the span with scale length `l` (m): Dryden's transverse correlation
+# (1 - r / 2L) e^(-r/L) averaged over every pair of points on the span `b`
+# comes to (L / b)(1 - e^(-b/L)). 1 for eddies far longer than the span;
+# near the ground, where L_w is the height, the point model would give the
+# wing the gusts of eddies smaller than itself (at 10 ft it feels 0.27 of
+# the variance).
+fn span_share(l, b) {
+  l / b * (1.0 - Math.exp(-b / l))
+}
+
+# MIL-F-8785C's low-altitude model at `h` ft (10 to 1000) for sigma_w `sw`:
+# (sigma_u, L_u, L_w), m/s and m.
+fn low_altitude(sw, h) {
+  let k4 = (0.177 + 0.000823 * h) ** 0.4
+  (sw / k4, h / (k4 * k4 * k4) * FT, h * FT)
+}
+
+# The settings from text as a METAR writes the wind, "240/10" or
+# "240/10G22" (from, knots, gusts), with the turbulence aloft, the seed and
+# whether the air is steady.
+fn parse(text, *, aloft = 'none', seed = 0, steady = false) {
+  let (
+    dir,
+    rest,
+  ) = text.split_once('/') ?? (throw "wind: {text}, not FROM/KT[GKT]")
+  let (kt, gust) = rest.split_once('G') ?? (rest, '')
+  {
+    wind_from: to_float(dir),
+    wind_kt: to_float(kt),
+    gust_kt: gust.empty() ? 0.0 : to_float(gust),
+    aloft,
+    seed,
+    steady,
+  }
+}
+
+# Whether the wind `w` (its wind_kt) is told as none: under half a knot, so
+# any wind set is told as it is, gusts and all (the HUD's wind, the loading
+# card)
+fn calm(w) {
+  (w.wind_kt ?? 0.0) < 0.5
+}
+
+# The settings' wind as `parse` reads it: FROM/KT, and GKT with gusts. The
+# direction as a METAR writes it: from the north 360, and 000 only for a
+# calm (geo.direction_text)
+fn text(w) {
+  let from = calm(w) ? '000' : geo.direction_text(w.wind_from ?? 0.0)
+  let gust = (w.gust_kt ?? 0.0) > 0.0 ? "G{w.gust_kt:.0f}" : ''
+  "{from}/{w.wind_kt ?? 0.0:.0f}{gust}"
+}
+
+class Wind {
+  new(
+    *,
+    wind_from = 0.0,
+    wind_kt = 0.0,
+    gust_kt = 0.0,
+    aloft = 'none',
+    seed = 0,
+    steady = false,
+  ) {
+    throw "wind: aloft {aloft}, one of {ALOFT}" unless ALOFT.contains(aloft)
+    if gust_kt > 0.0 && (wind_kt <= 0.0 || gust_kt < wind_kt) {
+      throw "wind: gusts of {gust_kt} kt in a wind of {wind_kt} kt"
+    }
+    let h = wind_from * units.D2R
+    let spd = wind_kt * KT
+    # the air moves toward wind_from + 180 (calm: from the north); the axis
+    # of u when no air flows past the aircraft
+    @dir_x = -Math.sin(h)
+    @dir_y = -Math.cos(h)
+    @x10 = spd * @dir_x
+    @y10 = spd * @dir_y
+    @turb_key = counter.draw(seed, 2)
+    @settle_key = counter.draw(seed, 3)
+    # the open ground's turbulence at 10 m, and the roughness that makes
+    # its gusts peak at `gust_kt`
+    let sw_open = 0.1 * spd * share(H20)
+    let (su10, _, _) = low_altitude(sw_open, 10.0 / FT)
+    let spread = (gust_kt - wind_kt) * KT
+    let rough = spread > 0.0 ? Math.max(spread / (GUST_PEAK * su10), 1.0) : 1.0
+    @sigma_w20 = steady ? 0.0 : sw_open * rough
+    @poe = POE_FPS[steady ? 'none' : aloft].map(|v| v * FT)
+    @sigma_2000 = table.lerp(POE_ALT_FT, @poe, 2000.0)
+    @on = @sigma_w20 > 0.0 || @poe.any(|v| v > 0.0)
+    # whether a mean wind blows, which has a lee
+    @blows = spd > 0.0
+  }
+
+  # The gusts at 10 m (kt over the mean wind): the expected 10-minute peak
+  # of the turbulence blown there.
+  gust_spread_kt() {
+    let (su10, _, _) = low_altitude(@sigma_w20, 10.0 / FT)
+    GUST_PEAK * su10 / KT
+  }
+
+  # The gust factor an ATIS gives (kt): the gusts, when they pass the mean
+  # by GUST_REPORTED or more; 0 otherwise.
+  gust_factor_kt() {
+    let kt = self.gust_spread_kt()
+    kt >= GUST_REPORTED ? kt : 0.0
+  }
+
+  # MIL-F-8785C at `agl` m over the ground: (sigma_u, sigma_w) in m/s and
+  # the scale lengths (L_u, L_w) in m. sigma_v = sigma_u, L_v = L_u.
+  dryden(agl) {
+    let h = Math.max(agl / FT, 10.0)
+    if h <= 1000.0 {
+      let sw = @sigma_w20
+      let (su, lu, lw) = low_altitude(sw, h)
+      return (su, sw, lu, lw)
+    }
+    if h >= 2000.0 {
+      let s_hi = table.lerp(POE_ALT_FT, @poe, h)
+      let l = 1750.0 * FT
+      return (s_hi, s_hi, l, l)
+    }
+    # MIL-HDBK-1797: linear between the low-altitude model at 1000 ft and
+    # the table at 2000 ft
+    let f = (h - 1000.0) / 1000.0
+    let s = @sigma_w20 + f * (@sigma_2000 - @sigma_w20)
+    let l = (1000.0 + 750.0 * f) * FT
+    (s, s, l, l)
+  }
+
+  # The mean wind `agl` metres over the ground in the world frame, (wx, wy)
+  # m/s: slowed by the ground below TOP_M, the same above it (the clouds'
+  # bases go with it: pilots/session.cul's air_gone)
+  mean(agl) {
+    let k = share(agl)
+    (@x10 * k, @y10 * k)
+  }
+
+  # The wind at the aircraft in the world frame and the roll gust,
+  # (wx, wy, wz, pg) in m/s and rad/s, and the turbulence's filters in `s`
+  # moved one step on. `agl` is the height over the ground, `strength` the
+  # turbulence there as a share of the open air's (Env.turbulence_share:
+  # the lee's and the assists' factor), `span` the
+  # wingspan.
+  blow(s, agl, strength, span, dt) {
+    let (mx, my) = @mean(agl)
+    mut wx = mx
+    mut wy = my
+    return (wx, wy, 0.0, 0.0) unless @on
+    # The filters move at the pace of the airspeed against the mean wind
+    # (Taylor's frozen turbulence), exact for any time constant. Not against
+    # the turbulence too: a pace that follows the filters' own output keeps
+    # them longer in the lulls and biases the mean wind low. Held above
+    # STILL_MS: a stopped aircraft in still air sees the eddies change on
+    # their own scale rather than freeze.
+    let (ax, ay) = (s.vx - wx, s.vy - wy)
+    let k = Math.max(Math.sqrt(ax * ax + ay * ay + s.vz * s.vz), STILL_MS) * dt
+    # u along the air's flow past the aircraft, v a quarter turn
+    # anticlockwise from it; with no flow past (an aircraft moving with the
+    # air), along the wind
+    let flow = Math.sqrt(ax * ax + ay * ay)
+    let (ex, ey) = flow > STILL_MS ? (-ax / flow, -ay / flow) : (@dir_x, @dir_y)
+    let (su, sw, lu, lw) = self.dryden(agl)
+    # u and w as the span feels them (span_share); v acts on the fin and
+    # the body, and p is the span's own gradient
+    let gu = s.turb_u * su * strength * Math.sqrt(span_share(lu, span))
+    let gv = s.turb_v * su * strength
+    wx += gu * ex - gv * ey
+    wy += gu * ey + gv * ex
+    let wz = s.turb_w * sw * strength * Math.sqrt(span_share(lw, span))
+    # MIL-F-8785C: sigma_p^2 = sigma_w^2 0.8 pi^2 / (8 L_w b)
+    # (pi L_w / 4b)^(1/3), from integrating its p spectrum
+    let sp = sw *
+      Math.pi *
+      Math.sqrt(0.1 / (lw * span)) *
+      (Math.pi * lw / (4.0 * span)) ** (1.0 / 6.0)
+    let pg = s.turb_p * sp * strength
+    let au = Math.exp(-k / lu)
+    let av = au * au                                # tau_v = tau_u / 2
+    let aw = Math.exp(-2.0 * k / lw)                # tau_w = L_w / V / 2
+    let ap = Math.exp(-k * Math.pi / (4.0 * span))  # tau_p = 4b / (pi V)
+    let n = s.tick * 2
+    let (nu, nv) = counter.normals(@turb_key, n)
+    let (nw, np) = counter.normals(@turb_key, n + 1)
+    s.turb_u = au * s.turb_u + Math.sqrt(1.0 - au * au) * nu
+    s.turb_v = av * s.turb_v + Math.sqrt(1.0 - av * av) * nv
+    s.turb_w = aw * s.turb_w + Math.sqrt(1.0 - aw * aw) * nw
+    s.turb_p = ap * s.turb_p + Math.sqrt(1.0 - ap * ap) * np
+    (wx, wy, wz, pg)
+  }
+
+  # Start the filters already blowing: each at a draw from its stationary
+  # distribution (zero without turbulence).
+  settle(s) {
+    let n = s.tick * 2
+    let (nu, nv) = @on ? counter.normals(@settle_key, n) : (0.0, 0.0)
+    let (nw, np) = @on ? counter.normals(@settle_key, n + 1) : (0.0, 0.0)
+    s.turb_u = nu
+    s.turb_v = nv
+    s.turb_w = nw
+    s.turb_p = np
+    nil
+  }
+}
+
+export {ALOFT, TOP_M, Wind, parse, text, calm, share, span_share}

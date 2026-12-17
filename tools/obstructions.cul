@@ -1,0 +1,43 @@
+# The buildings that carry a red obstruction light:
+# every footprint of both buildings' files that
+# render/obstruction.cul's record keeps (its height from its lights' min_m
+# up), so the start reads a few thousand buildings, not every one of the
+# area's 2.76 million (seconds of the start's 5). Written to
+# world/data/obstructions.bin (layout: world/data/README.md), its min_m in
+# its notes, which the game checks it was made for.
+#
+#   culebra --jit tools/obstructions.cul
+#
+# Reads the assets through world/data.cul; the same assets give the same
+# bytes.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import ob from '../render/obstruction.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+
+let buildings = data.load_buildings()
+let out = []
+mut seen = 0
+for k in area.TILES {
+  let here = buildings.of(k)
+  seen += here.size()
+  for b in here {
+    let r = ob.record(b)
+    out.push(r) if r != nil
+  }
+}
+
+let bytes = ob.pack(out)
+FS.write("{common.DATA}/{ob.ASSET}", bytes)
+notes.write(
+  'obstructions',
+  {
+    source: 'made of buildings.bin and buildings_out.bin',
+    min_m: ob.MIN_M,
+    buildings: out.size(),
+    made_of: data.buildings_made_of(),
+  },
+)
+println("obstructions: {out.size()} of {seen} buildings from {ob.MIN_M} m, {bytes.size()} bytes")

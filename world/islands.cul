@@ -1,0 +1,128 @@
+# The islands a water polygon has no hole for: the land
+# of a class grid (world/data.cul landcover, NLCD's 30 m cells)
+# round a named island's point, as rings that tools/water.cul puts in the
+# water's polygon, filled even-odd, so they are holes in it.
+
+import data from './data.cul'
+
+# The cells of the land `grid` has round cell `k0` (4-connected, none of
+# them water, world/data.cul wet), ascending, or nil where cell `k0` is water
+# or the land reaches past `most` cells or to the grid's edge (a shore, or
+# land the grid does not end, not an island).
+fn land_round(grid, k0, most) {
+  return nil if data.wet(grid.values[k0])
+  let seen = Set()
+  seen.add(k0)
+  let todo = [k0]
+  while !todo.empty() {
+    let k = todo.pop()
+    let (i, j) = (k % grid.nx, k / grid.nx)
+    return nil if i == 0 || j == 0 || i == grid.nx - 1 || j == grid.ny - 1
+    for (a, b) in [(i + 1, j), (i - 1, j), (i, j + 1), (i, j - 1)] {
+      let n = b * grid.nx + a
+      continue if seen.contains(n) || data.wet(grid.values[n])
+      return nil if seen.size() >= most
+      seen.add(n)
+      todo.push(n)
+    }
+  }
+  [...seen].sorted()
+}
+
+# The outline of the cells `cells` of `grid` (indices, 4-connected among
+# themselves or not) as rings, flat [x, y, ...] counter-clockwise round the
+# land, clockwise round water they enclose: the line half-way between the
+# centres of a cell of theirs and one not, as the ground's kind and colours
+# read the cells (world/data.cul Grid majority), its corners cut where two
+# cells meet only at a corner (they are apart). Filled even-odd, a point is
+# inside where the cells are.
+fn outline(grid, cells) {
+  let held = cells.to_set()
+  let has = |i, j| i >= 0 &&
+    j >= 0 &&
+    i < grid.nx &&
+    j < grid.ny &&
+    held.contains(j * grid.nx + i)
+  let (
+    i0,
+    i1,
+  ) = (cells.map(|k| k % grid.nx).min() - 1, cells.map(|k| k % grid.nx).max())
+  let (
+    j0,
+    j1,
+  ) = (cells.map(|k| k / grid.nx).min() - 1, cells.map(|k| k / grid.nx).max())
+  # the points half-way between two centres: across (i, j) to (i + 1, j),
+  # 2 * m; up (i, j) to (i, j + 1), 2 * m + 1; m = (j - j0) * w + i - i0
+  let w = i1 - i0 + 2
+  let across = |i, j| 2 * ((j - j0) * w + i - i0)
+  let up = |i, j| 2 * ((j - j0) * w + i - i0) + 1
+  let xy = fn (p) {
+    let m = p / 2
+    let (i, j) = (m % w + i0, m / w + j0)
+    let (
+      cx,
+      cy,
+    ) = (
+      grid.x0 + (to_float(i) + 0.5) * grid.step,
+      grid.y0 + (to_float(j) + 0.5) * grid.step,
+    )
+    p % 2 == 0 ? (cx + grid.step / 2.0, cy) : (cx, cy + grid.step / 2.0)
+  }
+  # each square of four centres, its corners a (i, j), b (i + 1, j),
+  # c (i + 1, j + 1), d (i, j + 1), gives the pieces of the line through it,
+  # the land on their left: from one half-way point to the next
+  let next = {}
+  for j in j0..=j1 {
+    for i in i0..=i1 {
+      let case = (has(i, j) ? 1 : 0) +
+        (has(i + 1, j) ? 2 : 0) +
+        (has(i + 1, j + 1) ? 4 : 0) +
+        (has(i, j + 1) ? 8 : 0)
+      let (
+        s,
+        e,
+        n,
+        w_,
+      ) = (across(i, j), up(i + 1, j), across(i, j + 1), up(i, j))
+      let pieces = [
+        [],
+        [(s, w_)],
+        [(e, s)],
+        [(e, w_)],
+        [(n, e)],
+        [(s, w_), (n, e)],
+        [(n, s)],
+        [(n, w_)],
+        [(w_, n)],
+        [(s, n)],
+        [(e, s), (w_, n)],
+        [(e, n)],
+        [(w_, e)],
+        [(s, e)],
+        [(w_, s)],
+        [],
+      ][case]
+      for (p, q) in pieces {
+        next[p] = q
+      }
+    }
+  }
+  # the pieces joined into rings
+  let rings = []
+  let done = Set()
+  for start in next.keys().sorted() {
+    continue if done.contains(start)
+    let ring = []
+    mut p = start
+    while !done.contains(p) {
+      done.add(p)
+      let (x, y) = xy(p)
+      ring.extend([x, y])
+      p = next[p]
+    }
+    rings.push(ring)
+  }
+  rings
+}
+
+export {land_round, outline}

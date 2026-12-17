@@ -1,0 +1,91 @@
+# The taxiways and aprons of the airports built (world/data/pavement.bin, from the
+# FAA's airport diagrams): flat at the field's elevation, on the terrain
+# (tools/heights.cul keeps it no higher under them), in front of it (the
+# grass round a runway is its ground image's) by a depth bias and behind the
+# runway's pavement (render/depth.cul's TAXIWAYS and runway), so a taxiway
+# that runs a little under its runway shows the runway's edge.
+#
+# The pieces come cut into triangles (tools/pavement.cul) and are handed
+# over once, an airport's in as few meshes as the 65535 vertices of one
+# allow, about its middle so culling works. Pieces share every corner of
+# their seams, so their triangles meet without a crack.
+
+import data from '../world/data.cul'
+import poly from '../world/polygon.cul'
+import runways from '../world/runways.cul'
+import art from './ground_art.cul'
+import depth from './depth.cul'
+import facade from './facade.cul'
+import rws from './runways.cul'
+import space from './space.cul'
+
+# (r, g, b) of the pavement: the concrete of the ground's streets
+# (render/art/ground.toml's street), lighter than the runways' asphalt, so an
+# apron meets the streets and the buildings' feet round it without a seam
+let CONCRETE = art.colour('street')
+# vertices a mesh holds at most
+let MESH_VERTICES = 65535
+
+# An airport's pieces as meshes: [{positions, indices}] of f32 (x, y, z) about
+# (cx, cy) in Scene's axes at height 0, and u16 indices.
+fn meshes(pieces, cx, cy) {
+  let out = []
+  mut (pos, idx, n) = ([], [], 0)
+  let flush = fn () {
+    out.push({
+      positions: String.pack('f32', pos),
+      indices: String.pack('u16', idx),
+    })
+    (pos, idx, n) = ([], [], 0)
+  }
+  for p in pieces {
+    let m = p.ring.size() / 2
+    throw "a piece of {m} corners is more than a mesh holds" if m >
+      MESH_VERTICES
+    flush() if n > 0 && n + m > MESH_VERTICES
+    for k in range(m) {
+      pos.push(p.ring[2 * k] - cx)
+      pos.push(0.0)
+      pos.push(cy - p.ring[2 * k + 1])
+    }
+    for i in p.tris {
+      idx.push(n + i)
+    }
+    n += m
+  }
+  flush() if n > 0
+  out
+}
+
+class Pavement {
+  # `light` the time's (render/daytime.cul): the pavement has no shade of
+  # its own, and takes the light flat ground has; `root` the node its
+  # meshes hang from (a node, or the view itself)
+  new(view, light, root) {
+    let mat = rws.biased_by(
+      view,
+      depth.TAXIWAYS,
+      facade.mul(CONCRETE, light.flat()),
+    )
+    @meshes = []
+    @triangles = 0
+    for airport, pieces in data.pavement(data.load('pavement.bin')) {
+      let (x0, x1, y0, y1) = poly.extent(pieces.flat_map(|p| p.ring))
+      let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+      let (ox, oy, oz) = space.scene(cx, cy, runways.field_elevation_m(airport))
+      for m in meshes(pieces, cx, cy) {
+        let node = root.add_mesh().material(mat).move(ox, oy, oz)
+        node.load(m.positions, m.indices)
+        @meshes.push(node)
+        @triangles += m.indices.size() / 6
+      }
+    }
+  }
+
+  # the nodes drawn
+  get nodes() {
+    @meshes.size()
+  }
+}
+
+export {Pavement, CONCRETE}

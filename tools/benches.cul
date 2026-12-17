@@ -1,0 +1,420 @@
+# The benches the steep roads lie on (world/benches.cul): each section of a
+# road that runs across a slope steeper than benches.ON, its middle line and
+# the road's height along it, whole in every tile its ground reaches. Written to
+# world/data/benches.bin (layout: world/data/README.md); tools/mesh.cul cuts
+# the terrain's cells along them.
+#
+#   culebra --jit tools/benches.cul
+#
+# The cross slope is the ground's (heights.bin, the grids alone) across the
+# road's width, looked at every benches.SAMPLE_M along it; a section runs
+# from where it leans over benches.ON to where it leans benches.OFF or less
+# (benches.sections). Bridges and tunnels have none, so a section ends where
+# a road goes onto one. The road's height along a section is the ground under
+# its middle, at its points and where it crosses the grid's lines between
+# them, so it follows the ground as the grid does. A bench's top is as wide
+# as the road and its sidewalks (`half`).
+#
+# Then the pads of the buildings on slopes (world/footings.cul pad), of both
+# buildings' files: the ground under a building is the grids' with the
+# roads' benches and the pads found so far on it (as tools/mesh.cul cuts
+# it), and a pad's top is the rectangle round its outline (`box`), level at
+# the height `pad` gives.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import benches from '../world/benches.cul'
+import footings from '../world/footings.cul'
+import terrain_mod from '../world/terrain.cul'
+import fields from '../render/road_field.cul'
+import clip from './lib/clip.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import tiled from './lib/tiled.cul'
+
+let grids = data.terrain(data.load('heights.bin'))
+# the grids alone: the benches are what the cut cells are made of
+let terrain = terrain_mod.Terrain(grids)
+let GRID = grids[0]
+# how near two pieces of a road in two tiles end and begin to be one, m
+let JOIN_M = 0.5
+
+# --- the roads whole ----------------------------------------------------------------
+
+fn length(pts) {
+  range(pts.size() / 2 - 1)
+    .map(|i| Math.sqrt((pts[2 * i + 2] - pts[2 * i]) ** 2 +
+      (pts[2 * i + 3] - pts[2 * i + 1]) ** 2))
+    .sum()
+}
+
+# The roads of the area but the tracks, each whole: [{pts, width, sidewalk,
+# place, structure}], the middle line (plane metres), the width (metres),
+# whether a sidewalk runs on each side, the place it is made for
+# (world/data.cul roads()) and what it is on: 'road', 'bridge' or 'tunnel'.
+# The one reader of roads.bin here. roads.bin keeps a road's pieces by tile,
+# each grown by a margin; a road is its pieces' parts inside their own
+# tiles, end to end along it (where along its road a piece begins, its
+# length).
+fn roads() {
+  let bytes = data.load('roads.bin')
+  let parts = {}
+  for k in area.TILES {
+    let (ox, oy) = area.tile_origin(k)
+    for r in data.roads(bytes, k) {
+      continue if r.class == data.ROAD_TRACK  # a track lies on the ground as it is
+      let key = "{r.class} {r.place} {r.bridge} {r.tunnel} {r.width} {r.length}"
+      for (
+        pts,
+        start,
+      ) in clip.clip_polyline(r.pts, ox, oy, ox + area.TILE, oy + area.TILE) {
+        let a = r.along + start
+        parts.get_or_put(key, []).push({a, b: a + length(pts), pts, r})
+      }
+    }
+  }
+  let out = []
+  for _, group in parts {
+    let chains = []
+    for p in group.sorted_by(|p| p.a) {
+      let (x, y) = (p.pts[0], p.pts[1])
+      let joins = chains.find(|c| Math.abs(c.b - p.a) < JOIN_M &&
+        Math.abs(c.pts[-2] - x) < JOIN_M &&
+        Math.abs(c.pts[-1] - y) < JOIN_M)
+      if joins == nil {
+        chains.push({mut b: p.b, pts: [...p.pts], r: p.r})
+      } else {
+        joins.pts.extend(p.pts.slice(2, p.pts.size()))
+        joins.b = p.b
+      }
+    }
+    for c in chains {
+      out.push({
+        pts: c.pts,
+        width: c.r.width,
+        sidewalk: c.r.sidewalk,
+        place: c.r.place,
+        structure: c.r.bridge ? 'bridge' : c.r.tunnel ? 'tunnel' : 'road',
+      })
+    }
+  }
+  out
+}
+
+# --- the sections --------------------------------------------------------------------
+
+# The road's samples along it, [(cross slope, length)]: the ground's rise
+# across its width at the middle of each step of SAMPLE_M or less.
+fn samples(road) {
+  let (pts, half) = (road.pts, road.width / 2.0)
+  let out = []
+  for i in 0..pts.size() / 2 - 1 {
+    let (
+      ax,
+      ay,
+      bx,
+      by,
+    ) = (pts[2 * i], pts[2 * i + 1], pts[2 * i + 2], pts[2 * i + 3])
+    let len = Math.sqrt((bx - ax) ** 2 + (by - ay) ** 2)
+    continue if len == 0.0
+    let (ux, uy) = ((bx - ax) / len, (by - ay) / len)
+    let steps = Math.max(1, to_long(Math.ceil(len / benches.SAMPLE_M)))
+    let step = len / to_float(steps)
+    for s in 0..steps {
+      let t = (to_float(s) + 0.5) * step
+      let (x, y) = (ax + ux * t, ay + uy * t)
+      let left = terrain.grid_height(x - uy * half, y + ux * half)
+      let right = terrain.grid_height(x + uy * half, y - ux * half)
+      out.push((Math.abs(left - right) / road.width, step))
+    }
+  }
+  out
+}
+
+# The polyline `pts` from `s0` to `s1` metres along it, and where it crosses
+# the lines of the grid of heights between its points.
+fn piece(pts, s0, s1) {
+  let out = []
+  let put = fn (x, y) {
+    out.extend([x, y]) if out.empty() || out[-2] != x || out[-1] != y
+  }
+  mut at = 0.0
+  for i in 0..pts.size() / 2 - 1 {
+    let (
+      ax,
+      ay,
+      bx,
+      by,
+    ) = (pts[2 * i], pts[2 * i + 1], pts[2 * i + 2], pts[2 * i + 3])
+    let len = Math.sqrt((bx - ax) ** 2 + (by - ay) ** 2)
+    continue if len == 0.0
+    let (t0, t1) = ((s0 - at) / len, (s1 - at) / len)
+    at += len
+    continue if t1 < 0.0 || t0 > 1.0
+    let (lo, hi) = (Math.max(t0, 0.0), Math.min(t1, 1.0))
+    # the grid's lines it crosses between lo and hi, in order
+    let ts = [lo, hi]
+    for (a, b, origin) in [(ax, bx, GRID.x0), (ay, by, GRID.y0)] {
+      continue if a == b
+      let (
+        u0,
+        u1,
+      ) = (
+        (Math.min(a, b) - origin) / GRID.step,
+        (Math.max(a, b) - origin) / GRID.step,
+      )
+      for l in to_long(Math.floor(u0)) + 1..to_long(Math.ceil(u1)) {
+        let t = (origin + to_float(l) * GRID.step - a) / (b - a)
+        ts.push(t) if t > lo && t < hi
+      }
+    }
+    for t in ts.sorted_by(|t| t) {
+      put(ax + t * (bx - ax), ay + t * (by - ay))
+    }
+  }
+  out
+}
+
+# The road's sections to bench: [{half, xy, h}], the half width on whole
+# decimetres (as benches.bin keeps it, and the tiles read it), the middle
+# line on whole decimetres of the plane (absolute) and the ground under each
+# point.
+fn sections_of(road) {
+  let half = to_float(clip.dm(fields.outer_half(road))) * data.DM
+  let total = length(road.pts)
+  benches.sections(samples(road)).map(fn ((s0, s1)) {
+    let pts = piece(road.pts, Math.max(s0, 0.0), Math.min(s1, total))
+    let xy = []
+    let h = []
+    for i in 0..pts.size() / 2 {
+      let (x, y) = (pts[2 * i], pts[2 * i + 1])
+      let (u, v) = (Math.round(x / data.DM), Math.round(y / data.DM))
+      continue if !xy.empty() && xy[-2] == u && xy[-1] == v
+      xy.extend([u, v])
+      h.push(terrain.grid_height(x, y))
+    }
+    {half, xy, h}
+  }).filter(|s| s.xy.size() >= 4)
+}
+
+# --- the records ---------------------------------------------------------------------
+
+# The tiles whose ground bench `s` ({half, xy, h, closed}: xy on whole
+# decimetres of the plane) can reach (benches.reaches).
+fn reached(s) {
+  let reach = s.half + benches.REACH_M
+  let xy = s.xy.map(|w| to_float(w))
+  let (lo_x, hi_x, lo_y, hi_y) = clip.extent(xy.map(|w| w * data.DM))
+  let side = area.TILE / data.DM
+  area.tiles_over(
+    lo_x - reach,
+    hi_x + reach,
+    lo_y - reach,
+    hi_y + reach,
+  ).filter(fn (k) {
+    let (ox, oy) = area.tile_origin(k)
+    let (x0, y0) = (ox / data.DM, oy / data.DM)
+    benches.reaches(
+      xy,
+      s.half,
+      1.0 / data.DM,
+      x0,
+      y0,
+      x0 + side,
+      y0 + side,
+      s.closed,
+    )
+  })
+}
+
+# The benches as benches.bin holds them, each put whole in every tile it
+# reaches, in the tile's own decimetres, in the order put; how many records
+# and how many points in them.
+class Packed {
+  new() {
+    @buckets = tiled.empty()
+    @runs = 0
+    @points = 0
+  }
+
+  get runs() {
+    @runs
+  }
+
+  get points() {
+    @points
+  }
+
+  get bytes() {
+    tiled.pack(@buckets)
+  }
+
+  # Bench `s` put in: the tiles it reaches.
+  put(s) {
+    let n = s.xy.size() / 2
+    let ks = reached(s)
+    for k in ks {
+      let (ox, oy) = area.tile_origin(k)
+      let (
+        u,
+        v,
+      ) = (to_long(Math.round(ox / data.DM)), to_long(Math.round(oy / data.DM)))
+      @buckets[k].push(String.pack(
+        'u16',
+        [clip.dm(s.half), n, s.closed ? data.BENCH_PAD : 0],
+      ) +
+        String.pack(
+          'i32',
+          range(n)
+            .flat_map(|i| [s.xy[2 * i] - u, s.xy[2 * i + 1] - v])
+            .collect(),
+        ) +
+        String.pack('f32', s.h))
+      @runs += 1
+      @points += n
+    }
+    ks
+  }
+}
+
+# --- the pads ------------------------------------------------------------------------
+
+# The ring `pts` (plane metres) on whole decimetres, no point twice in a
+# row (nor the last as the first): nil if fewer than three are left.
+fn ring_dm(pts) {
+  let out = []
+  for i in 0..pts.size() / 2 {
+    let (u, v) = (clip.dm(pts[2 * i]), clip.dm(pts[2 * i + 1]))
+    continue if !out.empty() && out[-2] == u && out[-1] == v
+    out.extend([u, v])
+  }
+  while out.size() > 2 && out[0] == out[-2] && out[1] == out[-1] {
+    out.pop()
+    out.pop()
+  }
+  out.size() >= 6 ? out : nil
+}
+
+# How many rounds the pads may take to settle before the tool gives up: the
+# area's take 6, each adding a tenth or less of the one before.
+let ROUNDS = 16
+
+# The ground the grids make with the benches of benches.bin's bytes `bytes`
+# under them, each point on the benches of its own tile, as tools/mesh.cul
+# cuts it. A sweep of the tiles in their order reads each tile's benches once
+# (`forget_before`).
+class Ground {
+  new(@bytes) {
+    @read = repeat(area.TILES[-1] + 1, nil)
+    @low = 0
+  }
+
+  # The tiles' benches before `k` less a row and one let go: a sweep in tile
+  # order at `k` no longer reads them.
+  forget_before(k) {
+    let to = Math.max(@low, k - area.NX - 1)
+    for i in @low..to {
+      @read[i] = nil
+    }
+    @low = to
+  }
+
+  at(x, y) {
+    let base = terrain.grid_height(x, y)
+    let k = area.tile_of(x, y)
+    return base if k == nil
+    if @read[k] == nil {
+      @read[k] = benches.of_tile(@bytes, k, area.TILE, GRID.step)
+    }
+    let (ox, oy) = area.tile_origin(k)
+    @read[k].ground((x - ox) / data.DM, (y - oy) / data.DM, base)
+  }
+}
+
+# The pads of the buildings of both files put in `out` (a Packed, the
+# roads' benches in it), each on the ground the grids make with the benches
+# put before it: [{half, xy, h, closed}], how many buildings of each file
+# stand on one, and the rounds taken. A round looks again at the buildings
+# of the tiles the last round's pads reach and of those round them (an
+# outline can reach out of the tile it is filed in): a pad's banks and walls
+# can raise or lower the ground under a building beside it past what its
+# plinth takes, and that one then stands on a pad too. The first round looks
+# at every tile.
+fn pads_of(out) {
+  let pads = []
+  # the buildings on a pad, by their file, tile and place in it (a number
+  # can be two buildings': the parts of one footprint)
+  let padded = Set()
+  let counts = data.BUILDING_FILES.map(|name| (name, 0)).to_object()
+  let files = data.BUILDING_FILES.map(|name| (name, data.load(name)))
+  mut tiles = area.TILES
+  for round in 1..=ROUNDS {
+    let ground = Ground(out.bytes)
+    let added = []
+    for k in tiles {
+      ground.forget_before(k)
+      for (name, src) in files {
+        for i, b in data.buildings(src, k).enumerate() {
+          let key = "{name} {k} {i}"
+          continue if padded.contains(key)
+          let h = footings.pad(footings.span(b.pts, |x, y| ground.at(x, y)))
+          continue if h == nil
+          let xy = ring_dm(footings.box(b.pts))
+          continue if xy == nil
+          padded.add(key)
+          added.push({half: 0.0, xy, h: repeat(xy.size() / 2, h), closed: true})
+          counts[name] += 1
+        }
+      }
+    }
+    println("  pads, round {round}: {added.size()} in {tiles.size()} tiles")
+    return (pads, counts, round) if added.empty()
+    pads.extend(added)
+    tiles = [...added.flat_map(|p| out.put(p)).flat_map(area.around).to_set()].sorted()
+  }
+  throw "the pads have not settled in {ROUNDS} rounds"
+}
+
+let t0 = Time.monotonic()
+let all = roads()
+let found = all
+  .filter(|r| r.structure == 'road')
+  .flat_map(sections_of)
+  .map(|s| {...s, closed: false})
+let out = Packed()
+for s in found {
+  out.put(s)
+}
+let (pads, pad_counts, rounds) = pads_of(out)
+FS.write("{common.DATA}/benches.bin", out.bytes)
+let (runs, points) = (out.runs, out.points)
+let km = found
+  .map(|s| length(range(s.xy.size())
+    .map(|i| to_float(s.xy[i]) * data.DM)
+    .collect()))
+  .sum() /
+  1000.0
+notes.write(
+  'benches',
+  {
+    source: 'roads.bin, heights.bin, buildings.bin and buildings_out.bin',
+    on: benches.ON,
+    off: benches.OFF,
+    gap_m: benches.GAP_M,
+    sample_m: benches.SAMPLE_M,
+    slope: benches.SLOPE,
+    bank_m: benches.BANK_M,
+    sidewalk_m: fields.PLACES.map(|p| "{p} {fields.sidewalk_at(p)}").join(', '),
+    roads: all.size(),
+    sections: found.size(),
+    length_km: km,
+    plinth_m: footings.PLINTH_M,
+    pads: pads.size(),
+    pad_rounds: rounds,
+    pads_city: pad_counts['buildings.bin'],
+    pads_out: pad_counts['buildings_out.bin'],
+    runs,
+    points,
+  },
+)
+println("{all.size()} roads, {found.size()} sections, {km:.0f} km, {pads.size()} pads {pad_counts}, {runs} runs of {points} points, {Time.monotonic() - t0:.1f} s")

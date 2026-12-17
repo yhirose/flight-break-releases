@@ -1,0 +1,640 @@
+# The lights of the airports built on screen (where each
+# stands is world/airport_lights.cul's): at a time with lamps the runways'
+# lights, the approach lights and their flashers, the REIL and the
+# taxiways' and aprons' lights; at every time the PAPI, which is seen by
+# day. Scene's lines, a light a segment of no length, in their own colours
+# (render/art/lights.toml's [airport]), never in the time's light; the haze
+# laid over them as over the rest.
+#
+# What shows depends on where the eye is, so it is a part of the scenery's
+# making (render/budget.cul) that chooses every frame: of each runway within
+# a PAPI's reach at night the face seen from the eye's side (its lights as
+# one landing toward that end sees them), never thinned, each row along it
+# whose lights close to about a pixel apart one line;
+# and of each PAPI the node of as many white boxes as show to the eye, or
+# none out of its beam. A node is made the first time the eye
+# calls for it, nearest first in the frame's time, and kept; what was on
+# screen stays till what takes its place is made. The taxiways' and aprons'
+# lights are dots by squares of CELL metres, kept by distance as the street
+# lamps are (render/dot_squares.cul), made after the runways' and PAPIs'.
+# The flashers (the approach lights' sequenced flashers, the REIL) fire at
+# `flash(t)` with the caller's clock; until the first flash every one is
+# on, so a picture kept (a fixed view, the same bytes every time) does not
+# flash them. So does each airport's rotating beacon at a time with lamps,
+# a node a lens of it, the one whose beam turned toward the eye shown (none
+# between beams); in a picture kept, its first lens steady.
+#
+#   let lights = AirportLights(view, root, lamps: true)
+#   lights.choose(eye, fwd)  # every frame (the scenery's making does,
+#   lights.make(until)       # then makes within the frame's time)
+#   lights.flash(t)          # every frame, t seconds of the caller's clock
+
+import al from '../world/airport_lights.cul'
+import runways from '../world/runways.cul'
+import budget from './budget.cul'
+import detail from './detail.cul'
+import ds from './dot_squares.cul'
+import lamps from './lamps.cul'
+import lens from './lens.cul'
+import pal from './palette.cul'
+
+let ART = lamps.look().art.airport
+# the street lamps' levels, which the taxiways' and aprons' lights take
+let LEVELS = lamps.look().levels
+let MI = 1609.344
+# the side of the squares the taxiways' and aprons' lights are drawn by
+let CELL = 1000.0
+let COLOURS = ART
+  .colour
+  .keys()
+  .map(|k| (k, pal.colour(ART.colour[k])))
+  .to_object()
+# the colours of the taxiways' and aprons' lights, by index (DotSquares'),
+# and how many of them a step of their making adds
+let FIXED_COLOURS = ['blue', 'apron']
+let STEP = 500
+# how far the runways' lights are seen: as far as a PAPI at night,
+# render/detail.cul's tiers, the first all shown, past it
+# none
+let REACH = [{until: al.STD.papi.night_mi * MI}, {until: Math.inf}]
+# lights of a row along a runway further apart than this many times its
+# least gap are two runs of it (one side's edge lights either side of a
+# runway that crosses), never one line
+let RUN_GAP = 1.5
+
+# segments in their colour: of no length a light alone, or a row's line
+fn dots(lights) {
+  lights.map(|l| {
+    let at = (l.x, l.y, l.z)
+    (COLOURS[l.colour], (at, l.to ?? at))
+  })
+}
+
+# what the lights are drawn with: the lamps', in front by `bias` (slope,
+# units), `shine` of their light (render/lamps.cul's material)
+fn material(view, bias, shine) {
+  lamps.material(view, bias:, shine:)
+}
+
+# A node of lights `width` pixels across, made (hidden) the first time the
+# eye calls for it, in the scenery's making, and kept: making a node has a
+# cost of its own besides what it holds (Scene's buffers for it, some 0.5 ms
+# on a desktop PC), and of the some five hundred nodes of the runways
+# and PAPIs at night the eye calls for a fifth at most. Its segments
+# are `segs()`, worked out when it is made.
+class Later {
+  new(@root, @mat, @width, @segs) {
+    @node = nil
+    # whether it is on screen (Scene's nodes do not say)
+    @on = false
+  }
+
+  get made() {
+    @node != nil
+  }
+
+  make() {
+    @node = lamps.lines(@root, @mat, @width, @segs())
+    @node.hide()
+  }
+
+  # shown (`on`) or hidden; made first
+  set(on) {
+    on ? @node.show() : @node.hide()
+    @on = on
+  }
+}
+
+# A runway `r` (world/airport_lights.cul's) and its two faces, each
+# {forms: [a Later a form], classes, seq: [Later], strobe}
+# (AirportLights.forms's): it wants (face, form), the face seen from the
+# eye's side (its lights as one landing toward that end sees them) and the
+# form of it the eye sees (form_of); past REACH, nothing (nil)
+class Runway {
+  new(@r, @faces) {
+    @face = nil
+    @form = nil
+    @tier = -1
+    @shown = nil
+    # how far the eye is (runway_distance)
+    @d = 0.0
+  }
+
+  choose(eye, fwd, warped) {
+    let face = @r.face_of(eye, fwd, warped ? nil : @face)
+    @d = runway_distance(@r.a, eye)
+    @tier = detail.choose(REACH, @tier, @d, warped)
+    # a face newly wanted chooses its form as from nothing
+    let fresh = warped || face != @face || @form == nil
+    @form = @tier == 0 ? form_of(@faces[face], eye, fresh) : nil
+    @face = face
+  }
+
+  get want() {
+    @form == nil ? nil : (@face, @form)
+  }
+
+  # the Laters of what it wants: every one, lit or not
+  get parts() {
+    return [] if @form == nil
+    let f = @faces[@face]
+    ([f.forms[@form], f.strobe] + f.seq).filter(|n| n != nil)
+  }
+
+  put(lit) {
+    self.light(@shown, false, lit) if @shown != nil
+    @shown = self.want
+    self.light(@shown, true, lit) if @shown != nil
+  }
+
+  # Show (`on`) or hide `key`'s nodes, its flashers as `lit` (seq, strobe)
+  # lights them
+  light((k, form), on, (seq, strobe)) {
+    let f = @faces[k]
+    let set = |n, lit| n?.set(on && lit)
+    set(f.forms[form], true)
+    set(f.strobe, strobe)
+    for i, n in f.seq.enumerate() {
+      set(n, seq == nil || seq == i)
+    }
+  }
+}
+
+# A rotating beacon `b` (world/airport_lights.cul's) and a Later a lens of
+# it: it wants them all as soon as the eye calls for it, so the flashes
+# come on time, and it is seen however far. Of those the one whose beam
+# turned toward the eye at the last flash shows (none between beams), the
+# first before any (a picture kept).
+class Beacon {
+  new(@b, @nodes) {
+    @want = nil
+    @shown = nil
+    @eye = nil
+    @lens = 0
+  }
+
+  choose(eye, _fwd, _warped) {
+    @eye = eye
+    @want = 0
+  }
+
+  get d() {
+    let (x, y, z) = @eye
+    Math.sqrt((x - @b.x) ** 2 + (y - @b.y) ** 2 + (z - @b.z) ** 2)
+  }
+
+  get parts() {
+    @nodes
+  }
+
+  put(_lit) {
+    @shown = @want
+    self.light()
+  }
+
+  # The lens whose beam turns toward the eye at `t` seconds shown (on
+  # screen first)
+  flash(t) {
+    let k = @b.lens(@eye, t)
+    return if k == @lens
+    @lens = k
+    self.light()
+  }
+
+  light() {
+    for k, n in @nodes.enumerate() {
+      n.set(k == @lens)
+    }
+  }
+}
+
+# A PAPI `p` (world/airport_lights.cul's) and a Later a count of white
+# boxes: it wants the count that shows to the eye, nil out of its beam or
+# past `reach` metres. In its beam every count is made, so the count shown
+# follows the eye at once: a count kept on screen while the next is made
+# would tell the eye a path it is not on.
+class Papi {
+  new(@p, @nodes, @reach) {
+    @want = nil
+    @shown = nil
+    @eye = nil
+  }
+
+  choose(eye, _fwd, _warped) {
+    @eye = eye
+    @want = @p.white(eye, reach: @reach)
+  }
+
+  # how far the eye is, asked only of one waiting to be made
+  get d() {
+    runway_distance(@p.e, @eye)
+  }
+
+  get parts() {
+    @want == nil ? [] : @nodes
+  }
+
+  put(_lit) {
+    @nodes[@shown].set(false) if @shown != nil
+    @nodes[@want].set(true) if @want != nil
+    @shown = @want
+  }
+}
+
+# What DotSquares draws the taxiways' and aprons' lights of: each square of
+# CELL metres one tile, its lights
+class Fixed {
+  new(@cells) {}
+
+  read(t, _keep) {
+    @cells[t]
+  }
+
+  # [x, y, z, colour, 0, 0] of those of `lights` a level keeping `keep`
+  # keeps (lamps.rank, so a far level's are some of a near one's)
+  dots(lights, keep) {
+    lights
+      .filter(|l| lamps.rank(l.x, l.y) < keep)
+      .flat_map(|l| [l.x, l.y, l.z, FIXED_COLOURS.index_of(l.colour), 0.0, 0.0])
+  }
+
+  left_out(_t) {
+    false
+  }
+
+  get moved() {
+    0
+  }
+}
+
+class AirportLights {
+  # `lamps`: the time has lamps (all the lights), or not (the PAPI only);
+  # `bias` (slope, units) the depth bias they are drawn in front by: more
+  # than the runways' pavement under them (render/scenery.cul)
+  new(view, @root, *, lamps = true, bias, shine = 1.0) {
+    @mat = material(view, bias, shine)
+    # how far a PAPI is seen (AIM 2-1: some 5 statute miles by day, 20 at
+    # night)
+    let reach = (lamps ? al.STD.papi.night_mi : al.STD.papi.day_mi) * MI
+    # every Later made (node's)
+    @laters = []
+    @runways = []
+    @papis = []
+    @beacons = []
+    let fixed = []
+    for name in runways.BUILT {
+      if lamps {
+        let a = al.airport(name)
+        for r in a.runways {
+          let faces = r.faces.map(|f| {
+            let (forms, classes) = self.forms(f.steady, r.a)
+            {
+              forms,
+              classes,
+              seq: f.seq.map(|l| self.node(ART.flash_width_px, [l])),
+              strobe: self.node(ART.flash_width_px, f.strobe),
+            }
+          })
+          @runways.push(Runway(r, faces))
+        }
+        fixed.extend(a.fixed)
+      }
+      for p in al.papis(name) {
+        let n = p.boxes.size()
+        # k boxes white: the outermost, set lowest
+        let boxes = |k| p.boxes.enumerate().map(fn ((i, b)) {
+          {...b, colour: i >= n - k ? 'white' : 'red', to: nil}
+        }).collect()
+        let nodes = iota(n + 1).map(|k| self.node(ART.papi_width_px, boxes(k)))
+        @papis.push(Papi(p, nodes, reach))
+      }
+    }
+    if lamps {
+      for b in al.beacons() {
+        let nodes = b.colours.map(|c| self.node(
+          ART.beacon_width_px,
+          [{colour: c, x: b.x, y: b.y, z: b.z, to: nil}],
+        ))
+        @beacons.push(Beacon(b, nodes))
+      }
+    }
+    @all = @runways + @papis + @beacons
+    @fixed = lamps ? self.squares(view, fixed, bias) : nil
+    # the flashers lit: of each sequence the one lit (nil: every one, as in
+    # a picture kept), and whether the strobes are; and whether the eye has
+    # just warped (every choice made again, as from nothing)
+    @lit = (nil, true)
+    @warped = true
+  }
+
+  # The taxiways' and aprons' `lights` as dots by squares of CELL metres
+  # (DotSquares), a level of LEVELS (render/art/lights.toml's [street]
+  # levels: the street lamps', which are lights as low over the ground) as
+  # theirs. A field of blue lights a few kilometres off, each a pixel, would
+  # come and go against each other as the eye moves.
+  squares(view, lights, bias) {
+    let by = lights.group_by(|l| "{Math.floor(l.x / CELL)},{Math.floor(l.y / CELL)}")
+    let keys = by.keys().sorted()
+    let squares = keys.enumerate().map(fn ((t, key)) {
+      let l = by[key][0]
+      {
+        x0: Math.floor(l.x / CELL) * CELL,
+        y0: Math.floor(l.y / CELL) * CELL,
+        ts: [t],
+      }
+    }).collect()
+    ds.DotSquares(
+      view,
+      @root,
+      squares,
+      CELL,
+      LEVELS,
+      ART.width_px,
+      FIXED_COLOURS.map(|c| COLOURS[c]),
+      Fixed(keys.map(|k| by[k])),
+      STEP,
+      bias:,
+    )
+  }
+
+  # A face's steady `lights` (runway end `e`'s and its far end's) as Laters,
+  # each light a whole pixel across: (forms, classes), the rows along the
+  # runway (rows_of) in classes by their least gap (those within
+  # detail.HOLD of the least one class's, in the order of it), and the form
+  # k its lights with the rows of the first k classes one line each
+  # (joined), the others' lights each as it stands. Every light is in every
+  # form: none thinned. ([nil], []) for no lights.
+  forms(lights, e) {
+    return ([nil], []) if lights.empty()
+    let (rows, alone) = rows_of(lights, e)
+    let classes = []
+    for row in rows.sorted_by(|r| r.gap) {
+      if classes.empty() || row.gap > classes[-1].gap * detail.HOLD {
+        classes.push({
+          gap: row.gap,
+          rows: [row],
+          tiers: [{until: row.gap}, {until: Math.inf}],
+          mut wanted: -1,
+        })
+      } else {
+        classes[-1].rows.push(row)
+      }
+    }
+    let segs = |k| {
+      let out = dots(alone)
+      for i, c in classes.enumerate() {
+        out.extend(i < k
+          ? c.rows.flat_map(joined)
+          : dots(c.rows.flat_map(|r| r.pts.map(|p| p.l))))
+      }
+      out
+    }
+    let forms = iota(classes.size() +
+      1).map(|k| self.later(ART.width_px, || segs(k)))
+    (forms, classes)
+  }
+
+  # A Later of `lights` `width` pixels across, or nil for none
+  node(width, lights) {
+    return nil if lights.empty()
+    self.later(width, || dots(lights))
+  }
+
+  # A Later of segments `segs()` `width` pixels across
+  later(width, segs) {
+    let l = Later(@root, @mat, width, segs)
+    @laters.push(l)
+    l
+  }
+
+  # The scenery's making (render/budget.cul): what the eye at `eye` looking
+  # along `fwd` calls for. What is made already shows at once; the rest
+  # waits for make.
+  choose(eye, fwd) {
+    for h in @all {
+      h.choose(eye, fwd, @warped)
+      h.put(@lit) if h.want != h.shown && h.parts.all(|n| n.made)
+    }
+    @fixed?.choose(eye, fwd)
+    @warped = false
+  }
+
+  # A runway or PAPI the eye calls for with nothing of it on screen yet (as
+  # at the start, or after a warp) is wrong in the screen, made with the
+  # stand-ins in view; else the lights only make the screen finer, after the
+  # ground and the city (render/budget.cul's rank)
+  wrong() {
+    @all.any(|h| h.shown == nil && h.want != nil) ? budget.WRONG : budget.FINER
+  }
+
+  # Make what the eye calls for until `until` (Time.monotonic() seconds),
+  # the nearest first, the runways' and PAPIs' before the taxiways': a step
+  # makes a node; what was on screen stays till all that takes its place is
+  # made
+  make(until) {
+    while Time.monotonic() < until {
+      let h = detail.nearest(@all, |o| o.want != o.shown)
+      if h == nil {
+        @fixed?.make(until)
+        return
+      }
+      let next = h.parts.find(|n| !n.made)
+      next == nil ? h.put(@lit) : next.make()
+    }
+  }
+
+  # the eye jumped: the next choice is made as from nothing
+  warp() {
+    @warped = true
+    @fixed?.warp()
+  }
+
+  # The flashers as they are at `t` seconds of the caller's clock: of each
+  # sequence the one `seq_at` fires, the strobes while `strobe_on`, of each
+  # beacon the colour its beam shows the eye; the nodes touched only when
+  # that changes
+  flash(t) {
+    for b in @beacons {
+      b.flash(t) if b.shown != nil
+    }
+    let lit = (seq_at(t), strobe_on(t))
+    return if lit == @lit
+    @lit = lit
+    for r in @runways {
+      r.light(r.shown, true, lit) if r.shown != nil
+    }
+  }
+
+  # The runway of end `name` ('JFK 22L') as held (a Runway)
+  runway(name) {
+    @runways.find(|h| h.r.a.ident == name || h.r.b.ident == name)
+  }
+
+  # The beacon of airport `name` as held (a Beacon), or nil
+  beacon(name) {
+    @beacons.find(|h| h.b.airport == name)
+  }
+
+  # The PAPI of end `name` as held (a Papi)
+  papi(name) {
+    @papis.find(|h| h.p.e.ident == name)
+  }
+
+  # how many nodes of the fixed lights (the taxiways' and aprons') show
+  get fixed_nodes() {
+    @fixed?.node_count ?? 0
+  }
+
+  # how many nodes it shows: a face of each runway with its flashers lit,
+  # the fixed lights, a node of each PAPI in its beam, of each beacon
+  # flashing
+  get shown() {
+    @laters.filter(|n| n.on).size() + self.fixed_nodes
+  }
+
+  # how many nodes of the runways, PAPIs and beacons it may make
+  get nodes() {
+    @laters.size()
+  }
+}
+
+# The rows along the runway in `lights` (a face's: world/airport_lights.cul's
+# `row`, of two lights or more) and the lights in none: ([row], [light]),
+# each row {pts, gap, a, u, len}, `pts` its lights in order along runway end
+# `e`'s centre line, each {s, at, l} (`s` metres along it, `at` the middle
+# of the light or of the row across), `gap` the least between two along
+# it, `a` the first's middle, `u` the unit way to the last's, `len` how far
+fn rows_of(lights, e) {
+  let mid = |l| l.to == nil
+    ? (l.x, l.y, l.z)
+    : ((l.x + l.to[0]) / 2.0, (l.y + l.to[1]) / 2.0, (l.z + l.to[2]) / 2.0)
+  let by = lights.filter(|l| l.row != nil).group_by(|l| l.row)
+  let (many, one) = by.keys().sorted().partition(|k| by[k].size() > 1)
+  let rows = many.map(|key| {
+    let pts = by[key].map(|l| {
+      let at = mid(l)
+      {s: e.frame(at[0], at[1])[0], at, l}
+    }).sorted_by(|p| p.s)
+    let gap = iota(pts.size() - 1).map(|i| pts[i + 1].s - pts[i].s).min()
+    let (a, b) = (pts[0].at, pts[pts.size() - 1].at)
+    let (dx, dy, dz) = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+    let len = Math.sqrt(dx * dx + dy * dy + dz * dz)
+    {pts, gap, a, u: (dx / len, dy / len, dz / len), len}
+  })
+  (rows, lights.filter(|l| l.row == nil) + one.flat_map(|k| by[k]))
+}
+
+# The standard's frame's focal length, in its pixels: the lights' sizes and
+# the gaps they join over are counted in its pixels whatever the frame's rows
+# (render/frame.cul's size_to)
+let STANDARD_FOCAL = lens.focal(lens.OPEN_H)
+
+# The gap `row`'s lights could have and still be ART.join_px pixels of the
+# standard's frame apart or less seen from the eye at (x, y, z), metres: a
+# gap s along a line p metres from the eye spans s p / d^2 radians where it
+# is d off, the most at the row's point nearest the eye. Far off, or the
+# row seen end on, it grows (on its line, huge but finite:
+# render/detail.cul's last tier reaches infinity).
+fn joins_within(row, (x, y, z)) {
+  let (ax, ay, az) = row.a
+  let (ux, uy, uz) = row.u
+  let (dx, dy, dz) = (x - ax, y - ay, z - az)
+  let t = dx * ux + dy * uy + dz * uz
+  let dd = dx * dx + dy * dy + dz * dz
+  # squared: the eye's distance from the row's line, from its nearest point
+  let pp = Math.max(dd - t * t, 0.0)
+  let near = Math.clamp(t, 0.0, row.len)
+  let nn = dd - 2.0 * near * t + near * near
+  ART.join_px * nn / (STANDARD_FOCAL * Math.sqrt(Math.max(pp, 1.0e-300)))
+}
+
+# The form of face `f` (AirportLights.forms's) the eye at `eye` should see:
+# how many of its classes from the first have rows whose lights all close
+# to ART.join_px or less (joins_within), each class choosing so as the
+# tiers of render/detail.cul (its dots held a little past where its lights
+# close, the line given up at once where they part); after a warp, as from
+# nothing.
+fn form_of(f, eye, warped) {
+  mut k = 0
+  mut all = true
+  for c in f.classes {
+    mut within = Math.inf
+    for r in c.rows {
+      within = Math.min(within, joins_within(r, eye))
+    }
+    c.wanted = detail.choose(c.tiers, c.wanted, within, warped)
+    all = all && c.wanted == 1
+    k += 1 if all
+  }
+  k
+}
+
+# `row` (rows_of's) as lines: each run of its lights (none further apart
+# than RUN_GAP of its gap) a line through their middles, each stretch from
+# one to the next in the mean of their colours (the red and white by turns
+# at a centreline's end a line of their mix, as they blend far off), a
+# stretch on from the last of one colour and height one segment; a light
+# alone as it stands.
+fn joined(row) {
+  let p = row.pts
+  let tones = iota(p.size() - 1).map(|q| mean(p[q].l.colour, p[q + 1].l.colour))
+  let level = |k, from| p[k].at[2] == p[from].at[2] &&
+    p[k + 1].at[2] == p[from].at[2]
+  let out = []
+  mut i = 0
+  while i < p.size() {
+    mut j = i
+    while j + 1 < p.size() && p[j + 1].s - p[j].s <= row.gap * RUN_GAP {
+      j += 1
+    }
+    if j == i {
+      out.extend(dots([p[i].l]))
+    } else {
+      mut from = i
+      for k in i + 1..j {
+        if tones[k] != tones[from] || !level(k, from) {
+          out.push((tones[from], (p[from].at, p[k].at)))
+          from = k
+        }
+      }
+      out.push((tones[from], (p[from].at, p[j].at)))
+    }
+    i = j + 1
+  }
+  out
+}
+
+# The mean of colours `a` and `b` (names of COLOURS) as the eye blends two
+# lights too close to tell apart, worked out once a pair
+let MEANS = {}
+fn mean(a, b) {
+  MEANS.get_or_put("{a} {b}", || pal.mix(COLOURS[a], COLOURS[b], 0.5))
+}
+
+# How far the eye at (x, y, z) is from runway end `e`'s runway: from the
+# nearest point of its centre line, at sea level (render/detail.cul's
+# distance, for a runway)
+fn runway_distance(e, (x, y, z)) {
+  let (along, cross) = e.frame(x, y)
+  let past = Math.max(Math.max(-along, along - e.len), 0.0)
+  Math.sqrt(past * past + cross * cross + z * z)
+}
+
+# Which step of a sequence of flashers fires at `t` seconds: the sequence
+# runs from the outermost to the threshold `rate` times a second, each of
+# ART.flash's `steps` a share of it (a sequence of fewer flashers is dark the
+# rest of its run)
+fn seq_at(t) {
+  let f = ART.flash
+  let phase = t * f.rate % 1.0
+  to_long(Math.floor(phase * f.steps))
+}
+
+# Whether the strobes (the REIL) are lit at `t` seconds: `on_s` of each of
+# their `rate` flashes a second
+fn strobe_on(t) {
+  let f = ART.flash
+  t * f.reil_rate % 1.0 < f.reil_on_s * f.reil_rate
+}
+
+export {AirportLights, ART, COLOURS, seq_at, strobe_on, rows_of, joined}

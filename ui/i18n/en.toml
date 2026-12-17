@@ -1,0 +1,859 @@
+# The game's text, English: what the screens say, so none of it is in the
+# code.
+#
+# good, fix, effect: the debrief's wording. The rules that pick
+# what to say are sim/debrief.cul; none of its sentences are there. Every id
+# of its CATALOG has an entry, and an entry may use only the numbers that id
+# has (`fields` there): tests/flights/test_debrief.cul checks both.
+#
+# Each entry is a list of phrasings (the same story put more
+# than one way, one picked by the flight's seed). `try` is the next thing to
+# try. An effect is a clause that follows its cause's sentence.
+
+# --- the language (ui/text.cul): its own name, what goes between two
+# sentences told one after the other, between the items of a list and
+# between a label and its value, the plural rule its counted words
+# follow (ui/text.cul's PLURALS), and its fonts (render/art/fonts/): before a
+# flight `menus`, all of its text; in flight `flight`, a pixel font for what
+# the built-in letters lack, its em `dots` of its design tall (none: the
+# built-in letters only, another language's font for what they lack) ---
+
+[language]
+name = "English"
+join = " "
+list = ", "
+pair = ": "
+plural = "one_other"
+menus = "B612-Bold.ttf"
+
+[good.stable_approach]
+text = ["At 500 ft you were stable: {ias_kt} kt and {sink_fpm} fpm down."]
+
+[good.gentle_touchdown]
+text = ["The touchdown was soft, {sink_fpm} fpm down."]
+
+[good.on_aim]
+text = ["You touched down within {off_ft} ft of the aim point."]
+
+[good.mains_first]
+text = ["You touched down on the main wheels with the nose held up."]
+
+[good.aligned]
+text = ["You were lined up with the runway and not sliding sideways at touchdown."]
+
+[good.on_centreline]
+text = ["You kept to the centreline, within {cross_ft} ft."]
+
+[good.landed]
+text = ["You stopped on runway {runway}."]
+
+[good.off_field]
+text = ["You came down off the airport and stopped on open land, the aircraft whole."]
+
+[good.off_field_paved]
+text = ["You came down off the runways and stopped on the pavement, the aircraft whole."]
+
+[good.off_field_water]
+text = ["You came down on the water and came to rest afloat on the hull, the aircraft whole."]
+
+[good.flew_approach]
+text = ["You flew the approach to the end."]
+
+[good.went_around]
+text = [
+  "You went around from {height_ft} ft rather than force the landing. Good call.",
+  "Going around from {height_ft} ft was the right decision.",
+]
+
+[good.went_around_runway]
+text = [
+  "You went around from the runway rather than force the landing. Good call.",
+  "Taking off again from the runway was the right decision.",
+]
+
+[fix.go_around_power_late]
+text = ["In the go-around, full power came {late_s} s after it began."]
+try = ["Power first: full throttle the moment you decide to go around, then the attitude, then the flaps."]
+
+[fix.go_around_stall]
+text = ["The go-around climbed so slowly that the stall warning sounded."]
+try = ["Lower the nose to the climb attitude and let the speed build before you climb."]
+
+[fix.go_around_slow]
+text = ["The go-around climbed at {ias_kt} kt, slower than the {target_kt} kt to climb at."]
+try = ["Hold the climb attitude for {target_kt} kt with full power, the nose no higher."]
+
+[fix.go_around_flaps_early]
+text = ["Before the aircraft was climbing, the flaps came up ahead of full power, or by more than one stage."]
+try = ["Full power first, then one stage of flaps; raise the rest once you are climbing."]
+
+[fix.go_around_gear_early]
+text = ["The gear came up before the aircraft was climbing."]
+try = ["Raise the gear once you see a positive rate of climb."]
+
+[fix.go_around_flaps_all]
+text = ["The flaps came up several stages at once in the go-around."]
+try = ["Raise the flaps one stage at a time, letting the speed build between them."]
+
+[fix.crashed]
+text = ["The aircraft was wrecked."]
+try = ["Fly the approach slower and let the sink rate come down before the touchdown."]
+
+[fix.hit_obstacle]
+text = ["The aircraft ran into the woods or the houses and was wrecked."]
+try = ["Choose open land long enough to stop on, touch down at its near end as slowly as is safe, and brake at once."]
+
+[fix.hit_building]
+text = ["The aircraft flew into a building and was wrecked."]
+try = ["Keep above the roofs round you, and turn away early where buildings stand ahead at your height."]
+
+[fix.hit_bridge]
+text = ["The aircraft flew into a bridge and was wrecked."]
+try = ["Keep clear of a bridge's towers, cables and deck: climb well above it early, or turn away."]
+
+[fix.in_water]
+text = ["The wheels touched the water and the aircraft was wrecked."]
+try = ["Come down on a runway or on open land, never on the water."]
+
+[fix.gear_down_on_water]
+text = ["You came down on the water with the gear down: the wheels caught the water and the aircraft nosed over."]
+try = ["Raise the gear before landing on the water, and check that it is up on the final."]
+
+[fix.gear_up_on_land]
+text = ["You came down on land with the gear up and slid on the belly."]
+try = ["Lower the gear before landing on a runway or on land, and check that it is down on the final."]
+
+[fix.left_area]
+text = ["You flew out of the area, past the haze at its edge."]
+try = ["Turn back as soon as the haze thickens and the HUD tells you to."]
+
+[fix.off_runway]
+text = ["You ended up off the runway."]
+try = ["Keep the nose on the centreline after touchdown and steer with the rudder."]
+
+[fix.hard_touchdown]
+text = ["You touched down hard, {sink_fpm} fpm down."]
+try = ["Start the round out a little earlier and keep the sink rate easing off."]
+
+[fix.bounce]
+text = ["The aircraft bounced {height_ft} ft back into the air."]
+try = ["Hold the back pressure after touchdown instead of letting the nose drop."]
+
+[fix.nose_first]
+text = ["The nose wheel touched at the same time as the mains (nose {pitch_deg} degrees)."]
+try = ["Raise the nose in the round out so the main wheels touch first."]
+
+[fix.scrape]
+text = ["The {part} scraped the ground."]
+try = ["Keep the wings level and the nose from rising too far at touchdown."]
+
+[fix.stall_near_ground]
+text = ["The wing was close to stalling low over the runway."]
+try = ["Keep the speed up and ease the nose up instead of pulling."]
+
+[fix.drift]
+text = ["You touched down sliding sideways, with the nose {crab_deg} degrees off and moving {drift_kt} kt across the runway."]
+try = ["Bring the nose to the runway direction with the rudder as you round out, and hold the wing low into the wind."]
+
+[fix.final_fast]
+text = ["You were {over_kt} kt too fast ({ias_kt} kt) at {height_ft} ft."]
+try = ["Close the throttle sooner on final and hold the approach speed."]
+
+[fix.flare_late]
+text = ["You began the round out too late, {flare_ft} ft up."]
+try = ["Start raising the nose about 15 ft up so the sink rate eases off before the runway."]
+
+[fix.flare_high]
+text = ["You began the round out too early, {flare_ft} ft up."]
+try = ["Wait until about 15 ft, then raise the nose a little at a time."]
+
+[fix.off_centreline]
+text = ["You were {cross_ft} ft off the centreline."]
+try = ["Line up with the centreline on final and correct early."]
+
+[fix.fast_touchdown]
+text = ["You touched down fast, at {td_kt} kt."]
+try = ["Close the throttle in the round out and let the speed bleed off."]
+
+[fix.long]
+text = ["You touched down {along_ft} ft down the runway."]
+try = ["Hold the approach speed so you touch down near the aim point."]
+
+[fix.short]
+text = ["You touched down short, {along_ft} ft past the threshold."]
+try = ["Keep the glide down to the aim point with the power."]
+
+[fix.balloon]
+text = ["The aircraft climbed {climb_fpm} fpm after the round out."]
+try = ["Raise the nose gently and stop raising it when the sink stops."]
+
+[fix.unstable_approach]
+text = ["You were sinking {sink_fpm} fpm at 500 ft, not a stable approach."]
+try = ["Be at the approach speed and a steady 3 degree path by 500 ft, or go around."]
+
+[effect.fast_touchdown]
+text = ["It touched down fast, at {td_kt} kt."]
+
+[effect.long]
+text = ["It floated and touched down {along_ft} ft down the runway."]
+
+[effect.bounce]
+text = ["It bounced {height_ft} ft."]
+
+[effect.scrape]
+text = ["The {part} scraped the ground."]
+
+[effect.hard_touchdown]
+text = ["It came down hard, {sink_fpm} fpm."]
+
+[effect.nose_first]
+text = ["The nose wheel touched with the mains (nose {pitch_deg} degrees)."]
+
+[effect.balloon]
+text = ["It climbed {climb_fpm} fpm."]
+
+# --- the assists' tiers (input/assists.cul) ------------------
+# Named as coffee, with a line each on what the machine does there, espresso
+# with no assist. tests/input/test_pilot.cul checks every tier has both.
+
+[tier.latte]
+name = "Latte"
+line = "Smooth and mellow. The aircraft minds the trim, the bumps and the stall for you."
+
+[tier.blend]
+name = "Blend"
+line = "The house blend. Trim it, then hand-fly it."
+
+[tier.espresso]
+name = "Espresso"
+line = "Neat and strong. The real thing, no help."
+
+# assists switched one by one, so no tier's mix (Custom)
+[tier.custom]
+name = "Custom"
+line = "Your own mix."
+
+# the assists one by one, as the pause switches them (input/assists.cul)
+[assist]
+on = "On"
+off = "Off"
+coordinate = "Auto rudder"
+auto_trim = "Auto trim"
+phugoid = "Phugoid damper"
+stall_guard = "Stall guard"
+readout = "Height callouts"
+turbulence = "Turbulence"
+turbulence_calm = "Calmer"
+turbulence_as_is = "As it comes"
+
+# --- the wind as set (ui/text.cul's wind: the loading card, the debrief) ----
+# a wind under half a knot; any other is told as set, 240/12G22
+
+[wind]
+calm = "calm"
+
+# --- the flight's end and the debrief (ui/text.cul) ---
+# The debrief's first line: how the flight ended, by the Judge's verdict
+# (sim/judge.cul), {runway} the end it stopped on ("TEB 24"); then the
+# flight, {aircraft} its name below and {wind} the wind as set.
+
+[end]
+landed = "Landed on {runway}"
+other_airport = "Landed on {runway}, not the airport planned"
+off_field = "Came down off the field"
+crashed = "Crashed"
+left_area = "Flew out of the area"
+flight = "{aircraft}, wind {wind}"
+
+# what happened while the bot flew (not judged, only named)
+[coffee]
+go_around = "The go-around was during your Coffee Break."
+touchdown = "The touchdown was during your Coffee Break."
+crash = "The crash was during your Coffee Break."
+
+[debrief]
+good = "What went well"
+fix = "What to fix"
+# before a fix of an attempt that ended in a go-around (sim/debrief.cul's
+# `attempt`, 1 the first): which approach it was
+attempt_1 = "First approach: "
+attempt_n = "Approach {n}: "
+# what is chosen from the debrief (once more, the landing
+# watched, other settings, the title), up and down with I and K
+# or the pad's cross, Enter or A
+again = "Fly again"
+replay = "Watch the landing"
+settings = "Change the settings"
+title = "Back to the title"
+
+[replay]
+# the debrief's figure of the landing (render/panel.cul): from
+# above and from the side, {span} what the box's edge stands for (the
+# spread across the runway from its centreline, the height over it)
+plan = "From above, +/-{span} across"
+side = "From the side, to {span}"
+# its menu: stop the replay or play it on, and back to the debrief's text
+pause = "Stop"
+play = "Play"
+back = "Back to the debrief"
+
+# --- what every menu says (ui/play.cul) ---------------------------------------
+
+[menu]
+# the line under a menu: {move} its up and down,
+# {ok} its choice, as the device touched last has them (ui/menu.cul);
+# `step`, the pause's, {step} its left and right
+hint = "{move} to choose, {ok} to confirm"
+step = "{move} to choose, {step} to change, {ok} to confirm"
+# the flight's settings': {back} goes back to the title
+settings = "{move} to choose, {step} to change, {ok} to confirm, {back} to go back"
+# the replay's: {step} moves it back and on, {back} goes back to the debrief
+replay = "{move} to choose, {step} to move, {ok} to confirm, {back} to go back"
+# the start's map: {cross} (its four ways) moves its cursor, {back} leaves
+# it; on a device with a search key, {search} opens its search
+map = "{cross} or the stick to move, {ok} to start here, {back} to go back"
+map_search = "{cross} or the stick to move, {ok} to start here, {search} to search, {back} to go back"
+# the map's search open (ui/search.cul): its own keys, the menus' set aside
+search = "Type a name, an address or a lat,lon; Up and Down to choose, Enter to go there, Esc to close"
+# the key list's: {help} or {back} closes it and flies on;
+# with more than one tab, {step} switches them
+keys = "{help} or {back} to fly on"
+keys_tabs = "{step} to switch, {help} or {back} to fly on"
+keys_back = "{back} to fly on"
+keys_tabs_back = "{step} to switch, {back} to fly on"
+
+# what the hint calls an input, by device, where its own name capitalised is
+# not that (I, Space and A are)
+[menu.names.gamepad]
+up = "D-pad"
+down = "D-pad"
+left = "D-pad"
+right = "D-pad"
+
+[menu.names.keyboard]
+escape = "Esc"
+up = "Arrows"
+down = "Arrows"
+left = "Arrows"
+right = "Arrows"
+
+# --- the title (ui/flow.cul) ----------------------------
+
+[title]
+name = "Flight Break"
+quick = "Quick Flight"
+settings = "Flight Settings"
+quit = "Quit"
+
+# --- the flight's settings (ui/settings.cul) -----------------
+# Each row's name, and its values' names under it; the rows' values not
+# named here (the wind's degrees and knots) are shown as numbers
+
+[settings]
+title = "Flight Settings"
+map_title = "Where to start"
+fly = "Fly"
+back = "Back"
+
+[settings.rows]
+aircraft = "Aircraft"
+airport = "Airport"
+runway = "Runway"
+start = "Start"
+place = "Over"
+altitude = "Altitude"
+heading = "Heading"
+wind = "Wind"
+wind_from = "Wind from"
+wind_kt = "Wind speed"
+gust_kt = "Gusts"
+aloft = "Turbulence aloft"
+clouds = "Clouds"
+time = "Time of day"
+look = "Film look"
+tier = "Assists"
+stats = "FPS and memory"
+detail = "Scenery detail"
+screen = "Screen"
+
+# no destination, offered to a start in the air
+[settings.airport]
+none = "None"
+
+[settings.runway]
+in_use = "In use (by the wind)"
+
+[settings.start]
+runway = "On the runway"
+final = "On final"
+landing = "On short final, full flaps"
+air = "In the air"
+
+# the places a start in the air is over (world/data/places.toml), and one
+# picked on the map
+[settings.place]
+battery = "The Battery, up the Hudson"
+verrazzano = "Verrazzano Bridge"
+gwb = "George Washington Bridge"
+central_park = "Central Park"
+jamaica_bay = "Jamaica Bay"
+tappan_zee = "Tappan Zee"
+bear_mountain = "Bear Mountain Bridge"
+map = "Picked on the map"
+
+[settings.wind]
+auto = "Any"
+light = "Light"
+strong = "Strong"
+set = "Set by hand"
+
+[settings.aloft]
+none = "None"
+light = "Light"
+moderate = "Moderate"
+severe = "Severe"
+
+[settings.clouds]
+auto = "Any"
+clear = "Clear"
+few = "A few cumulus"
+scattered = "Cumulus"
+cirrus = "Cirrus"
+altocumulus = "Altocumulus"
+
+# the times of day (render/art/daytime.toml), and one drawn by weight
+[settings.time]
+day = "Day"
+evening = "Evening"
+twilight = "Twilight"
+night = "Night"
+random = "Random"
+
+[settings.stats]
+off = "Off"
+on = "On"
+
+# the scenery's level of detail (render/art/profiles.toml's [[detail]]); a
+# change starts the game again to draw it
+[settings.detail]
+low = "Low"
+medium = "Medium"
+high = "High"
+
+# the screens (render/art/profiles.toml's [[screen]]); a change starts the
+# game again to draw it
+[settings.screen]
+standard = "Standard (960 x 540)"
+fine = "Fine (1920 x 1080)"
+
+# the film looks of the outside view (render/art/film.toml)
+[settings.look]
+none = "None"
+sepia = "Sepia"
+vintage = "Vintage"
+
+# --- the loading card (ui/loading.cul) -----------------
+# the flight about to be flown, while its scenery is made: the place (the
+# runway's ident, a place's name above, or where it is), how it starts, and
+# the aircraft, the time of day and the wind
+
+[loading]
+air = "{start}, {alt} ft, heading {heading}"
+latlon = "{lat}, {lon}"
+flight = "{aircraft}, {time}, wind {wind}"
+wait = "Loading..."
+
+# --- the pause (ui/play.cul) ----------------------------
+
+[pause]
+title = "Paused"
+resume = "Resume"
+restart = "Start again"
+settings = "Settings"
+quit = "Quit to the title"
+assists = "Assists"
+approach_guide = "Approach guide"
+
+# --- the controls feel's strip, tuned while flying (ui/tune.cul) ---
+
+[feel]
+# what the keys move ({what} in the rows below)
+elevator = "Elevator"
+aileron = "Aileron"
+rudder = "Rudder"
+trim = "Trim"
+throttle = "Throttle"
+# the trim's and the throttle's step at a press, and the rate a key held
+# moves its thing at: {v} as much of its whole way
+tap = "{what} keys, a press: {v}"
+move = "{what} keys, held: {v} a second"
+# a surface's most the keys take it to, as much of its whole way ({v}), and
+# how fast it goes back to centre let go of, as much of it a second
+most = "{what} keys, at most: {v}"
+back = "{what} let go of, back: {v} a second"
+# the HUD's readings' lag and its ball's: {v} seconds
+readout_s = "Speed and altitude lag: {v} s"
+ball_s = "Slip ball lag: {v} s"
+# a stick's axis, the same value as on the assignment screen: {device} its
+# name, {axis} the action's (keys.names), {field} as assign.curve and
+# assign.max_rate word it
+axis = "{device} {axis}: {field}"
+
+# --- the line told over the flight for a few seconds (ui/play.cul) ---
+
+[notice]
+# the file's name on its line, its folder on the next: a long folder (a Mac's
+# Application Support) fits the narrowest frame so
+screenshot = "Saved {file}\nin {dir}"
+screenshot_failed = "Could not save a screenshot\nin {dir}"
+mouse = "Flying by mouse\nClick to let go"
+# the autopilot (input/pilot.cul): why it let go, a mode key
+# refused on the ground or the water, NAV with no destination, and the
+# autothrottle the pilot took off
+ap_stall = "Autopilot off: stall warning"
+ap_touchdown = "Autopilot off: on the ground"
+ap_stick = "Autopilot off: stick moved"
+ap_trim = "Autopilot off: trim moved"
+ap_cut = "Autopilot off"
+ap_autothrottle = "Autothrottle off: throttle moved"
+ap_ground = "The autopilot engages in the air only"
+ap_no_destination = "NAV: no destination"
+ap_apr_no_destination = "APR: no destination"
+ap_apr_no_ils = "APR: no ILS on the destination runway"
+
+# --- the HUD's warnings (render/hud.cul) ------------------
+
+[warn]
+# near the area's edge (world/area.cul's band):
+# the flight ends past it
+turn_back = "TURN BACK"
+
+# --- the key list (ui/keymap.cul) ---------------------------
+
+[keys]
+title = "Keys"
+# under the picture, before what its keys alone do not show (Shift's keys)
+others = "With Shift and other keys:"
+# under a gamepad's or joystick's picture, before the inputs bound that it
+# has no place for
+others_device = "Not on the picture:"
+
+[keys.tabs]
+keyboard = "Keyboard"
+gamepad = "Gamepad"
+joystick = "Joystick"
+
+# what the gamepad's picture calls its inputs (SDL's names, the Xbox
+# pad's): a stick's axes by the way it moves (L-R left and right, U-D up
+# and down), its press L3 or R3
+[keys.pad]
+lt = "LT"
+rt = "RT"
+lb = "LB"
+rb = "RB"
+lx = "LS L-R"
+ly = "LS U-D"
+l3 = "L3"
+rx = "RS L-R"
+ry = "RS U-D"
+r3 = "R3"
+up = "Up"
+down = "Down"
+left = "Left"
+right = "Right"
+a = "A"
+b = "B"
+x = "X"
+y = "Y"
+select = "Back"
+guide = "Guide"
+start = "Start"
+
+# what a joystick's picture or table calls its inputs, numbered from 0 as
+# the view and the device files count them; {dir} the hat's way
+[keys.joy]
+button = "Btn {n}"
+axis = "Axis {n}"
+hat = "Hat {dir}"
+
+# what the key list calls a key, where its name capitalised is not that
+[keys.caps]
+escape = "Esc"
+
+# what a key held with a modifier is called, where it types a character of
+# its own
+[keys.chords]
+"shift+/" = "?"
+
+# Each flight action's short name: on a key two lines, the rest cut to
+# fit the second, each word no wider than a key of the picture at its
+# narrowest (the frame 720 px wide: 36 px, six letters or so, as the game's
+# font has them; tests/ui/test_play.cul puts every name on such a key)
+[keys.names]
+# the axes' (a stick, a lever, the pad's triggers)
+pitch = "Pitch"
+roll = "Roll"
+rudder = "Rudder"
+throttle = "Throttle"
+throttle_rate = "Power"
+trim_rate = "Trim"
+roll_trim_rate = "Roll trim"
+pitch_down = "Nose down"
+pitch_up = "Nose up"
+roll_left = "Roll left"
+roll_right = "Roll right"
+trim_down = "Trim down"
+trim_up = "Trim up"
+roll_trim_left = "Trim left"
+roll_trim_right = "Trim right"
+rudder_left = "Rudder left"
+rudder_right = "Rudder right"
+rudder_left_keep = "Hold rudder left"
+rudder_right_keep = "Hold rudder right"
+throttle_up = "Power up"
+throttle_down = "Power down"
+throttle_full = "Full power"
+throttle_idle = "Idle"
+brake = "Brake"
+parking = "Park brake"
+flaps_up = "Flaps up"
+flaps_down = "Flaps down"
+gear = "Gear"
+ap_off = "AP off"
+hdg = "HDG"
+alt = "ALT"
+vs = "VS"
+flc = "FLC"
+speed = "Speed"
+nav = "NAV"
+apr = "APR"
+coffee = "Coffee break"
+set_minus = "Set -"
+set_plus = "Set +"
+set_minus_10 = "Set -10"
+set_plus_10 = "Set +10"
+camera_left = "Look left"
+camera_right = "Look right"
+camera_reset = "Look ahead"
+view = "View"
+zoom_out = "Zoom out"
+zoom_in = "Zoom in"
+help = "Keys"
+map = "Map"
+map_up = "Map north or nose up"
+approach_guide = "Guide"
+tune = "Feel"
+rewind = "Start again"
+time_slower = "Time slower"
+time_faster = "Time faster"
+pause = "Pause"
+screenshot = "Photo"
+
+# --- the aircraft, as the game names them (no real names) ---
+
+[aircraft]
+trainer = "Trainer"
+jet = "Light jet"
+amphibian = "Amphibian"
+
+# --- the aircraft's parts that touch the ground, as its table names them
+# (sim/aircraft/*.toml's contact points): a scrape's {part} ---
+
+[part]
+nose = "nose"
+tail = "tail"
+"left main" = "left main wheel"
+"right main" = "right main wheel"
+"left wingtip" = "left wingtip"
+"right wingtip" = "right wingtip"
+"belly front" = "front of the belly"
+"belly rear" = "rear of the belly"
+"left sponson" = "left sponson"
+"right sponson" = "right sponson"
+bow = "bow"
+step = "step"
+stern = "stern"
+prop = "propeller"
+
+# --- the devices' kinds (input/devices/), a device's name where it gives
+# none of its own ---
+
+[device]
+keyboard = "Keyboard"
+mouse = "Mouse"
+gamepad = "Gamepad"
+joystick = "Joystick"
+
+# --- the assignment screen (ui/assign.cul) ---
+
+[assign]
+title = "Controls"
+# a row bound to nothing on the device shown
+none = "none"
+# the rows' marks: one that cannot be changed ({inputs} its inputs), one
+# sharing an input
+fixed = "{inputs} (fixed)"
+shared_mark = "!"
+# the last row, and its menu's title and row: {device} the device's name
+reset_all = "Set every {device} control back to its default"
+reset_title = "Back to the defaults"
+# a row's menu
+change = "Change: press the new input"
+clear = "Unbind"
+reset = "Back to its default"
+back = "Back"
+# an axis's fields, as the row's menu changes them: {v} what it is
+reverse = "Reversed: {v}"
+# 0..1 from one end (a lever, a pedal), not -1..1 about the centre
+half = "Half axis: {v}"
+on = "on"
+off = "off"
+dead_zone = "Dead zone: {v}"
+curve = "Curve: {v}"
+# the most the stick gives of the surface (1: all of it)
+scale = "Most: {v}"
+max_rate = "Fastest move: {v}"
+at_once = "at once"
+per_s = "{v} a second"
+# while listening for the new input of {action}
+listen_keyboard = "Press the key for {action} (with Shift, Ctrl, Alt or Cmd if you like)"
+listen_gamepad = "Press the button or move the stick or trigger for {action}"
+listen_joystick = "Press the button or the hat, or move the axis, for {action}"
+# the cursor's row shares an input with {others}
+shared = "{action} shares an input with {others}"
+# the input pressed last on the rows, {input} on {device}: the {actions} it
+# does there, or none
+found = "{device}: {input} -> {actions}"
+found_none = "{device}: {input} (not bound)"
+# the first time a joystick with no file of its own is read (in the pause)
+new_joystick = "{name} is new here: set its controls in Settings"
+# the line under it (ui/menu.cul's hint): {step} switches the device shown
+hint_rows = "{move} to choose, {ok} to change, {back} to go back"
+hint_tabs = "{move} to choose, {step} for another device, {ok} to change, {back} to go back"
+hint_row = "{move} to choose, {step} to change, {ok} to confirm, {back} to go back"
+hint_listen = "{pause} to cancel"
+# a joystick's inputs by the device's own numbers
+joy_button = "Button {n}"
+joy_axis = "Axis {n}"
+joy_hat = "Hat {dir}"
+
+# the menus' rows, which the key list does not show
+[assign.names]
+menu_up = "Menu up"
+menu_down = "Menu down"
+menu_left = "Menu left"
+menu_right = "Menu right"
+menu_ok = "Menu OK"
+menu_back = "Menu back"
+menu_search = "Menu search"
+menu_fullscreen = "Menu fullscreen"
+
+# an axis row's fields that are not left as they are, after its axis
+[assign.axis]
+# an axis's name and what is set on it, as "axis 1 (dead zone 0.05, curve 1.5)"
+detail = "{name} ({parts})"
+reversed = "reversed"
+# half or not where the action takes the other (a hand-switched exception)
+half = "half"
+whole = "not half"
+dead_zone = "dead zone {v}"
+curve = "curve {v}"
+scale = "most {v}"
+max_rate = "at most {v}/s"
+
+# the mouse's one input bound (input/devices/mouse.toml)
+[assign.mouse]
+wheel = "Wheel"
+
+# a gamepad's buttons and axes (SDL's names, the Xbox letters)
+[assign.pad]
+a = "A"
+b = "B"
+x = "X"
+y = "Y"
+up = "D-pad up"
+down = "D-pad down"
+left = "D-pad left"
+right = "D-pad right"
+lb = "LB"
+rb = "RB"
+lt = "LT"
+rt = "RT"
+select = "Back"
+guide = "Guide"
+start = "Start"
+l3 = "L3"
+r3 = "R3"
+lx = "Left stick X"
+ly = "Left stick Y"
+rx = "Right stick X"
+ry = "Right stick Y"
+
+# a joystick's hat directions
+[assign.hat]
+up = "up"
+right = "right"
+down = "down"
+left = "left"
+
+# --- the instructor's callouts ---------------------------------
+# Spoken and shown as a subtitle on the top line, one per scene of a flight,
+# its phrasing picked by the flight's seed. Each phrasing is baked into a WAV
+# of audio/data/voice/ by tools/voice.cul: no {names} in them, as a
+# recording says only what it says. stopped.<id> follows the first point of
+# the debrief that went well (sim/debrief.cul's good ids, but the go-arounds',
+# which go_around says).
+
+[callout.start]
+text = ["Here you go!", "Your airplane.", "All yours. Enjoy!"]
+
+[callout.liftoff]
+text = ["Positive rate!", "And we're flying!", "Airborne!"]
+
+[callout.height_50]
+text = ["Fifty."]
+
+[callout.height_30]
+text = ["Thirty."]
+
+[callout.height_10]
+text = ["Ten."]
+
+[callout.go_around]
+text = ["Good call!", "Good decision.", "That's the right call."]
+
+[callout.crash]
+text = ["Let's try that again.", "Shake it off. Once more.", "No harm done. Let's go again."]
+
+[callout.stopped.stable_approach]
+text = ["Nice and stable!", "Rock steady on final!"]
+
+[callout.stopped.gentle_touchdown]
+text = ["Butter!", "Smooth as butter!", "What a greaser!"]
+
+[callout.stopped.on_aim]
+text = ["Right on the numbers!", "Spot on!"]
+
+[callout.stopped.mains_first]
+text = ["Nice flare!", "Mains first. Lovely!"]
+
+[callout.stopped.aligned]
+text = ["Nicely lined up!", "Straight as an arrow!"]
+
+[callout.stopped.on_centreline]
+text = ["Right on the centerline!", "Dead center!"]
+
+[callout.stopped.landed]
+text = ["Welcome down!", "Nice landing!"]
+
+[callout.stopped.off_field]
+text = ["Nice field landing!", "Good field landing!"]
+
+[callout.stopped.off_field_paved]
+text = ["Down in one piece!", "Nice save!"]
+
+[callout.stopped.off_field_water]
+text = ["Nice water landing!", "Smooth on the water!"]
+
+[callout.stopped.flew_approach]
+text = ["Good approach!", "Well flown!"]

@@ -1,0 +1,304 @@
+# The names and addresses the start's map finds, written to
+# world/data/gazetteer.bin in world/gazetteer.cul's layout, with its notes.
+#
+#   culebra --jit tools/gazetteer.cul [--refresh]
+#
+# The names, the first of two alike (the same key and kind within SAME_M)
+# kept, in this order: the game's landmarks (render/art/landmarks/, a
+# bridge's spans one name, and their other names, tools/gazetteer.toml), its
+# airports by their codes, GNIS's names (New York, New Jersey and
+# Connecticut: written out, where TIGER shortens), then TIGER's area
+# landmarks (at the average of their outline's vertices) and point
+# landmarks. The addresses: TIGER's
+# address ranges of every county the area touches, an edge a block's (its
+# street in its ZIP code and county; an edge whose two sides have two codes
+# in each), its line simplified to SIMPLIFY_M, each block's town the nearest
+# within TOWN_M. Only what lies in the area (world/area.cul contains; an edge
+# by its middle vertex). All public domain (the Census Bureau's and the
+# USGS's) or the game's own.
+#
+# A name's label in another language is its English label's in that
+# language's table, tools/names/<code>.toml (its head says where its labels
+# come from), or in the table's section of the name's kind ([town],
+# [water], ...) where it has one there: a town and a lake of one English
+# name are told apart in a language that names them apart. The languages
+# are the tables there.
+
+import area from '../world/area.cul'
+import geo from '../world/geo.cul'
+import gaz from '../world/gazetteer.cul'
+import map_view from '../render/map_view.cul'
+import landmarks from '../render/landmarks.cul'
+import common from './lib/common.cul'
+import clip from './lib/clip.cul'
+import gnis from './lib/gnis.cul'
+import shp from './lib/shp.cul'
+import tiger from './lib/tiger.cul'
+import notes from './lib/notes.cul'
+
+let ART = TOML.parse(FS.read("{FS.dirname(Sys.script)}/gazetteer.toml"))
+# the names' labels in other languages, by code: {code: {English label:
+# label}}
+let NAMES = Dir.disk("{FS.dirname(Sys.script)}/names")
+let OTHER = NAMES
+  .glob('*.toml')
+  .sorted()
+  .map(|f| (f.strip_suffix('.toml'), TOML.parse(NAMES.read(f))))
+  .to_object()
+let SAME_M = 2000.0
+let SIMPLIFY_M = 5.0
+let TOWN_M = 8000.0
+
+# --- the names ---------------------------------------------------------------
+
+# [{label, kind, x, y}] of every source, in the order above, the first of
+# each name alike kept
+fn names() {
+  let out = []
+  let add = fn (label, kind, x, y) {
+    out.push({label: label.to_string(), kind, x, y}) if area.contains(x, y)
+  }
+  game_names(add)
+  gnis_names(add)
+  tiger_names(add)
+  dedupe(out)
+}
+
+# The game's landmarks, a bridge's spans one name, with their other names;
+# its airports by their codes
+fn game_names(add) {
+  for l in landmarks.ALL {
+    let (lat, lon) = l.at
+    let (x, y) = geo.to_xy(to_float(lat), to_float(lon))
+    # "Goethals Bridge, south span": the bridge
+    add(l.name.split(', ')[0], 'landmark', x, y)
+    for a in ART.aliases.get(l.key, []) {
+      add(a, 'landmark', x, y)
+    }
+  }
+  for a in map_view.AIRPORTS.sorted_by(|a| a.name) {
+    add(a.name, 'airport', a.x, a.y)
+  }
+}
+
+# GNIS's names of the states the area touches, of the kinds
+# tools/gazetteer.toml gives their classes
+fn gnis_names(add) {
+  gnis.each(fn (name, class, lat, lon) {
+    let kind = ART.gnis.get(class, 'other')
+    return if kind == ''
+    let (x, y) = geo.to_xy(lat, lon)
+    add(name, kind, x, y)
+  })
+}
+
+# TIGER's area landmarks (at their outline's vertex average) and point
+# landmarks, of the kinds tools/gazetteer.toml gives their feature classes
+fn tiger_names(add) {
+  let box = area.latlon_box()
+  let mtfcc = fn (code) {
+    let ks = ART.mtfcc.keys().filter(|p| code.starts_with(p))
+    ks.empty() ? 'other' : ART.mtfcc[ks.max_by(|p| p.size())]
+  }
+  for st in tiger.STATES {
+    let a = tiger.county('arealm', st)
+    let (an, ac) = (shp.column(a.dbf, 'FULLNAME'), shp.column(a.dbf, 'MTFCC'))
+    shp.each_shape(a.shp, fn (rec, parts) {
+      return if an[rec].trim() == ''
+      let (x, y) = clip.centroid(clip.project(shp.open_part(parts[0])))
+      add(an[rec].trim(), mtfcc(ac[rec]), x, y)
+    }, box:)
+    let p = tiger.county('pointlm', st)
+    let (pn, pc) = (shp.column(p.dbf, 'FULLNAME'), shp.column(p.dbf, 'MTFCC'))
+    shp.each_point(p.shp, fn (rec, lon, lat) {
+      return if pn[rec].trim() == ''
+      let (x, y) = geo.to_xy(lat, lon)
+      add(pn[rec].trim(), mtfcc(pc[rec]), x, y)
+    }, box:)
+  }
+}
+
+# The first of each name alike: the same key, of the same kind, within
+# SAME_M (a lake and the hamlet on it named after it are two places)
+fn dedupe(all) {
+  let seen = {}
+  let kept = []
+  let far = |(
+    x,
+    y,
+  ), n| (x - n.x) * (x - n.x) + (y - n.y) * (y - n.y) >= SAME_M * SAME_M
+  for n in all {
+    let k = gaz.key(n.label)
+    continue if k == ''
+    let same = "{n.kind}|{k}"
+    continue unless seen.get(same, []).all(|p| far(p, n))
+    seen.get_or_put(same, []).push((n.x, n.y))
+    kept.push(n)
+  }
+  kept
+}
+
+# --- the addresses -------------------------------------------------------------
+
+# [{street, zip, county, edges: [{range: [lf, lt, rf, rt], pts}]}] of every
+# county (`county` its index in tiger.ALL_COUNTIES), in order of street,
+# ZIP code and county
+fn blocks() {
+  let by = {}
+  let none = gaz.NONE_HOUSE
+  let num = |t| gaz.house_number(t.trim()) ?? none
+  let has = |r| r[0] != none && r[1] != none
+  for ci, c in tiger.ALL_COUNTIES.enumerate() {
+    let a = tiger.county('addrfeat', c)
+    let col = |n| shp.column(a.dbf, n)
+    let (
+      names,
+      lf,
+      lt,
+      rf,
+      rt,
+      zl,
+      zr,
+    ) = (
+      col('FULLNAME'),
+      col('LFROMHN'),
+      col('LTOHN'),
+      col('RFROMHN'),
+      col('RTOHN'),
+      col('ZIPL'),
+      col('ZIPR'),
+    )
+    shp.each_shape(a.shp, fn (rec, parts) {
+      let street = names[rec].trim()
+      return if street == ''
+      let pts = clip.project(parts.flat_map(|p| p))
+      let mid = pts.size() / 4 * 2
+      return unless area.contains(pts[mid], pts[mid + 1])
+      let left = [num(lf[rec]), num(lt[rec])]
+      let right = [num(rf[rec]), num(rt[rec])]
+      let (zip_l, zip_r) = (zl[rec].trim(), zr[rec].trim())
+      let line = clip.simplify(pts, SIMPLIFY_M)
+      let put = fn (zip, range) {
+        by
+          .get_or_put(
+            "{street}|{zip}|{c}",
+            {street, zip: zip == '' ? 0 : to_long(zip), county: ci, edges: []},
+          )
+          .edges
+          .push({range, pts: line})
+      }
+      let side = |r| has(r) ? r : [none, none]
+      if has(left) && has(right) && zip_l != zip_r {
+        put(zip_l, [...left, none, none])
+        put(zip_r, [none, none, ...right])
+      } else if has(left) || has(right) {
+        put(zip_l != '' ? zip_l : zip_r, [...side(left), ...side(right)])
+      }
+    }, box: area.latlon_box())
+    println("{c}: {by.size()} blocks so far")
+  }
+  by.keys().sorted().map(|k| by[k])
+}
+
+# The counties' labels, in tiger.ALL_COUNTIES's order: as
+# tools/gazetteer.toml names them (the boroughs), else TIGER's name and
+# "County"
+fn counties() {
+  let {name, path} = tiger.county_file()
+  let dbf = Dir.zip(path).read("{name}.dbf")
+  let (ids, names) = (shp.column(dbf, 'GEOID'), shp.column(dbf, 'NAME'))
+  tiger.ALL_COUNTIES.map(fn (c) {
+    ART.counties.get(c, "{names[ids.index_of(c)].trim()} County")
+  })
+}
+
+# The TOWN_M square (x, y) is in, as `cells` keys it
+fn town_cell(x, y, di = 0, dj = 0) {
+  "{to_long(Math.floor(x / TOWN_M)) + di},{to_long(Math.floor(y / TOWN_M)) + dj}"
+}
+
+# The nearest town within TOWN_M of (x, y): its index, else NONE; `cells`
+# the towns ((index, x, y)) by town_cell
+fn town_near(cells, x, y) {
+  mut best = gaz.NONE
+  mut best_d = TOWN_M
+  for di in -1..2 {
+    for dj in -1..2 {
+      for (i, tx, ty) in cells.get(town_cell(x, y, di, dj), []) {
+        let d = Math.sqrt((tx - x) * (tx - x) + (ty - y) * (ty - y))
+        if d < best_d {
+          best = i
+          best_d = d
+        }
+      }
+    }
+  }
+  best
+}
+
+# --- the file ----------------------------------------------------------------------
+
+# Name `n`'s label in language table `t`: its kind's section's, else the
+# table's, else nil
+fn label_in(t, n) {
+  let of_kind = t.get(n.kind, {})
+  let l = of_kind is Object ? of_kind.get(n.label, nil) : nil
+  l ?? (t.get(n.label, nil) is String ? t[n.label] : nil)
+}
+
+let ns = names().map(fn (n) {
+  let other = OTHER
+    .keys()
+    .map(|c| (c, label_in(OTHER[c], n)))
+    .filter(|(_, l)| l != nil)
+    .to_object()
+  {...n, other}
+})
+println("names: {ns.size()}")
+let bs = blocks()
+let cs = counties()
+let streets = bs.map(|b| b.street).to_set().to_array().sorted()
+let street_of = range(streets.size())
+  .map(|i| (streets[i], i))
+  .collect()
+  .to_object()
+let cells = {}
+for i, n in ns.enumerate() {
+  continue unless n.kind == 'town'
+  cells.get_or_put(town_cell(n.x, n.y), []).push((i, n.x, n.y))
+}
+let bytes = gaz.pack({
+  names: ns,
+  languages: OTHER.keys(),
+  counties: cs,
+  streets,
+  blocks: bs.map(|b| {
+    ...b,
+    street: street_of[b.street],
+    town: town_near(cells, b.edges[0].pts[0], b.edges[0].pts[1]),
+  }),
+})
+FS.write("{common.DATA}/gazetteer.bin", bytes)
+let counts = {
+  names: ns.size(),
+  counties: cs.size(),
+  streets: streets.size(),
+  blocks: bs.size(),
+  edges: bs.map(|b| b.edges.size()).sum(),
+  points: bs.flat_map(|b| b.edges).map(|e| e.pts.size() / 2).sum(),
+}
+notes.write('gazetteer', {
+  source: "the game's landmarks and airports, USGS GNIS domestic names, US Census Bureau TIGER/Line area and point landmarks and address ranges",
+  tiger_url: "https://www2.census.gov/geo/tiger/TIGER{tiger.YEAR}/",
+  tiger_year: tiger.YEAR,
+  tiger_counties: tiger.ALL_COUNTIES,
+  gnis_url: gnis.URL,
+  gnis_states: gnis.STATES,
+  # each other language's names with a label in it
+  languages: OTHER
+    .keys()
+    .map(|c| (c, ns.filter(|n| n.other.has(c)).size()))
+    .to_object(),
+  ...counts,
+})
+println("gazetteer: {counts}, {bytes.size()} bytes")

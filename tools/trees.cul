@@ -1,0 +1,58 @@
+# The street trees of New York City (2015 Street Tree Census, NYC Open Data):
+# where each living tree stands and how thick its trunk is, cut to the tiles,
+# for the ground image's crowns and the trees a tile near the eye stands up.
+# Written to world/data/trees.bin.
+#
+#   culebra --jit tools/trees.cul [--refresh]
+#
+# Layout: world/data/README.md. A tree goes in every tile within REACH metres
+# of it: as far as its shadow can fall, so a tile near the eye lays the
+# shadows over its edge as its neighbour does
+# (render/standing_trees.cul's REACH, which the tests hold the `reach` of
+# trees.meta.toml to), and where its crown can be painted (tools/ground.cul
+# checks that is within it).
+
+import area from '../world/area.cul'
+import geo from '../world/geo.cul'
+import clip from './lib/clip.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import socrata from './lib/socrata.cul'
+import tiled from './lib/tiled.cul'
+import standing from '../render/standing_trees.cul'
+
+let TREES = 'uvpi-gqnh'
+let REACH = to_float(Math.ceil(standing.REACH))
+
+let buckets = tiled.empty()
+let stats = {mut trees: 0, mut records: 0, mut outside: 0}
+
+let version = socrata.each_point_page(TREES, 'tree_id,tree_dbh,latitude,longitude', 'latitude', 'longitude', REACH, "status = 'Alive'", 'tree_id', fn (rows) {
+  for r in rows {
+    let (x, y) = geo.to_xy(to_float(r.latitude), to_float(r.longitude))
+    let dbh = Math.clamp(to_long(r.tree_dbh ?? '0'), 0, 255)
+    let tiles = area.tiles_over(x - REACH, x + REACH, y - REACH, y + REACH)
+    stats.trees += 1
+    stats.outside += 1 if tiles.empty()
+    for k in tiles {
+      buckets[k].push(String.pack('u8', [dbh]) +
+        String.pack('i16', clip.rel_dm(k, [x, y])))
+      stats.records += 1
+    }
+  }
+})
+
+FS.write("{common.DATA}/trees.bin", tiled.pack(buckets))
+notes.write(
+  'trees',
+  {
+    source: '2015 Street Tree Census - Tree Data (NYC Department of Parks and Recreation)',
+    url: "https://data.cityofnewyork.us/d/{TREES}",
+    version,
+    trees: stats.trees,
+    records: stats.records,
+    outside: stats.outside,
+    reach: REACH,
+  },
+)
+println("trees: {stats}, {FS.stat("{common.DATA}/trees.bin").size} bytes")

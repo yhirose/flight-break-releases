@@ -1,0 +1,113 @@
+# The sun's place in the sky at a date and a time:
+# NOAA's solar position calculation (the Global Monitoring Laboratory's
+# Solar Calculator and its spreadsheet, NOAA_Solar_Calculations_day.xls,
+# after Meeus, "Astronomical Algorithms", 1991), the elevation corrected for
+# the air's refraction as the calculator gives it. Good to about a minute of
+# arc for the years 1800 to 2100, far finer than a dot.
+#
+#   let s = position(2026, 9, 25, 13, 40, -4.0, geo.LAT0, geo.LON0)
+#   s.azimuth     # degrees clockwise from true north
+#   s.elevation   # degrees over the horizon, refraction included
+#
+# At the plane's origin (world/geo.cul: its central meridian) true north is
+# grid north, so the sun seen from there has its azimuth in the plane's own
+# degrees; over the area the two part by a few tenths of a degree at most.
+
+import units from '../sim/units.cul'
+
+let D2R = units.D2R
+let R2D = units.R2D
+
+# `x` wrapped into [0, n), floored, for floats
+fn around(x, n) {
+  x - n * Math.floor(x / n)
+}
+
+# The Julian day of the Gregorian date `y`-`m`-`d` at `hour` (UTC, a
+# fraction of a day's 24 allowed): Meeus, chapter 7.
+fn julian_day(y, m, d, hour) {
+  let (yy, mm) = m <= 2 ? (y - 1, m + 12) : (y, m)
+  let a = yy / 100
+  let b = 2 - a + a / 4
+  Math.floor(365.25 * (yy + 4716)) +
+    Math.floor(30.6001 * (mm + 1)) +
+    d +
+    b -
+    1524.5 +
+    hour / 24.0
+}
+
+# The refraction (degrees) that lifts the sun seen `e` degrees up, as the
+# calculator corrects it.
+fn refraction(e) {
+  return 0.0 if e > 85.0
+  let t = Math.tan(e * D2R)
+  let arcsec = cond {
+    e > 5.0 => 58.1 / t - 0.07 / (t * t * t) + 0.000086 / (t * t * t * t * t),
+    e >
+      -0.575 => 1735.0 + e * (-518.2 + e * (103.4 + e * (-12.79 + e * 0.711))),
+    _ => -20.772 / t,
+  }
+  arcsec / 3600.0
+}
+
+# The sun seen from `lat`, `lon` (degrees, east positive) at the local time
+# `hour`:`minute` of `y`-`m`-`d`, the clock `utc_offset` hours from UTC
+# (New York's daylight time, -4): {azimuth (degrees clockwise from true
+# north), elevation (degrees, refraction included)}.
+fn position(y, m, d, hour, minute, utc_offset, lat, lon) {
+  let local_min = hour * 60.0 + minute
+  let jd = julian_day(y, m, d, local_min / 60.0 - utc_offset)
+  let jc = (jd - 2451545.0) / 36525.0
+  let l0 = around(280.46646 + jc * (36000.76983 + jc * 0.0003032), 360.0)
+  let ma = 357.52911 + jc * (35999.05029 - 0.0001537 * jc)
+  let ecc = 0.016708634 - jc * (0.000042037 + 0.0000001267 * jc)
+  let centre = Math.sin(ma * D2R) *
+    (1.914602 - jc * (0.004817 + 0.000014 * jc)) +
+    Math.sin(2.0 * ma * D2R) * (0.019993 - 0.000101 * jc) +
+    Math.sin(3.0 * ma * D2R) * 0.000289
+  let omega = (125.04 - 1934.136 * jc) * D2R
+  let app_long = l0 + centre - 0.00569 - 0.00478 * Math.sin(omega)
+  let obliq_mean = 23.0 +
+    (26.0 + (21.448 - jc * (46.815 + jc * (0.00059 - jc * 0.001813))) / 60.0) /
+      60.0
+  let obliq = (obliq_mean + 0.00256 * Math.cos(omega)) * D2R
+  let decl = Math.asin(Math.sin(obliq) * Math.sin(app_long * D2R))
+  let vy = Math.tan(obliq / 2.0) ** 2
+  let (l2, mr) = (2.0 * l0 * D2R, ma * D2R)
+  # the equation of time, minutes
+  let eot = 4.0 *
+    R2D *
+    (vy * Math.sin(l2) -
+      2.0 * ecc * Math.sin(mr) +
+      4.0 * ecc * vy * Math.sin(mr) * Math.cos(l2) -
+      0.5 * vy * vy * Math.sin(2.0 * l2) -
+      1.25 * ecc * ecc * Math.sin(2.0 * mr))
+  let solar_min = around(
+    local_min + eot + 4.0 * lon - 60.0 * utc_offset,
+    1440.0,
+  )
+  let ha = solar_min / 4.0 < 0.0
+    ? solar_min / 4.0 + 180.0
+    : solar_min / 4.0 - 180.0
+  let phi = lat * D2R
+  let cz = Math.clamp(
+    Math.sin(phi) * Math.sin(decl) +
+      Math.cos(phi) * Math.cos(decl) * Math.cos(ha * D2R),
+    -1.0,
+    1.0,
+  )
+  let zenith = Math.acos(cz)
+  let e = 90.0 - zenith * R2D
+  let ca = Math.clamp(
+    (Math.sin(phi) * cz - Math.sin(decl)) / (Math.cos(phi) * Math.sin(zenith)),
+    -1.0,
+    1.0,
+  )
+  let az = ha > 0.0
+    ? around(Math.acos(ca) * R2D + 180.0, 360.0)
+    : around(540.0 - Math.acos(ca) * R2D, 360.0)
+  {azimuth: az, elevation: e + refraction(e)}
+}
+
+export {julian_day, refraction, position}

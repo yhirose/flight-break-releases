@@ -1,0 +1,47 @@
+# Where the aircraft went and how it was turned, ten times a second:
+# what the debrief's figure of the landing is drawn from
+# (render/landing_plot.cul). pilots/session.cul keeps one a flight, as the
+# Judge keeps the Approach (sim/debrief.cul).
+#
+#   let track = Track()
+#   track.step(o, bot)    # after every step: its Obs, whether the bot flew it
+#   track.size            # the samples taken
+#   track.x[i], track.heading[i], ...
+#
+# A sample is taken on every step whose tick is a multiple of EVERY, so the
+# same flight is sampled at the same ticks. Each field is a column of its
+# own (an Array of numbers or booleans), so a long flight keeps no object a
+# sample.
+
+import fdm from './fdm.cul'
+
+# ten a second
+let EVERY = fdm.ticks(0.1)
+# the columns taken from the Obs, as it names them (the two besides are
+# new()'s)
+let OBS = ['tick', 'x', 'y', 'alt', 'agl', 'heading', 'pitch', 'roll']
+
+class Track {
+  new() {
+    for k in OBS {
+      self[k] = []
+    }
+    @ground = []  # a wheel or the hull carries the aircraft
+    @bot = []     # the bot flew (Coffee Break)
+  }
+
+  step(o, bot) {
+    return if o.tick % EVERY != 0
+    for k in OBS {
+      self[k].push(o[k])
+    }
+    @ground.push(fdm.supported(o))
+    @bot.push(bot)
+  }
+
+  get size() {
+    @tick.size()
+  }
+}
+
+export {Track, EVERY}

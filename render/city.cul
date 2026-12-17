@@ -1,0 +1,1888 @@
+# The buildings of a tile as meshes of packed bytes, in three sets of detail
+# that wear one colour:
+#
+#   near    the real outline, a facade tile repeated over each wall (one mesh
+#           set a style, and the roofs), the colours only light, tint and
+#           gradient, the texture supplying the rest
+#   far     the same outline and walls, each in the colour its facade tile
+#           shrinks to: one mesh set for the whole tile
+#   boxes   to 12 km, a box a block (the ground the roads and the water
+#           leave, world/data/blocks.bin) or a piece of one at most 100 m a
+#           side, along the way its buildings run; past that, a box a cell of
+#           a 200 m grid; at both, a box of its own for a tall or large
+#           building, so the skyline keeps its peaks. Each at most a cell a
+#           side, at the mean of its buildings' roofs by their area (a tall
+#           one in low houses would raise the whole), a rectangle on as much
+#           ground as their footprints cover, about their middle, its walls
+#           in the colours of the tallest building there, its top the mean of
+#           the roofs from afar
+#
+# The far outlines give way to the boxes of 100 m in a band, not at a line:
+# a tile of the far set is made with those boxes under it, the outlines
+# dithered out across FADE_FROM to FADE_TO and the boxes in a little nearer
+# (`layers`, FADES), each pixel of the band showing at least one of the two.
+# A tile is of the far set from profile.AHEAD_M past FADE_TO, where the band
+# has dithered its outlines out and its boxes are whole: its outlines are
+# made, a tile's are a fifth to half a second of a thread's work, before the
+# eye is near enough to see them (`shows_outlines`).
+#
+# A Job makes one set from the buildings of a tile a slice at a time (a tile
+# of Midtown is a second of work, more than a frame). Nothing here names the
+# screen side: the meshes are the bytes Scene's mesh.load takes, and the
+# vertices are in Scene's axes about the point each mesh carries, at height
+# 0 (render/space.cul): the tile's centre, a patch's, or for the far outlines
+# the middle of a plot of the tile (PLOTS). A set's positions are four i16 a
+# vertex in a unit the mesh carries (`unit`, metres; Scene's `positions_as`),
+# two thirds of what three f32 hold on the GPU, where the positions are most
+# of what the buildings hold there.
+
+import detail from './detail.cul'
+import facade from './facade.cul'
+import ground from './ground.cul'
+import patches from './patches.cul'
+import lamps from './lamps.cul'
+import listed from './listed.cul'
+import pal from './palette.cul'
+import lens from './lens.cul'
+import profile from './profile.cul'
+import area from '../world/area.cul'
+import poly from '../world/polygon.cul'
+import counter from '../sim/counter.cul'
+import data from '../world/data.cul'
+import footings from '../world/footings.cul'
+
+# a mesh holds at most 65535 vertices
+let MAX_VERTS = 65535
+# The unit of a set's positions about a tile's middle or a plot's: the
+# buildings' own grid (world/data.cul's DM), so an outline's corners and a
+# building's ground and roof are held exactly, and what is worked out between
+# them (a ridge, a box's corner) to the nearest 5 cm. An i16 of them reaches
+# 3276 m from the mesh's point, and a tile's buildings reach 1295 m from its
+# middle at the most (2,763,871 of them).
+let UNIT_M = 0.1
+# How far past its tiles a set's vertices are let reach: `unit_of` doubles the
+# unit until a set's tiles and this much more are within an i16 of its point.
+let REACH_M = 2000.0
+let I16_MAX = 32767
+
+# The unit (metres) of the positions of a set whose tiles lie within `half`
+# metres of its point, east or north: UNIT_M for a tile or a plot, twice that
+# for a patch of 2 or 4 tiles a side (20 cm), four times for one of 8 (40 cm,
+# of boxes 12 km off and more).
+fn unit_of(half) {
+  mut unit = UNIT_M
+  while unit * I16_MAX < half + REACH_M {
+    unit *= 2.0
+  }
+  unit
+}
+
+# The positions of mesh `m` in metres about its point, x, y, z a vertex in
+# Scene's axes, whichever way it holds them.
+fn metres(m) {
+  return String.unpack('f32', m.positions) if m.unit == nil
+  let q = String.unpack('i16', m.positions)
+  let out = []
+  for i in 0..q.size() / 4 {
+    out.push(q[4 * i] * m.unit)
+    out.push(q[4 * i + 1] * m.unit)
+    out.push(q[4 * i + 2] * m.unit)
+  }
+  out
+}
+# a wall reaches this far below the ground, so a rounding does not leave a
+# slit under it; a building's walls reach a storey more, its plinth, which
+# takes the ground falling away under it (world/footings.cul)
+let BELOW_M = footings.BELOW_M
+
+# Whether a kind of surface wears a tile (render/buildings.cul's materials):
+# the roofs' and each style's walls; the rest are colours alone.
+fn tiled(kind) {
+  kind == 'roof' || facade.STYLES.contains(kind)
+}
+
+# Whether the walls `w` (walls_of's) wear their style's dots in the far
+# outlines, in `light`: by day, a style with
+# dots afar (facade.dotted), the walls at least facade.FAR_DOTS_M from foot
+# to top. Lower, a wall afar is a pixel or two high and its dots unseen, and
+# each style's dots are a mesh of a tile's own (`dots_kind`).
+fn dotted(w, light) {
+  facade.dotted(w.style) &&
+    !light.glows(w.style) &&
+    w.z1 - w.z0 >= facade.FAR_DOTS_M
+}
+
+# The kind of the walls of `style` dotted in a set of colours alone filed
+# under `plain` (render/buildings.cul's materials have one each), and back:
+# the kind's plain one and its style, nil for a kind of colours alone.
+fn dots_kind(plain, style) {
+  "{plain}:{style}"
+}
+
+fn kind_parts(kind) {
+  let parts = kind.split(':')
+  parts.size() == 1 ? (kind, nil) : (parts[0], parts[1])
+}
+
+# The meshes of one kind of surface: vertices and triangles pushed one at a
+# time, a new mesh begun at the vertex cap. `textured` meshes carry texture
+# coordinates; the others only colours. What is pushed is packed into bytes a
+# slice at a time (`compact`), so no frame pays for a whole mesh at once.
+# The vertices are about (cx, cy), which each mesh carries: where its node
+# stands. `kind`: what its meshes are filed under (`take_packs`). `unit`: the
+# metres of one step of its positions, held as four i16 a vertex (x, y, z
+# and a spare) and carried by each mesh; nil for positions of three f32, in
+# metres: the landmarks' (render/landmark.cul), whose walls are made about
+# the whole area's middle, farther than an i16 of any useful unit reaches.
+class Pack {
+  new(@cx, @cy, @textured, @kind = nil, @unit = nil) {
+    @per = unit == nil ? nil : 1.0 / unit
+    @meshes = []
+    @tris = 0
+    # the highest vertex, for the bounds of what is made
+    @top = 0.0
+    self.clear()
+  }
+
+  clear() {
+    @pos = []
+    @uv = []
+    @col = []
+    @idx = []
+    @n = 0
+    # the packed slices of the mesh being made, and their triangles
+    @packed = {pos: [], uv: [], col: [], idx: []}
+    @packed_tris = 0
+  }
+
+  # room for `k` more vertices in the mesh being made, else a new mesh
+  room(k) {
+    self.flush() if @n + k > MAX_VERTS
+  }
+
+  # Push a vertex at world (x, y, z) with texture (u, v) and colour
+  # (r, g, b); returns its place in the mesh.
+  vert(x, y, z, u, v, (r, g, b)) {
+    if @per == nil {
+      @pos.push(x - @cx)
+      @pos.push(z)
+      @pos.push(@cy - y)
+    } else {
+      @pos.push(Math.round((x - @cx) * @per))
+      @pos.push(Math.round(z * @per))
+      @pos.push(Math.round((@cy - y) * @per))
+      @pos.push(0)
+    }
+    if @textured {
+      @uv.push(u)
+      @uv.push(v)
+    }
+    @col.push(r)
+    @col.push(g)
+    @col.push(b)
+    @col.push(255)
+    @top = z if z > @top
+    @n += 1
+    @n - 1
+  }
+
+  tri(a, b, c) {
+    @idx.push(a)
+    @idx.push(b)
+    @idx.push(c)
+  }
+
+  # A quad from four corners in one colour, counter-clockwise from outside
+  # (texture coordinates zero).
+  quad(x0, y0, z0, x1, y1, z1, x2, y2, z2, x3, y3, z3, c) {
+    let a = self.vert(x0, y0, z0, 0.0, 0.0, c)
+    self.vert(x1, y1, z1, 0.0, 0.0, c)
+    self.vert(x2, y2, z2, 0.0, 0.0, c)
+    self.vert(x3, y3, z3, 0.0, 0.0, c)
+    self.tri(a, a + 1, a + 2)
+    self.tri(a, a + 2, a + 3)
+  }
+
+  # pack what is pushed so far
+  compact() {
+    return if @idx.empty()
+    @packed.pos.push(@per == nil ? String.pack('f32', @pos) : self.steps())
+    @packed.uv.push(String.pack('f32', @uv)) if @textured
+    @packed.col.push(String.pack('u8', @col))
+    @packed.idx.push(String.pack('u16', @idx))
+    @packed_tris += @idx.size() / 3
+    @pos = []
+    @uv = []
+    @col = []
+    @idx = []
+  }
+
+  # what is pushed of the positions, as i16: a step past an i16 is a vertex
+  # farther from the mesh's point than its unit reaches
+  steps() {
+    try {
+      String.pack('i16', @pos)
+    } catch e {
+      throw "city: a vertex more than {to_long(I16_MAX * @unit)} m from ({@cx}, {@cy}), the point of its mesh ({@kind}), whose positions are in steps of {@unit} m: {e.message}"
+    }
+  }
+
+  # the mesh being made, whole
+  flush() {
+    return if @n == 0
+    self.compact()
+    @meshes.push({
+      vertices: @n,
+      triangles: @packed_tris,
+      cx: @cx,
+      cy: @cy,
+      unit: @unit,
+      positions: @packed.pos.join(''),
+      uvs: @packed.uv.join(''),
+      colours: @packed.col.join(''),
+      indices: @packed.idx.join(''),
+    })
+    @tris += @packed_tris
+    self.clear()
+  }
+
+  get triangles() {
+    @tris + @packed_tris + @idx.size() / 3
+  }
+
+  get top() {
+    @top
+  }
+
+  # the finished meshes
+  take() {
+    self.flush()
+    let out = @meshes
+    @meshes = []
+    out
+  }
+}
+
+# --- one building ------------------------------------------------------------
+
+# The colour `t` of the way from `a` to `b` (beyond `a` for a `t` under 0),
+# each channel a byte.
+fn carried(a, b, t) {
+  let (r, g, u) = facade.mix(a, b, t)
+  (Math.clamp(r, 0, 255), Math.clamp(g, 0, 255), Math.clamp(u, 0, 255))
+}
+
+# A wall from (ax, ay) to (bx, by), `bays` of the facade across, from z0 to
+# z1: rows of two vertices at its foot, at the top of the gradient's foot
+# band and at the roof, each with its colour. The gradient starts at
+# `contact` (z0 when nil): a plinth under it, from z0, goes on as it goes
+# (the colour at z0 carried on from the band's), so a building on flat
+# ground is shaded as if its walls began there. Its texture starts `(ou,
+# ov)` bays across and down its tile (a lit night's, facade.night_offset).
+fn wall(
+  pack,
+  ax,
+  ay,
+  bx,
+  by,
+  z0,
+  z1,
+  bays,
+  (cf, cm, ct),
+  (ou, ov),
+  contact = nil,
+) {
+  let zc = contact ?? z0
+  let zb = Math.min(z1, zc + facade.FOOT_M)
+  # the band's top: the foot band's, or the roof where the wall is lower
+  let (zn, cn) = zb < z1 ? (zb, cm) : (z1, ct)
+  let base = zc > z0 && zn > zc ? carried(cf, cn, (z0 - zc) / (zn - zc)) : cf
+  let rows = zb < z1 ? [(z0, base), (zb, cm), (z1, ct)] : [(z0, base), (z1, ct)]
+  pack.room(2 * rows.size())
+  mut at = nil
+  for (z, c) in rows {
+    # the texture's top row is at the top of each floor, 4 m to a row
+    let v = ov + (z1 - z) / facade.TILE_M
+    let a = pack.vert(ax, ay, z, ou, v, c)
+    let b = pack.vert(bx, by, z, ou + bays, v, c)
+    if at != nil {
+      pack.tri(at, at + 1, b)
+      pack.tri(at, b, a)
+    }
+    at = a
+  }
+}
+
+# The gable over wall k of a house (the edge from corner k of its outline to
+# the next) under the roof `g` (`gable`), over the eaves z1: the wall carried
+# on up to the roof line in its top colour `c`, the facade's rows going on up
+# from the eaves, from `(ou, ov)` as the wall's (`wall`). A wall the roof
+# does not stand over (an eave) has none.
+fn gable_end(pack, g, k, z1, bays, c, (ou, ov)) {
+  let (r, s) = (g.ring, g.starts)
+  let i0 = s[k]
+  let i1 = k + 1 == s.size() ? 0 : s[k + 1]
+  # the roof line from the wall's end b back to its start a, through the
+  # ridge where it crosses: the corners of `ring` the roof stands over
+  let back = range(i0, i1 == 0 ? g.up.size() : i1).collect()
+  back.reverse()
+  let tops = [i1, ...back].filter(|i| g.up[i] >= 0.01)
+  return if tops.empty()
+  let (ax, ay) = (r[2 * i0], r[2 * i0 + 1])
+  let (bx, by) = (r[2 * i1], r[2 * i1 + 1])
+  let len = Math.max(Math.sqrt((bx - ax) ** 2 + (by - ay) ** 2), 0.001)
+  pack.room(2 + tops.size())
+  # a fan from the wall's foot at a: it is convex, a roof line over a level edge
+  let l0 = pack.vert(ax, ay, z1, ou, ov, c)
+  mut prev = pack.vert(bx, by, z1, ou + bays, ov, c)
+  for i in tops {
+    let (x, y) = (r[2 * i], r[2 * i + 1])
+    let along = Math.sqrt((x - ax) ** 2 + (y - ay) ** 2) / len
+    let v = pack.vert(
+      x,
+      y,
+      z1 + g.up[i],
+      ou + bays * along,
+      ov - g.up[i] / facade.TILE_M,
+      c,
+    )
+    pack.tri(l0, prev, v)
+    prev = v
+  }
+}
+
+# The two slopes of the gable roof `g` (`gable`) over eaves at z1, in the
+# style 'shingle' tinted for building `b`: the tile runs along the ridge and
+# down the slope, each slope lit as it faces.
+fn slopes(pack, g, z1, b, light, textured, amount) {
+  let t = facade.tint(b, 'shingle', amount)
+  let far = facade.far_wall('shingle')
+  let p = g.ring
+  # the slope's angle: it falls `rise` over the half width
+  let fall = Math.atan2(g.rise, g.half)
+  let (sin_f, cos_f) = (Math.sin(fall), Math.cos(fall))
+  for h in g.halves {
+    let cs = h.corners
+    continue if cs.size() < 3
+    let lit = light.shade(h.nx * sin_f, h.ny * sin_f, cos_f)
+    let c = facade.mul(light.face('shingle', far, lit, textured), t)
+    pack.room(cs.size())
+    let first = pack.n
+    for i in cs {
+      let (x, y) = (p[2 * i], p[2 * i + 1])
+      let down = (g.rise - g.up[i]) / Math.max(sin_f, 0.01)
+      pack.vert(
+        x,
+        y,
+        z1 + g.up[i],
+        ((x - pack.cx) * g.ux + (y - pack.cy) * g.uy) / facade.TILE_M,
+        down / facade.TILE_M,
+        c,
+      )
+    }
+    let tris = poly.triangulate(cs.flat_map(|i| [p[2 * i], p[2 * i + 1]]))
+    mut j = 0
+    while j < tris.size() {
+      pack.tri(first + tris[j], first + tris[j + 1], first + tris[j + 2])
+      j += 3
+    }
+  }
+}
+
+# The roof of the ring `p` at height z, one colour, its texture 8 m a repeat
+# laid from the tile's centre; facing `down`, the underside of something
+# raised off the ground (a landmark's bridge deck); `shaded`, a city roof,
+# each corner keeping its share of the colour (facade.roof_shades).
+fn roof(pack, p, z, c, *, down = false, shaded = false) {
+  let shades = shaded ? facade.roof_shades(p) : nil
+  let n = p.size() / 2
+  pack.room(n)
+  let ru = 1.0 / facade.ROOF_M
+  # the ring's vertices come one after another from `first`
+  let first = pack.n
+  for k in 0..n {
+    let (x, y) = (p[2 * k], p[2 * k + 1])
+    let ck = shades == nil ? c : facade.scaled(c, shades[k])
+    pack.vert(x, y, z, (x - pack.cx) * ru, (pack.cy - y) * ru, ck)
+  }
+  let t = poly.triangulate(p)
+  mut j = 0
+  while j < t.size() {
+    if down {
+      pack.tri(first + t[j], first + t[j + 2], first + t[j + 1])
+    } else {
+      pack.tri(first + t[j], first + t[j + 1], first + t[j + 2])
+    }
+    j += 3
+  }
+}
+
+# --- a house's gable roof ---------------------------------------------------------
+
+# The gable roof over the counter-clockwise ring `p` (facades.toml [house]):
+# its ridge runs along the ring's longest edge, through the middle of the
+# ring's width across it, and the roof falls from it at the pitch to the
+# eaves on either side, rising at most `max_rise_m`. Returns {ring, starts,
+# rise, half, up, halves, ux, uy}: `ring` is `p` with a corner added where an
+# edge crosses the ridge, so that the roof's height is straight along every
+# edge of it, and `starts[k]` where corner k of `p` is in it; `up[i]` is how
+# far the roof stands over the eaves at corner i of `ring`; `half` the width
+# from the ridge to the eaves and (ux, uy) the ridge's way; `halves` the two
+# slopes, each {corners (indices into `ring`), nx, ny (the way it falls, on
+# the plan)}. A slope is the corners of `ring` on its side of the ridge, the
+# ridge's own in both.
+fn gable(p) {
+  let n = p.size() / 2
+  # the ridge along the longest edge
+  mut (ux, uy, best) = (1.0, 0.0, -1.0)
+  for k in 0..n {
+    let k2 = (k + 1) % n
+    let (dx, dy) = (p[2 * k2] - p[2 * k], p[2 * k2 + 1] - p[2 * k + 1])
+    let len = Math.sqrt(dx * dx + dy * dy)
+    if len > best {
+      best = len
+      (ux, uy) = (dx / len, dy / len)
+    }
+  }
+  let (nx, ny) = (-uy, ux)
+  let across = |i| p[2 * i] * nx + p[2 * i + 1] * ny
+  let ss = range(n).map(across).collect()
+  let (lo, hi) = (ss.min(), ss.max())
+  let mid = (lo + hi) / 2.0
+  let half = Math.max((hi - lo) / 2.0, 0.01)
+  let slope = Math.tan(facade.HOUSE.pitch_deg * Math.pi / 180.0)
+  let rise = Math.min(half * slope, facade.HOUSE.max_rise_m)
+  # the ring with the ridge's crossings, and each corner's offset from it
+  let ring = []
+  let off = []
+  let starts = []
+  for k in 0..n {
+    let k2 = (k + 1) % n
+    let (sa, sb) = (ss[k] - mid, ss[k2] - mid)
+    starts.push(off.size())
+    ring.push(p[2 * k])
+    ring.push(p[2 * k + 1])
+    off.push(sa)
+    if sa * sb < 0.0 {
+      let f = sa / (sa - sb)
+      ring.push(p[2 * k] + f * (p[2 * k2] - p[2 * k]))
+      ring.push(p[2 * k + 1] + f * (p[2 * k2 + 1] - p[2 * k + 1]))
+      off.push(0.0)
+    }
+  }
+  let m = off.size()
+  let up = off.map(|s| rise * (1.0 - Math.min(Math.abs(s) / half, 1.0)))
+  let eps = 1.0e-6
+  let halves = [
+    1.0, -1.0,
+  ].map(|side| {
+    corners: iota(m).filter(|i| off[i] * side >= -eps),
+    nx: nx * side,
+    ny: ny * side,
+  })
+  {ring, starts, rise, half, up, halves, ux, uy}
+}
+
+# Building `b` extruded into the packs: `walls(style)` gives the pack for its
+# walls (and a house's roof slopes, the style 'shingle'), `roofs` the pack for
+# a flat roof, `plains()` the pack of colours alone, for a plain roof (made
+# when one first needs it); `textured` meshes get the grey of the light as
+# the base colour, the others the far colour of the style, and close up a
+# flat roof its parapet and what stands on it (in `walls(PARAPET)` and
+# `walls(ROOFTOP)`). `dots(w)`: the pack its walls `w` (walls_of's) wear
+# their style's tile in where the rest of it is colours alone (the far
+# outlines' dots, `dotted`), or nil.
+fn shell(b, light, walls, roofs, plains, textured, amount, dots = nil) {
+  let w = walls_of(b)
+  return if w == nil
+  let (style, up, gabled, z0, z1) = (w.style, w.up, w.gabled, w.z0, w.z1)
+  let t = facade.tint(b, style, amount)
+  return slab(b, up.under, light, plains(), t) if w.slab
+  let p = b.pts
+  let dotted_pack = dots == nil ? nil : dots(w)
+  let worn = textured || dotted_pack != nil
+  let pack = dotted_pack ?? walls(style)
+  let far = facade.far_wall(style)
+  # where its walls start in a lit night's tile: its own windows lit
+  let off = worn && light.glows(style) ? facade.night_offset(b) : (0.0, 0.0)
+  let lit_afar = lamps.dots_on(w.contact, z1)
+  edges(p, fn (k, ax, ay, bx, by, nx, ny, len) {
+    let base = light.face(
+      style,
+      far,
+      light.shade(nx, ny, 0.0),
+      worn,
+      dots: lit_afar,
+    )
+    let bays = Math.max(1.0, Math.round(len / facade.TILE_M))
+    let colours = facade.wall_colours(base, t, light.own(style))
+    wall(pack, ax, ay, bx, by, z0, z1, bays, colours, off, w.contact)
+    gable_end(pack, gabled, k, z1, bays, colours[2], off) if gabled != nil
+  })
+  if gabled != nil {
+    slopes(walls('shingle'), gabled, z1, b, light, textured, amount)
+    return
+  }
+  # a plain roof (an airport's) is its colour at every distance, in the
+  # pack of colours alone; any other wears the roof's tile close up
+  let plain = facade.plain_roof(style)
+  let top = light.face(
+    'roof',
+    plain ?? facade.far_roof(),
+    light.shade(0.0, 0.0, 1.0),
+    textured && plain == nil,
+  )
+  # close up a city building's flat roof stands its parapet's height under
+  # its walls' top, its bulkheads and tank on it
+  let dress = textured && dressed(w)
+  let zr = dress ? z1 - ROOF_ART.parapet_m : z1
+  roof(
+    plain == nil ? roofs : plains(),
+    p,
+    zr,
+    facade.mul(top, t),
+    shaded: plain == nil,
+  )
+  if dress {
+    parapet(p, zr, z1, walls(PARAPET), lit(light, far, t))
+    rooftop(b, zr, far, light, || walls(ROOFTOP), t)
+  }
+  return if up == nil
+  # a skybridge's underside, in its walls' colour from afar
+  let under = light.face(
+    style,
+    far,
+    light.shade(0.0, 0.0, -1.0),
+    false,
+    dots: lit_afar,
+  )
+  roof(plains(), p, z0, facade.mul(under, t), down: true)
+}
+
+# --- what stands on a flat roof ------------------------------------------------------
+
+# A city building's flat roof close up (facades.toml [rooftop]): its parapet
+# and what stands on it. PARAPET and ROOFTOP are the kinds of the packs its
+# parapet and its bulkheads and tank go in, each one of FADES, its material
+# fading them out with distance.
+let PARAPET = 'parapet'
+let ROOFTOP = 'rooftop'
+let ROOF_ART = facade.ROOFTOP
+# (gone, whole) metres: `fade` ([rooftop]'s [gone, whole]), or nearer in the
+# same proportion where the facades' set ends sooner (`facades_m`,
+# DISTANCES.facades), so that what stands on a roof is gone before its tile
+# leaves that set (that far from its nearest point, every building in it as
+# far or farther)
+fn rooftop_fade(fade, facades_m) {
+  let gone = Math.min(fade[0], facades_m)
+  (gone, gone * fade[1] / fade[0])
+}
+
+# Whether a building of walls `w` (`walls_of`'s) wears a parapet and what
+# stands on its roof close up: a flat roof on the ground, not an airport's
+# plain one.
+fn dressed(w) {
+  !w.slab && w.gabled == nil && w.up == nil && facade.plain_roof(w.style) == nil
+}
+
+# The colour `rgb` (a far colour) as a face lit as it faces, its normal
+# (nx, ny, nz), shows it, tinted `t`: what a face of colours alone is.
+fn lit(light, rgb, t) {
+  |nx, ny, nz| facade.mul(
+    light.face('roof', rgb, light.shade(nx, ny, nz), false),
+    t,
+  )
+}
+
+# The parapet's inside faces round the ring `p` from the roof at `zr` up to
+# its walls' top z1, in `pack`, each `colour` as it faces (in, toward the
+# roof).
+fn parapet(p, zr, z1, pack, colour) {
+  edges(p, fn (_k, ax, ay, bx, by, nx, ny, _len) {
+    pack.room(4)
+    pack.quad(
+      bx,
+      by,
+      zr,
+      ax,
+      ay,
+      zr,
+      ax,
+      ay,
+      z1,
+      bx,
+      by,
+      z1,
+      colour(-nx, -ny, 0.0),
+    )
+  })
+}
+
+let TANK_RGB = pal.rgb(ROOF_ART.tank.colour)
+let STAND_RGB = pal.rgb(ROOF_ART.tank.stand_colour)
+
+# What stands on building `b`'s roof at `zr`, in `pack()` (made when the
+# first thing does): its stair and lift bulkheads in its walls' far colour
+# `far` tinted `t`, and, on an old middle-rise building, perhaps a water tank
+# on its stand. How many, how large and where come from its hash: the same
+# building always wears the same.
+fn rooftop(b, zr, far, light, pack, t) {
+  let (bk, tk) = (ROOF_ART.bulkhead, ROOF_ART.tank)
+  let floors = facade.floors_of(b)
+  # too low for either
+  return if floors < Math.min(bk.floors, tk.floors[0])
+  let p = b.pts
+  let way = way_of(p)
+  let (ux, uy) = (Math.cos(way), Math.sin(way))
+  let (_mu, _mv, area, u0, u1, v0, v1) = spans(p, 0.0, 0.0, ux, uy)
+  let margin = ROOF_ART.margin_m
+  # one number after another from its hash, each 0 to 1
+  let hash = facade.hash_of(b)
+  mut drawn = 0
+  let next = || {
+    drawn += 1
+    counter.uniform(hash, drawn)
+  }
+  let within = |(lo, hi)| lo + (hi - lo) * next()
+  # what stands there already: (u, v, half length, half width) each
+  let taken = []
+  let clear = |u, v, hu, hv| !taken.any(|(
+    tu,
+    tv,
+    th,
+    tw,
+  )| Math.abs(u - tu) < hu + th + margin && Math.abs(v - tv) < hv + tw + margin)
+  # The middle of a footprint `hu` by `hv` (half its length along the way
+  # and its width) on the roof, the margin round it on the roof too and clear
+  # of what stands there already, or nil after a few tries.
+  let place = |hu, hv| {
+    let (eu, ev) = (hu + margin, hv + margin)
+    let (su, sv) = (u1 - u0 - 2.0 * eu, v1 - v0 - 2.0 * ev)
+    return nil if su <= 0.0 || sv <= 0.0
+    for _ in 0..4 {
+      let (u, v) = (u0 + eu + su * next(), v0 + ev + sv * next())
+      if clear(u, v, hu, hv) && on_roof(p, ux, uy, u, v, eu, ev) {
+        taken.push((u, v, hu, hv))
+        return (u * ux - v * uy, u * uy + v * ux)
+      }
+    }
+    nil
+  }
+  if floors >= bk.floors && area >= bk.area {
+    let high = floors >= bk.lift_floors ? bk.lift_high : bk.high
+    let colour = lit(light, far, t)
+    for _ in 0..1 + bk.more.filter(|a| area >= a).size() {
+      let (hu, hv) = (within(bk.half_length), within(bk.half_width))
+      let at = place(hu, hv)
+      continue if at == nil
+      let (cx, cy) = at
+      lump(pack(), cx, cy, ux, uy, hu, hv, zr, zr + high, colour)
+    }
+  }
+  return unless b.year >= tk.years[0] && b.year <= tk.years[1]
+  return unless floors >= tk.floors[0] && floors <= tk.floors[1]
+  return if next() >= tk.share
+  let (r, high) = (within(tk.radius), within(tk.high))
+  let at = place(r, r)
+  return if at == nil
+  let (cx, cy) = at
+  let z = zr + tk.stand
+  # the stand inside the tub, its corners too
+  let leg = r * 0.65
+  lump(pack(), cx, cy, ux, uy, leg, leg, zr, z, lit(light, STAND_RGB, t))
+  tank(
+    pack(),
+    cx,
+    cy,
+    r,
+    z,
+    z + high,
+    tk.cone,
+    tk.sides,
+    lit(light, TANK_RGB, t),
+  )
+}
+
+# Whether the rectangle about (u, v) along (ux, uy), `eu` and `ev` its half
+# length and half width, is on the roof of ring `p` whole: its middle inside
+# the ring and no edge of the ring meeting it (a notch or a courtyard between
+# its corners).
+fn on_roof(p, ux, uy, u, v, eu, ev) {
+  return false unless poly.inside_ring(p, u * ux - v * uy, u * uy + v * ux)
+  let n = p.size() / 2
+  # each corner of the ring about the rectangle's middle, along and across
+  let at = |i| {
+    let (x, y) = (p[2 * i], p[2 * i + 1])
+    (x * ux + y * uy - u, y * ux - x * uy - v)
+  }
+  mut (au, av) = at(n - 1)
+  for i in 0..n {
+    let (bu, bv) = at(i)
+    return false if poly.part_in(au, av, bu, bv, -eu, -ev, eu, ev) != nil
+    au = bu
+    av = bv
+  }
+  true
+}
+
+# A water tank: a tub of `sides` staves of radius r about (cx, cy) from z0 to
+# z1, closed underneath, under a cone `cone` high, each face `colour(nx, ny,
+# nz)` as it faces.
+fn tank(pack, cx, cy, r, z0, z1, cone, sides, colour) {
+  # its corners round, the first again at the end
+  let ring = range(sides + 1).map(|i| {
+    let a = 2.0 * Math.pi * i / sides
+    (cx + r * Math.cos(a), cy + r * Math.sin(a))
+  }).collect()
+  # its bottom, facing down
+  let under = colour(0.0, 0.0, -1.0)
+  pack.room(sides + 1)
+  let mid = pack.vert(cx, cy, z0, 0.0, 0.0, under)
+  for i in 0..sides {
+    let (x, y) = ring[i]
+    pack.vert(x, y, z0, 0.0, 0.0, under)
+  }
+  for i in 0..sides {
+    pack.tri(mid, mid + 1 + (i + 1) % sides, mid + 1 + i)
+  }
+  # the cone's faces lean back by its slope
+  let n = Math.sqrt(r * r + cone * cone)
+  for i in 0..sides {
+    let ((x0, y0), (x1, y1)) = (ring[i], ring[i + 1])
+    let m = 2.0 * Math.pi * (i + 0.5) / sides
+    let (nx, ny) = (Math.cos(m), Math.sin(m))
+    pack.room(7)
+    # counter-clockwise round its middle, as an outline's walls
+    pack.quad(
+      x0,
+      y0,
+      z0,
+      x1,
+      y1,
+      z0,
+      x1,
+      y1,
+      z1,
+      x0,
+      y0,
+      z1,
+      colour(nx, ny, 0.0),
+    )
+    let c = colour(nx * cone / n, ny * cone / n, r / n)
+    let a = pack.vert(x0, y0, z1, 0.0, 0.0, c)
+    pack.vert(x1, y1, z1, 0.0, 0.0, c)
+    pack.vert(cx, cy, z1 + cone, 0.0, 0.0, c)
+    pack.tri(a, a + 1, a + 2)
+  }
+}
+
+# A box: on the plan a rectangle centred at (cx, cy), 2 hu along (ux, uy) and
+# 2 hv across it, from z0 to z1, its four walls and its top each
+# `colour(nx, ny, nz)` as it faces.
+fn lump(pack, cx, cy, ux, uy, hu, hv, z0, z1, colour) {
+  # the corners counter-clockwise, from behind and to the right of the middle
+  let (ax, ay, bx, by) = (ux * hu, uy * hu, -uy * hv, ux * hv)
+  let c = [
+    (cx - ax - bx, cy - ay - by),
+    (cx + ax - bx, cy + ay - by),
+    (cx + ax + bx, cy + ay + by),
+    (cx - ax + bx, cy - ay + by),
+  ]
+  # each wall's outward normal: a counter-clockwise ring's edge turned right
+  let normals = [(uy, -ux), (ux, uy), (-uy, ux), (-ux, -uy)]
+  pack.room(20)
+  for w in 0..4 {
+    let ((x0, y0), (x1, y1)) = (c[w], c[(w + 1) % 4])
+    let (nx, ny) = normals[w]
+    pack.quad(
+      x0,
+      y0,
+      z0,
+      x1,
+      y1,
+      z0,
+      x1,
+      y1,
+      z1,
+      x0,
+      y0,
+      z1,
+      colour(nx, ny, 0.0),
+    )
+  }
+  let ((x0, y0), (x1, y1), (x2, y2), (x3, y3)) = (c[0], c[1], c[2], c[3])
+  pack.quad(
+    x0,
+    y0,
+    z1,
+    x1,
+    y1,
+    z1,
+    x2,
+    y2,
+    z1,
+    x3,
+    y3,
+    z1,
+    colour(0.0, 0.0, 1.0),
+  )
+}
+
+# Building `b`'s walls as `shell` raises them, and the dots of its lit
+# windows afar stand on them (render/window_dots.cul): {style, up
+# (facade.raised's), gabled (a house's gable, or nil), z0, z1 (its walls'
+# foot and top, metres over the sea), contact (where their shading starts:
+# BELOW_M under its ground, over its plinth), slab (a canopy: its roof's slab
+# alone, no walls, and none of the rest but its style and up)}; nil for an
+# outline of fewer than three points.
+fn walls_of(b) {
+  return nil if b.pts.size() < 6
+  let style = facade.style_of(b)
+  # off the ground (facade.raised): a canopy is its roof's slab alone, a
+  # skybridge its walls from its underside up
+  let up = facade.raised(b)
+  return {style, up, slab: true} if up != nil && up.slab
+  let gabled = style == 'house' && up == nil ? gable(b.pts) : nil
+  # a house's eaves stand its roof's rise under its height
+  let eaves = gabled == nil
+    ? facade.floors_of(b)
+    : Math.max(
+      1,
+      to_long(Math.round((facade.height_of(b) - gabled.rise) / facade.TILE_M)),
+    )
+  {
+    style,
+    up,
+    gabled,
+    z0: foot(b, up),
+    z1: b.ground + eaves * facade.TILE_M,
+    contact: up == nil ? b.ground - BELOW_M : b.ground + up.under,
+    slab: false,
+  }
+}
+
+# Where building `b`'s walls start, metres over the sea, its outline's and its
+# box's afar alike: footings.REACH_M (its plinth and BELOW_M) under its
+# ground, or, off the ground (facade.raised's `up`), at its underside.
+# Buildings `bs` but those numbered in the Set `skip` (the footprints the
+# landmarks stand in place of)
+fn shown(bs, skip) {
+  skip.empty() ? bs : bs.filter(|b| !skip.contains(b.bin))
+}
+
+fn foot(b, up) {
+  up == nil ? b.ground - footings.REACH_M : b.ground + up.under
+}
+
+# Each edge of the counter-clockwise ring `p` to `f(k, ax, ay, bx, by, nx, ny,
+# len)`: from corner k (ax, ay) to the next (bx, by), its outward normal (nx,
+# ny) (the edge turned right) and its length. Only a repeated point has none:
+# a short edge (a cut corner) skipped would leave a slit the hollow inside
+# shows through.
+fn edges(p, f) {
+  let n = p.size() / 2
+  for k in 0..n {
+    let (ax, ay) = (p[2 * k], p[2 * k + 1])
+    let k2 = k + 1 == n ? 0 : k + 1
+    let (bx, by) = (p[2 * k2], p[2 * k2 + 1])
+    let (dx, dy) = (bx - ax, by - ay)
+    let len = Math.sqrt(dx * dx + dy * dy)
+    continue if len < 0.001
+    f(k, ax, ay, bx, by, dy / len, -dx / len, len)
+  }
+}
+
+# A canopy, building `b` (facade.raised): the slab of its roof from `under`
+# metres over its ground up to its roof, no walls under it, in the roof's far
+# colour tinted `t` (its own, facade.tint) at every distance, in `pack` (the
+# colours alone), each face lit as it faces, its top shaded as a city roof is.
+fn slab(b, under, light, pack, t) {
+  let colour = lit(light, facade.far_roof(), t)
+  let p = b.pts
+  let (z0, z1) = (b.ground + under, b.ground + facade.roof_of(b))
+  edges(p, fn (_k, ax, ay, bx, by, nx, ny, _len) {
+    let c = colour(nx, ny, 0.0)
+    wall(pack, ax, ay, bx, by, z0, z1, 1.0, (c, c, c), (0.0, 0.0))
+  })
+  roof(pack, p, z1, colour(0.0, 0.0, 1.0), shaded: true)
+  roof(pack, p, z0, colour(0.0, 0.0, -1.0), down: true)
+}
+
+# --- boxes ----------------------------------------------------------------------
+
+# The box that stands for a group of buildings: on the plan a rectangle
+# centred at (cx, cy), its length 2 hu along the way (ux, uy) and its width
+# 2 hv across it, from z0 to z1; its four walls in the colours of the style
+# `style` tinted `t` (the tallest building's, less the share of their light
+# that is their own: Light's own), each shaded by the way it faces,
+# its top `roof` (the mean of the group's roofs from afar, `far_top`, by
+# their area). A `flat` box has one colour a face: boxes of 200 m are smaller
+# than a pixel from afar, and faces that are would trade places from frame to
+# frame.
+fn box(pack, cx, cy, ux, uy, hu, hv, z0, z1, style, t, roof, light, flat) {
+  let far = facade.far_wall(style)
+  # its floors start a plinth over its foot, as the dots on it reckon them
+  # (render/window_dots.cul). The dots stand on the finest boxes made ahead;
+  # a coarser box (a `flat` one) goes by its own height, so a tall building
+  # among low ones there has its dots and its group's colour carries their
+  # light too, and a low one among tall ones neither: a share of a pixel's
+  # light, far off.
+  let dots = lamps.dots_on(z0 + footings.PLINTH_M, z1)
+  let own_t = facade.lifted(t, light.own(style))
+  let top = facade.scaled(
+    light.face(style, far, light.shade(0.0, 0.0, 1.0), false, dots:),
+    facade.FLAT_BOX_K,
+  )
+  lump(pack, cx, cy, ux, uy, hu, hv, z0, z1, |nx, ny, nz| {
+    return roof if nz > 0.0
+    let base = flat
+      ? top
+      : light.face(style, far, light.shade(nx, ny, 0.0), false, dots:)
+    facade.mul(base, own_t)
+  })
+}
+
+# A building stands as a box of its own, along its own edges, when its roof
+# is higher than this over its ground, metres, or its footprint larger than
+# SINGLE_AREA_M2: a tower or a warehouse is a box to itself, as a block's box
+# would bury the tower in the block's low houses or spread the warehouse's
+# bulk over them.
+let SINGLE_HIGH_M = 60.0
+let SINGLE_AREA_M2 = 5000.0
+# The least ground a box stands for (`stand`): a piece of an outline that
+# covers less (`pieces`), a sliver its cut leaves at an edge, has no box
+let LEAST_M2 = 1.0
+
+# The way building outline `p`'s edges run, radians from 0 to a quarter turn,
+# in the steps a block's is in (world/data.cul's way_steps)
+fn way_of(p) {
+  let (c, s) = poly.edge_sums(p)
+  to_float(data.way_steps(c, s)) * data.WAY_STEP
+}
+
+# Outline `p`'s vertices' mean, from (gx, gy), and its area (the shoelace,
+# each edge from the previous vertex), in one pass: (mx, my, area).
+fn outline(p, gx, gy) {
+  let n = p.size() / 2
+  mut (sx, sy, a2) = (0.0, 0.0, 0.0)
+  mut (qx, qy) = (p[2 * n - 2] - gx, p[2 * n - 1] - gy)
+  for v in 0..n {
+    let (x, y) = (p[2 * v] - gx, p[2 * v + 1] - gy)
+    sx += x
+    sy += y
+    a2 += qx * y - x * qy
+    qx = x
+    qy = y
+  }
+  (sx / n, sy / n, Math.abs(a2) / 2.0)
+}
+
+# `outline` along the way (ux, uy) (Groups' places), with the bounds of the
+# vertices along it and across it, in one pass: (mu, mv, area, u0, u1, v0,
+# v1).
+fn spans(p, gx, gy, ux, uy) {
+  let n = p.size() / 2
+  mut (su, sv, a2) = (0.0, 0.0, 0.0)
+  mut (u0, u1, v0, v1) = (Math.inf, -Math.inf, Math.inf, -Math.inf)
+  mut (qx, qy) = (p[2 * n - 2] - gx, p[2 * n - 1] - gy)
+  for i in 0..n {
+    let (x, y) = (p[2 * i] - gx, p[2 * i + 1] - gy)
+    let (u, v) = (x * ux + y * uy, y * ux - x * uy)
+    su += u
+    sv += v
+    u0 = Math.min(u0, u)
+    u1 = Math.max(u1, u)
+    v0 = Math.min(v0, v)
+    v1 = Math.max(v1, v)
+    a2 += qx * y - x * qy
+    qx = x
+    qy = y
+  }
+  (su / n, sv / n, Math.abs(a2) / 2.0, u0, u1, v0, v1)
+}
+
+# A block's pieces' keys of Groups are its number times PIECES and up (a
+# block's span, under 3 km each way, has some 900 pieces at most), a cell's
+# -1 and down: numbers, as a key is looked up a building.
+let PIECES = 65536
+
+# The sums a set's boxes are made of, a group of buildings each (a cell of
+# the grid, a piece of a block, a building alone), as arrays of numbers by the
+# group's index: a building is added as it is read and kept no longer, as a
+# tile has up to 15,000. A group has a way (ux, uy), and its places are along
+# it (u = x ux + y uy) and across it (v = y ux - x uy), x and y from the
+# tile's south-west corner.
+class Groups {
+  # `lights`: how many lights a roof's colour is summed under (`add`'s tops)
+  new(@lights = 1) {
+    # a group's index by its key
+    @index = {}
+    # each group's way, the bounds it keeps inside, its footprints' area and
+    # their middle and roofs summed by it, its highest roof and that
+    # building, its lowest foot, and its roofs' colours summed by their area
+    # (3 a light, the lights in turn)
+    @ux = []
+    @uy = []
+    @u0 = []
+    @u1 = []
+    @v0 = []
+    @v1 = []
+    @area = []
+    @su = []
+    @sv = []
+    @sz = []
+    @high = []
+    @tallest = []
+    @low = []
+    @rgb = []
+  }
+
+  get size() {
+    @ux.size()
+  }
+
+  # The group `key` along (ux, uy), made if new: its index. A group of no key
+  # (a building alone) is always new. A group whose bounds are `fixed`
+  # ((u0, u1, v0, v1), a cell's) keeps inside them; the others keep inside
+  # their buildings' corners (`spread`).
+  group(key, ux, uy, fixed = nil) {
+    let found = key == nil ? nil : @index.get(key, nil)
+    return found if found != nil
+    let g = @ux.size()
+    @index[key] = g if key != nil
+    @ux.push(ux)
+    @uy.push(uy)
+    let (u0, u1, v0, v1) = fixed ?? (Math.inf, -Math.inf, Math.inf, -Math.inf)
+    @u0.push(u0)
+    @u1.push(u1)
+    @v0.push(v0)
+    @v1.push(v1)
+    for a in [@area, @su, @sv, @sz] {
+      a.push(0.0)
+    }
+    for _ in 0..3 * @lights {
+      @rgb.push(0.0)
+    }
+    @high.push(-Math.inf)
+    @tallest.push(nil)
+    @low.push(Math.inf)
+    g
+  }
+
+  # group g's way
+  axis(g) {
+    (@ux[g], @uy[g])
+  }
+
+  # Widen group g's bounds to (u0, u1, v0, v1).
+  spread(g, u0, u1, v0, v1) {
+    @u0[g] = Math.min(@u0[g], u0)
+    @u1[g] = Math.max(@u1[g], u1)
+    @v0[g] = Math.min(@v0[g], v0)
+    @v1[g] = Math.max(@v1[g], v1)
+  }
+
+  # Building `b` in group g: the middle of its outline (u, v), its area, its
+  # roof's and its foot's heights and its roof's colour from afar under each
+  # light (`tops`: `far_top`'s, the lights in turn).
+  add(g, b, u, v, area, roof, low, tops) {
+    @area[g] += area
+    @su[g] += area * u
+    @sv[g] += area * v
+    @sz[g] += area * roof
+    mut at = 3 * @lights * g
+    for (r, gr, bl) in tops {
+      @rgb[at] += area * r
+      @rgb[at + 1] += area * gr
+      @rgb[at + 2] += area * bl
+      at += 3
+    }
+    if roof > @high[g] {
+      @high[g] = roof
+      @tallest[g] = (b, tops)
+    }
+    @low[g] = Math.min(@low[g], low)
+  }
+
+  # What group g's box stands for: {u0, u1, v0, v1 (its bounds), area (the
+  # ground its buildings cover), u, v (their middle; the bounds' when they
+  # cover none), mean (their roofs' height by their area; the highest when
+  # they cover none), low (the lowest foot), tallest (the building with the
+  # highest roof), tops (their roofs' colour by their area, under each
+  # light)}.
+  sum(g) {
+    let area = @area[g]
+    let some = area > 0.0
+    let ch = |i| to_long(Math.round(@rgb[i] / area))
+    let (tallest, its_tops) = @tallest[g]
+    let at = 3 * @lights * g
+    {
+      u0: @u0[g],
+      u1: @u1[g],
+      v0: @v0[g],
+      v1: @v1[g],
+      area,
+      u: some ? @su[g] / area : (@u0[g] + @u1[g]) / 2.0,
+      v: some ? @sv[g] / area : (@v0[g] + @v1[g]) / 2.0,
+      mean: some ? @sz[g] / area : @high[g],
+      low: @low[g],
+      tallest,
+      tops: some
+        ? iota(@lights).map(|l| (
+          ch(at + 3 * l),
+          ch(at + 3 * l + 1),
+          ch(at + 3 * l + 2),
+        ))
+        : its_tops,
+    }
+  }
+}
+
+# The pieces of a block along its frame f (world/data.cul's tile_blocks):
+# its span cut into equal parts no longer than `cell` along its way and across
+# it, (nu, nv, du, dv): how many each way and how long each is. A block within
+# `cell` is one piece.
+fn piece_grid(f, cell) {
+  let (lu, lv) = (Math.max(f.u1 - f.u0, 1.0), Math.max(f.v1 - f.v0, 1.0))
+  # a block a cell long is one piece
+  let nu = Math.max(1, Math.ceil(lu / cell - 1.0e-9))
+  let nv = Math.max(1, Math.ceil(lv / cell - 1.0e-9))
+  throw "a block of {lu} x {lv} m has {nu * nv} pieces, PIECES {PIECES}" if nu *
+    nv >=
+    PIECES
+  (nu, nv, lu / nu, lv / nv)
+}
+
+# Building outline `p` along the way (ux, uy) from (gx, gy), as `spans` gives
+# it, in the pieces of its own span (piece_grid's, at most `cell` each way):
+# each piece's `spans` (in the same places), those the outline covers
+# LEAST_M2 of at least (a cut along a turned edge leaves a sliver). So a
+# building longer than a cell stands afar as boxes of at most a cell along it,
+# as long as it is and only where it stands, as a block does. An outline
+# within a cell is one piece, its own `spans`.
+fn pieces(p, gx, gy, ux, uy, cell) {
+  let whole = spans(p, gx, gy, ux, uy)
+  let (_, _, _, u0, u1, v0, v1) = whole
+  return [whole] if u1 - u0 <= cell && v1 - v0 <= cell
+  # the outline in its places along the way
+  let ring = []
+  for i in 0..p.size() / 2 {
+    let (x, y) = (p[2 * i] - gx, p[2 * i + 1] - gy)
+    ring.push(x * ux + y * uy)
+    ring.push(y * ux - x * uy)
+  }
+  let (nu, nv, du, dv) = piece_grid({u0, u1, v0, v1}, cell)
+  let out = []
+  for i in 0..nu {
+    let slab = poly.clip_slab(ring, 0, u0 + i * du, u0 + (i + 1) * du)
+    continue if slab.empty()
+    for j in 0..nv {
+      let q = poly.clip_slab(slab, 1, v0 + j * dv, v0 + (j + 1) * dv)
+      continue if q.size() < 6
+      # (u, v) are already the places along the way
+      let s = spans(q, 0.0, 0.0, 1.0, 0.0)
+      out.push(s) if s[2] >= LEAST_M2
+    }
+  }
+  out.empty() ? [whole] : out
+}
+
+# The roofs from afar under `light`, lit from above, before a building's
+# tint: a house's shingles, the flat roof and each plain roof by its style
+# (`far_top` tints them).
+fn far_tops(light) {
+  let up = light.shade(0.0, 0.0, 1.0)
+  {
+    house: light.face('shingle', facade.far_wall('shingle'), up, false),
+    flat: light.face('roof', facade.far_roof(), up, false),
+    plain: facade
+      .STYLES
+      .filter(|s| facade.plain_roof(s) != nil)
+      .map(|s| (s, light.face('roof', facade.plain_roof(s), up, false)))
+      .to_object(),
+  }
+}
+
+# The colours building `b`'s roof shows from afar under each light: its
+# kind of each of `tops` (`far_tops`, a light's each) in its tint, its style
+# and tint worked out once; a flat city roof in its shading (facade.
+# roof_shade) at the middle of its box, near the mean its outline wears, as
+# the shading changes little over a roof.
+fn far_top(b, tops, amount) {
+  let style = facade.style_of(b)
+  if style == 'house' {
+    let t = facade.tint(b, 'shingle', amount)
+    return tops.map(|top| facade.mul(top.house, t))
+  }
+  let t = facade.tint(b, style, amount)
+  return tops.map(|top| facade.mul(
+    top.plain[style],
+    t,
+  )) if facade.plain_roof(style) != nil
+  let (x0, x1, y0, y1) = poly.extent(b.pts)
+  let k = facade.roof_shade((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+  tops.map(|top| facade.scaled(facade.mul(top.flat, t), k))
+}
+
+# --- a tile's set of detail --------------------------------------------------------
+
+# The sets of detail, finest first, with what each reaches in metres of
+# distance from the eye to the tile and what it is: `textured`
+# (a facade tile on each wall, else colours alone), `cell` (boxes at most that
+# many metres a side, else the real outline), `blocks` (a box a block, cut to
+# `cell`; else a box a cell of a grid of `cell`: past 12 km a street is about
+# a pixel, and a box a block would be twice the boxes of the grid), `flat`
+# (one colour a box face), `fade_into` and `fade_from` (the tier it gives way
+# to across a band from that distance to FADE_TO, where its outlines are drawn
+# to; one tier has them, FADING, and it reaches profile.AHEAD_M past FADE_TO,
+# where its outlines are made and not shown: shows_outlines), `none` (nothing:
+# past the farthest a pixel can be, render/lens.cul's REACH, no building is
+# drawn, so none is made or held, and what is held follows the distance the
+# eye sees, not the size of the area).
+# The distances are seen distances (render/detail.cul: as the tiles are seen
+# unzoomed; zoomed in, those in view reach farther), the machine's
+# (`distances` of render/profile.cul's row; on the Mac and the PC 1.5, 7.25
+# and 12 km, the band from 6 to 7 km, the last boxes as far as a pixel can
+# be), and none reaches past the far plane (`most`) however far zoomed.
+let BLOCK_CELL = 100.0
+let GRID_CELL = 200.0
+
+# How far a box `cell` metres a side is off from the outlines it holds, at
+# most: half its diagonal (a building in its corner drawn at its middle)
+fn off_by(cell) {
+  cell * Math.sqrt(2.0) / 2.0
+}
+
+# The focal length of the standard screen's frame unzoomed, in its pixels:
+# what the sets' pixels are counted in, so a finer screen draws them as far
+# (render/art/profiles.toml)
+let STANDARD_FOCAL = lens.focal(to_float(lens.OPEN_H))
+
+# How far from the eye, metres as seen unzoomed, a set whose coarser
+# neighbour is off by `error` metres gives way to it in row `row`'s
+# `key` pixels (render/art/profiles.toml; `none` when the row leaves it out),
+# to the metre: a set the table means to end where a level of the ground afar
+# does (render/ground.cul's FAR_UNTIL) ends there, with no sliver of a set
+# between them
+fn reach_of(row, key, error, none) {
+  row.has(key) ? to_float(Math.round(error * STANDARD_FOCAL / row[key])) : none
+}
+
+# The buildings' sets in row `row` (render/profile.cul's), metres from the
+# eye as seen unzoomed: {facades, outlines, fade_from, blocks, boxes},
+# each where the next coarser is off by its pixels: the facades' tile left
+# for the outlines' colours, the outlines for the boxes of a block, those
+# for the boxes of the grid, and those for nothing (off by as much). Stops
+# unless they can be drawn: each set reaches past the one before it, the
+# outlines are made ahead short of the grid's boxes, and the band of the fade
+# lies inside the outlines' reach and past the farthest a tile of facades
+# reaches: a tile is chosen by its nearest point, so its facades reach a
+# tile's diagonal past their distance, and a tile of facades in the band
+# would want the boxes under it (FADES).
+fn distances(row) {
+  let facades = reach_of(row, 'facades_px', facade.TILE_M, 0.0)
+  let outlines = reach_of(row, 'outlines_px', off_by(BLOCK_CELL), nil)
+  let blocks = reach_of(row, 'blocks_px', off_by(GRID_CELL), nil)
+  let boxes = reach_of(row, 'boxes_px', off_by(GRID_CELL), Math.inf)
+  let name = row.name
+  let rising = [facades, outlines, blocks, boxes]
+  for k in 1..rising.size() {
+    throw "profile {name}: its buildings' distances do not rise ({rising})" if rising[k] <=
+      rising[k - 1]
+  }
+  # (the outlines are made ahead_m past where they are drawn to: a tile there
+  # is still a tile of boxes to the eye, short of the boxes of the grid)
+  throw "profile {name}: ahead_m {row.ahead_m} past the outlines' {outlines:.0f} m reaches the blocks' {blocks:.0f} m" unless outlines +
+    row.ahead_m <
+    blocks
+  throw "profile {name}: fade_m {row.fade_m} is not within the outlines' {outlines - facades:.0f} m" unless row.fade_m <
+    outlines - facades
+  let fade_from = outlines - row.fade_m
+  let reach = facades + area.TILE * Math.sqrt(2.0)
+  throw "profile {name}: the band from {fade_from:.0f} m begins within the facades' reach, {reach:.0f} m" if facades >
+    0.0 &&
+    fade_from < reach
+  {facades, outlines, fade_from, blocks, boxes}
+}
+let DISTANCES = distances(profile.ROW)
+
+let TIERS = [
+  {name: 'near', until: DISTANCES.facades, textured: true},
+  {
+    name: 'far',
+    until: DISTANCES.outlines + profile.AHEAD_M,
+    textured: false,
+    fade_into: 2,
+    fade_from: DISTANCES.fade_from,
+  },
+  {
+    name: 'boxes100',
+    until: DISTANCES.blocks,
+    textured: false,
+    cell: BLOCK_CELL,
+    blocks: true,
+    flat: false,
+  },
+  {
+    name: 'boxes200',
+    until: Math.min(DISTANCES.boxes, lens.REACH),
+    textured: false,
+    cell: GRID_CELL,
+    flat: true,
+  },
+  {name: 'none', until: Math.inf, textured: false, none: true},
+]
+
+# Whether tier `t` (an index of TIERS) is made as the real outlines, not as
+# boxes nor as nothing: what the screen counts as behind and the route as a
+# hole when it is shown as something else.
+fn outlines(t) {
+  !TIERS[t].has('cell') && !TIERS[t].has('none')
+}
+
+# The tier that gives way to another across a band (the far outlines, to the
+# boxes), and the band, metres from the eye, to where the outlines are drawn:
+# the fading tier reaches profile.AHEAD_M past it, its outlines made and not
+# drawn there (`band_state`: off past the band, the boxes under them plain).
+# A tile chose its set by its nearest point, so a tile's outlines reached up
+# to a tile's diagonal past the threshold: the band lies past where they
+# reached at the least, so the outlines show as far as they did. It starts
+# past the farthest a tile of the tier before (the facades) reaches, so no
+# tile of those needs boxes (tests/render/test_city.cul).
+let FADING = TIERS.iter().position(|t| t.has('fade_into'))
+let FADE_FROM = TIERS[FADING].fade_from
+let FADE_TO = DISTANCES.outlines
+# How much nearer the boxes come in than the outlines go. A box stands in
+# front of the outlines it holds, by as much as a ray runs through it (at
+# most a cell's diagonal at the shallow angles the band is seen at: every box
+# is held to the cell, a building's of its own too): a pair keeping each pixel once at one distance would drop a box's
+# face and the outline behind it both. Led by that much, a pixel keeps at
+# least one of them, and where it keeps both the nearer shows.
+let FADE_LEAD = TIERS[TIERS[FADING].fade_into].cell * Math.sqrt(2.0)
+# The kinds of mesh that fade with distance, each with the distances it is
+# gone and whole at (Scene's distance_fade): the band's two tiers, the
+# outlines going across the band, the boxes coming FADE_LEAD nearer; and what
+# stands on a roof close up, its parapet nearer.
+let FADES = {
+  fade_out: (FADE_TO, FADE_FROM),
+  fade_in: (FADE_FROM - FADE_LEAD, FADE_TO - FADE_LEAD),
+  rooftop: rooftop_fade(ROOF_ART.fade, DISTANCES.facades),
+  parapet: rooftop_fade(ROOF_ART.parapet_fade, DISTANCES.facades),
+}
+# Where the band shows as many of its pixels as the outlines as the boxes,
+# metres from the eye: the share of the outlines' falling and the boxes'
+# rising straight in the distance across their fades (what is drawn on them
+# by a single distance changes there: render/window_lights.cul)
+fn fade_even() {
+  let (out_gone, out_whole) = FADES.fade_out
+  let (in_gone, in_whole) = FADES.fade_in
+  (out_gone * (in_whole - in_gone) + in_gone * (out_gone - out_whole)) /
+    (in_whole - in_gone + out_gone - out_whole)
+}
+let FADE_EVEN = fade_even()
+
+# The far outlines (PLOTTED) are made a plot at a time: a tile in PLOTS x
+# PLOTS squares, each plot's mesh about its own middle (`Job`), a node of its
+# own on screen. A tile chooses its set by its nearest point, so its outlines
+# reach a tile's diagonal past the band's far edge, where the dither keeps
+# none of them: plot by plot, what lies wholly past the band is not drawn
+# (`band_state`), and what is out of the frame is culled by a sphere a plot
+# wide, not a tile wide. With 4 a side the heaviest views draw 45 to 71% of
+# the far outlines' triangles they drew a tile at a time, and keep under the
+# 3.5 million that was their line then (queens-600 3.21 from 4.09; with 2
+# a side it stays at 3.58), at the frame rate they had, on a third more nodes
+# to three quarters more. The boxes under them stay a tile's one mesh:
+# a plot has a few hundred of their triangles, and a mesh of its own costs
+# the GL driver its buffers' pages whatever it holds: plot by plot,
+# brooklyn-1500 held 8 MB of those boxes in 762 meshes.
+let PLOTS = 4
+let PLOTTED = 'fade_out'
+
+# How a mesh of the band's kind `kind` (one of FADES') is drawn when its
+# points are from `near` to `far` metres from the eye: detail.band of its
+# fade. The outlines this side of the band and the boxes under them past it
+# are then in the material of colours alone; the outlines past the band and
+# the boxes this side of it not drawn at all. Most of what the city draws,
+# the outlines up to the band, is so kept out of the dithered material.
+fn band_state(kind, near, far) {
+  detail.band(FADES[kind], near, far)
+}
+
+# How a mesh of the band's kind `kind`, its points within `r` metres of a
+# point `d` metres from the eye, is drawn while the eye stays within `slack`
+# metres of where it is: band_state of the nearest and the farthest its
+# points can then be. The answer holds until the eye has moved that far, so
+# the meshes need not be judged every frame (render/buildings.cul).
+fn band_state_about(kind, d, r, slack) {
+  let reach = r + slack
+  band_state(kind, d - reach, d + reach)
+}
+
+# What tier `tier` (an index of TIERS) is made as: [(tier, plain)], each a
+# Job, `plain` the kind its meshes of colours alone go in: 'all', or for the
+# fading tier its outlines 'fade_out' and the boxes under them 'fade_in'.
+fn layers(tier) {
+  return [(tier, 'all')] if tier != FADING
+  [(tier, 'fade_out'), (TIERS[tier].fade_into, 'fade_in')]
+}
+
+# The sets as a tile chooses them on screen (render/buildings.cul): TIERS
+# cut where the patches the boxes may join change (render/patches.cul), at
+# the levels of the ground afar (render/ground.cul's FAR_UNTIL), so the
+# boxes go in the patches the terrain goes in. Each {set (an index of
+# TIERS), until, boxes (whether it is boxes or nothing, not the real
+# outlines), reach (the level of patch it joins; the real outlines stay a
+# tile each), most (the far plane, but the last's: none reaches past it however
+# far zoomed, render/detail.cul's pick)}.
+fn sets() {
+  detail.bands([TIERS.map(|t| t.until), ground.FAR_UNTIL]).map(|(until, at)| {
+    let set = at[0]
+    let boxes = !outlines(set)
+    let reach = boxes ? Math.min(at[1], patches.TOP) : 0
+    let most = until == Math.inf ? Math.inf : lens.REACH
+    {set, until, boxes, reach, most}
+  })
+}
+let SETS = sets()
+# the finest boxes: what a tile's real outlines are made as first where
+# nothing is on screen (render/buildings.cul), some five times quicker
+let BOXES = iota(SETS.size()).find(|t| SETS[t].boxes)
+
+# Whether a tile that wants set `s` (an index of SETS), its nearest point `d`
+# metres from the eye (render/detail.cul's distance), shows its real outlines
+# on screen: of a set of them, and nearer than the band's end. Past it, a
+# tile of the far set is made ahead (profile.AHEAD_M) and shows the boxes
+# under its outlines whatever is made, so it is not behind when it shows
+# boxes, and it is made with what is only made finer, after every stand-in
+# (render/patches.cul's `near`). As far as the tile's square at sea level
+# goes: a building standing past the square, or a high roof under a high
+# eye, comes nearer than that, and the band's last dither may keep a few of
+# its pixels.
+fn shows_outlines(s, d) {
+  !SETS[s].boxes && d < FADE_TO
+}
+
+# How wrong the screen is where the buildings are not as they want, metres
+# (render/patches.cul's `errors`), so what is made first is what is most
+# wrong for its distance. A stand-in, a box at most a cell a
+# side in place of the outlines it holds, is off by up to half the cell's
+# diagonal. A hole, its buildings missing, is weighed as twice that, a
+# choice: so a stand-in is made as it wants before a hole more than twice as
+# far is covered. A hole is made first as boxes, so after a start a tile's
+# real outlines by the eye show within a second of the thread's work, and
+# the area's holes are all covered in some 30 s of it.
+let STAND_IN_M = off_by(TIERS[SETS[BOXES].set].cell)
+let ERRORS = {hole: 2.0 * STAND_IN_M, rough: STAND_IN_M}
+# The same with the boxes made ahead (render/boxes.cul), where covering a
+# hole is drawing boxes that stand already, a small part of the work of the
+# outlines of a tile: every hole first, in the eye's view and then out of it
+# (render/patches.cul's order of an error without measure), and then the
+# stand-ins by their error over distance. The whole area is covered within
+# seconds of a start, and stays covered however fast the eye moves, where a
+# hole weighed against the stand-ins by the eye waits for as long as they
+# keep coming.
+let COVER_FIRST = {hole: Math.inf, rough: STAND_IN_M}
+
+# Buildings a Job looks at between two looks at the clock
+let CHUNK = 8
+# and the boxes made ahead it draws for one of them: a box drawn is a small
+# part of a building read and summed up
+let STOOD_A_BUILDING = 8
+
+# The boxes of the tile centred at (cx, cy) at tier `tier` (an index of TIERS,
+# one with a `cell`), summed up from its buildings a slice at a time: `add`
+# each slice, then `boxes()`. A box is {cx, cy, ux, uy, hu, hv, z0, z1, style,
+# tint, tops}: what `box` draws but the light, its walls the tallest
+# building's `style` and `tint`, and its roof's colour under each of `lights`
+# (`tops`, in their order). A Job sums under the light it draws in;
+# tools/boxes.cul under every light a flight can have, to make a tile's boxes
+# ahead once for them all (render/boxes.cul).
+class Sorting {
+  new(tier, @cx, @cy, @size, lights, @amount = 1.0) {
+    @spec = TIERS[tier]
+    @cells = to_long(Math.round(size / @spec.cell))
+    # the roofs from afar under each light (`far_tops`)
+    @tops = lights.map(far_tops)
+    # the buildings summed by their groups, as `add` reads them
+    @groups = Groups(lights.size())
+    # each cell's group, -1 before its first building
+    @in_cell = repeat(@cells * @cells, -1)
+  }
+
+  # Sum up the buildings `blds` by their groups (Groups). A building tall or
+  # large (SINGLE_HIGH_M, SINGLE_AREA_M2) is in groups of its own along its
+  # own way, one for each piece of at most a cell (`pieces`), in every tier. Another, in a tier of `blocks`, is in the piece of
+  # its block (world/data.cul's BuildingReader gives it `block` and the
+  # block's `frame`; `piece_grid`) its middle is in; in the others, and
+  # without a block (a test's), in the cell of the tier's grid it stands in.
+  add(blds) {
+    # places from the tile's south-west corner (Groups')
+    let (gx, gy) = (@cx - @size / 2.0, @cy - @size / 2.0)
+    let cell = @spec.cell
+    let by_blocks = @spec.has('blocks')
+    let gs = @groups
+    for b in blds {
+      let p = b.pts
+      continue if p.size() < 6
+      let rise = facade.floors_of(b) * facade.TILE_M
+      let (roof, low) = (b.ground + rise, foot(b, facade.raised(b)))
+      let top = far_top(b, @tops, @amount)
+      # the block's frame, in a tier of blocks
+      let f = by_blocks ? b.frame : nil
+      # the outline along the block's way, else along the grid
+      let along = f == nil ? nil : spans(p, gx, gy, f.ux, f.uy)
+      let (
+        mu,
+        mv,
+        area,
+      ) = along == nil ? outline(p, gx, gy) : (along[0], along[1], along[2])
+      if rise > SINGLE_HIGH_M || area > SINGLE_AREA_M2 {
+        # alone along its own way, a group of its own for each piece of at
+        # most a cell (`pieces`): a terminal or a shed longer than a cell
+        # keeps its length afar
+        let way = way_of(p)
+        let (ux, uy) = (Math.cos(way), Math.sin(way))
+        for (u, v, a, u0, u1, v0, v1) in pieces(p, gx, gy, ux, uy, cell) {
+          let g = gs.group(nil, ux, uy)
+          gs.spread(g, u0, u1, v0, v1)
+          gs.add(g, b, u, v, a, roof, low, top)
+        }
+        continue
+      }
+      if f == nil {
+        let i = Math.clamp(to_long(Math.floor(mu / cell)), 0, @cells - 1)
+        let j = Math.clamp(to_long(Math.floor(mv / cell)), 0, @cells - 1)
+        let c = j * @cells + i
+        if @in_cell[c] < 0 {
+          let (x0, y0) = (i * cell, j * cell)
+          let bounds = (x0, x0 + cell, y0, y0 + cell)
+          @in_cell[c] = gs.group(-1 - c, 1.0, 0.0, bounds)
+        }
+        gs.add(@in_cell[c], b, mu, mv, area, roof, low, top)
+        continue
+      }
+      let (nu, nv, du, dv) = piece_grid(f, cell)
+      let i = Math.clamp(to_long(Math.floor((mu - f.u0) / du)), 0, nu - 1)
+      let j = Math.clamp(to_long(Math.floor((mv - f.v0) / dv)), 0, nv - 1)
+      let g = gs.group(b.block * PIECES + j * nu + i, f.ux, f.uy)
+      let (_, _, _, u0, u1, v0, v1) = along
+      gs.spread(g, u0, u1, v0, v1)
+      gs.add(g, b, mu, mv, area, roof, low, top)
+    }
+  }
+
+  # The boxes of the buildings added, a group each, in the order the groups
+  # came.
+  boxes() {
+    let (gx, gy) = (@cx - @size / 2.0, @cy - @size / 2.0)
+    let gs = @groups
+    iota(gs.size).map(|g| self.stand(gs.sum(g), gs.axis(g), gx, gy, @spec.cell))
+  }
+
+  # The box of `s` (Groups' `sum`) along the way (ux, uy), its places from
+  # (gx, gy): inside the rectangle of its bounds, about the middle of its
+  # area, on as much ground as it covers, the rectangle's shape scaled down so
+  # the ground between shows round it, at most `cell` a side (FADE_LEAD);
+  # at the mean of its roofs, its walls the tallest building's.
+  stand(s, (ux, uy), gx, gy, cell) {
+    let (lu, lv) = (Math.max(s.u1 - s.u0, 0.01), Math.max(s.v1 - s.v0, 0.01))
+    let k = Math.sqrt(Math.clamp(s.area, LEAST_M2, lu * lv) / (lu * lv))
+    let (hu, hv) = (Math.min(lu * k, cell) / 2.0, Math.min(lv * k, cell) / 2.0)
+    let cu = Math.clamp(s.u, s.u0 + hu, Math.max(s.u1 - hu, s.u0 + hu))
+    let cv = Math.clamp(s.v, s.v0 + hv, Math.max(s.v1 - hv, s.v0 + hv))
+    let style = facade.style_of(s.tallest)
+    {
+      cx: gx + cu * ux - cv * uy,
+      cy: gy + cu * uy + cv * ux,
+      ux,
+      uy,
+      hu,
+      hv,
+      z0: s.low,
+      z1: s.mean,
+      style,
+      tint: facade.tint(s.tallest, style, @amount),
+      tops: s.tops,
+    }
+  }
+}
+
+# Boxes made ahead (Sorting's, each with the one roof colour of the light
+# they are drawn in as its `tops`), handed out a few at a time as render/listed.cul's Listed
+# hands out buildings: a Job of a tier of boxes given these draws them as
+# they are, and reads no building (render/boxes.cul).
+class Stood {
+  new(@boxes) {
+    @at = 0
+  }
+
+  get left() {
+    @boxes.size() - @at
+  }
+
+  read(n) {
+    let out = @boxes.slice(@at, Math.min(@at + n, @boxes.size()))
+    @at += out.size()
+    out
+  }
+}
+
+# Makes tier `tier` (an index of TIERS) of the tile centred at (cx, cy) from
+# its buildings, a slice at a time: `source` is a BuildingReader or a list,
+# or, for a tier of boxes, its boxes made ahead (Stood). `amount` scales the
+# tint (0 for none). The buildings numbered in the Set `skip` are left out at
+# every set: a landmark stands in their place (render/landmarks.cul). The
+# vertices are about `origin` (the tile's centre unless given), into the
+# packs `packs` (by kind; its own unless given): Jobs makes several tiles'
+# sets into one set this way. A set of colours alone goes in the pack `plain`
+# (`layers`); where that is the far outlines' (PLOTTED), in a pack a plot of
+# the tile (PLOTS), each about its plot's middle. `unit`: the metres of a
+# step of its packs' positions (`unit_of` its tile, unless Jobs gives the
+# patch's); a plot's pack is in steps of UNIT_M whatever the patch.
+class Job {
+  new(
+    @tier,
+    source,
+    @cx,
+    @cy,
+    @size,
+    @light,
+    @amount = 1.0,
+    *,
+    @skip = Set(),
+    @origin = nil,
+    packs = nil,
+    @plain = 'all',
+    unit = nil,
+  ) {
+    # the unit of its packs' positions: a tile's, unless the set it is a
+    # part of reaches farther (Jobs)
+    @unit = unit ?? unit_of(size / 2.0)
+    @spec = TIERS[tier]
+    # a tier of nothing reads no building, and is done at once
+    @source = @spec.has('none') ? listed.Listed([]) : listed.reader(source)
+    @textured = @spec.textured
+    # the packs by kind: a style or 'roof' with textures, else @plain; a
+    # plot's by a name of its own
+    @packs = packs ?? {}
+    # the far outlines: each plot's pack, by row and column from the tile's
+    # south-west corner, nil until something stands in it
+    @plots = !@textured && @plain == PLOTTED ? repeat(PLOTS * PLOTS, nil) : nil
+    # a tier of boxes sums its buildings up (Sorting) until the last is read,
+    # unless its boxes were made ahead
+    @stood = @source is Stood
+    @sorting = @spec.has('cell') && !@stood
+      ? Sorting(tier, cx, cy, size, [light], amount)
+      : nil
+  }
+
+  # the pack for the walls of `style`, for 'roof', for the colours alone
+  # (@plain) or for a roof's parapet or what stands on it (PARAPET,
+  # ROOFTOP) (the one pack of the sets without textures), its vertices
+  # carrying where they are on a tile when its kind wears one
+  pack(kind) {
+    let key = @textured ? kind : @plain
+    let (ox, oy) = @origin ?? (@cx, @cy)
+    @packs.has(key)
+      ? @packs[key]
+      : (@packs[key] = Pack(ox, oy, @textured && tiled(key), key, @unit))
+  }
+
+  # The far outlines' pack for what stands at world (x, y): the one of the
+  # plot of the tile (x, y) is in (the nearest, for a point past the tile's
+  # edge).
+  plain_at(x, y) {
+    let side = @size / PLOTS
+    let (x0, y0) = (@cx - @size / 2.0, @cy - @size / 2.0)
+    let ix = Math.clamp(to_long((x - x0) / side), 0, PLOTS - 1)
+    let iy = Math.clamp(to_long((y - y0) / side), 0, PLOTS - 1)
+    let at = iy * PLOTS + ix
+    if @plots[at] == nil {
+      let (px, py) = (x0 + (ix + 0.5) * side, y0 + (iy + 0.5) * side)
+      @plots[at] = Pack(px, py, false, @plain, UNIT_M)
+      @packs["{@plain} {px} {py}"] = @plots[at]
+    }
+    @plots[at]
+  }
+
+  # The far outlines' pack of the dotted walls of `style` (`dotted`): one
+  # the tile, not one a plot. They are a few high walls, few triangles to
+  # cull by the plot, and a mesh a plot and a style was some 2.3 times the
+  # nodes of the heaviest views and up to 130 MB of the GL driver's pages.
+  # About the tile's centre in steps of UNIT_M, as its plots are, so a
+  # tower's walls and its roof in its plot keep the same corners.
+  dots(style) {
+    let kind = dots_kind(@plain, style)
+    @packs.get_or_put(kind, || Pack(@cx, @cy, true, kind, UNIT_M))
+  }
+
+  get done() {
+    @source.left == 0 && @sorting == nil
+  }
+
+  # Make the next `count` buildings (boxes: sum them up by their groups, the
+  # boxes themselves coming with the last), or as much of the boxes made
+  # ahead (STOOD_A_BUILDING each).
+  step(count) {
+    let read = @source.read(@stood ? count * STOOD_A_BUILDING : count)
+    if @stood {
+      self.stand(read)
+    } else {
+      let blds = shown(read, @skip)
+      if @sorting != nil {
+        @sorting.add(blds)
+        if @source.left == 0 {
+          self.stand(@sorting.boxes())
+          @sorting = nil
+        }
+      } else if @plots == nil {
+        let walls = |style| self.pack(style)
+        let roofs = self.pack('roof')
+        for b in blds {
+          shell(
+            b,
+            @light,
+            walls,
+            roofs,
+            || self.pack(@plain),
+            @textured,
+            @amount,
+          )
+        }
+      } else {
+        # each in its plot's pack, by the first point of its outline
+        # (one of fewer than three points makes nothing: `shell`)
+        let dots = |w| dotted(w, @light) ? self.dots(w.style) : nil
+        for b in blds.filter(|b| b.pts.size() >= 6) {
+          let pack = self.plain_at(b.pts[0], b.pts[1])
+          shell(b, @light, |_| pack, pack, || pack, false, @amount, dots)
+        }
+      }
+    }
+    # packed as it goes: the end of a set is a join of the pieces
+    for kind in @packs.keys() {
+      @packs[kind].compact()
+    }
+  }
+
+  # Step until the clock reaches `until` (Time.monotonic seconds) or the set
+  # is made: a frame spends what it has and no more than a few buildings over.
+  run(until) {
+    while !self.done && Time.monotonic() < until {
+      self.step(CHUNK)
+    }
+  }
+
+  # Draw `boxes` (Sorting's, or made ahead), each roof in the first of its
+  # colours: the light's it is drawn in. (No box, no pack: a tile whose
+  # buildings a landmark all stands in place of makes no mesh.)
+  stand(boxes) {
+    return if boxes.empty()
+    let pack = self.pack(@plain)
+    for b in boxes {
+      box(
+        pack,
+        b.cx,
+        b.cy,
+        b.ux,
+        b.uy,
+        b.hu,
+        b.hv,
+        b.z0,
+        b.z1,
+        b.style,
+        b.tint,
+        b.tops[0],
+        @light,
+        @spec.flat,
+      )
+    }
+  }
+
+  # The finished meshes by kind (a style, 'roof', 'all', PARAPET or
+  # ROOFTOP close up; 'all', 'fade_out' or 'fade_in' for the far sets, and
+  # the far outlines' dotted walls, dots_kind's).
+  take() {
+    take_packs(@packs)
+  }
+
+  # the triangles made so far and the highest vertex
+  get triangles() {
+    @packs.values().collect().map(|p| p.triangles).sum()
+  }
+
+  get top() {
+    top_of(@packs)
+  }
+}
+
+# The sets of several tiles made one after another into one set of meshes
+# about (ox, oy), a patch's (render/patches.cul; the far outlines are about
+# their plots' middles whatever the patch: Job): `parts` are each {tier,
+# source, cx, cy, plain (optional, Job's)}, a tile's set as Job makes it.
+# Each tile's boxes are its own, as alone, so a patch shows what its tiles
+# would.
+class Jobs {
+  new(parts, ox, oy, size, light, amount = 1.0, *, skip = Set()) {
+    @packs = {}
+    # one unit for the set's packs, which its tiles share: by the farthest
+    # tile's far edge from the set's point
+    let far = parts.map(|p| Math.max(Math.abs(p.cx - ox), Math.abs(p.cy - oy)))
+    let unit = unit_of((far.empty() ? 0.0 : far.max()) + size / 2.0)
+    @jobs = parts.map(|p| Job(
+      p.tier,
+      p.source,
+      p.cx,
+      p.cy,
+      size,
+      light,
+      amount,
+      skip:,
+      origin: (ox, oy),
+      packs: @packs,
+      plain: p.get('plain', 'all'),
+      unit:,
+    ))
+    @at = 0
+  }
+
+  get done() {
+    @at == @jobs.size()
+  }
+
+  # Step until the clock reaches `until` or every tile's set is made.
+  run(until) {
+    while !self.done && Time.monotonic() < until {
+      let job = @jobs[@at]
+      job.run(until)
+      @at += 1 if job.done
+    }
+  }
+
+  # The finished meshes by kind, as Job's.
+  take() {
+    take_packs(@packs)
+  }
+
+  get top() {
+    top_of(@packs)
+  }
+}
+
+# The finished meshes of `packs` by their kind, a kind's packs one after
+# another as they were begun.
+fn take_packs(packs) {
+  let out = {}
+  for p in packs.values() {
+    out[p.kind] = out.get(p.kind, []) + p.take()
+  }
+  out
+}
+
+# the highest vertex of `packs`, 0 when there are none (a tile whose every
+# building a landmark stands in place of)
+fn top_of(packs) {
+  packs.empty() ? 0.0 : packs.values().collect().map(|p| p.top).max()
+}
+
+export {Job, Jobs, Pack, wall, dotted, dots_kind, kind_parts, Sorting, Stood, PARAPET, ROOFTOP, rooftop_fade, dressed, walls_of, edges, shown, distances, DISTANCES, STANDARD_FOCAL, off_by, TIERS, SETS, BOXES, ERRORS, COVER_FIRST, outlines, shows_outlines, FADING, FADE_FROM, FADE_TO, FADES, FADE_EVEN, PLOTS, PLOTTED, band_state, band_state_about, BELOW_M, MAX_VERTS, UNIT_M, unit_of, metres, layers, roof, spans, SINGLE_HIGH_M, SINGLE_AREA_M2}

@@ -1,0 +1,219 @@
+# The heights the game uses: terrain.bin with the water at its surface and the
+# airports flat. Written to world/data/heights.bin, the same layout as
+# terrain.bin (tools/lib/grids.cul). terrain.bin is this tool's input only:
+# everything else reads heights.bin (world/terrain.cul).
+#
+#   culebra --jit tools/heights.cul
+#
+# The terrain tiles cannot tell water from low land (0 to 2 m either way), so
+# the water polygons decide what is water. A node in the water whose surface
+# is flat (surfaces.bin, world/surfaces.cul: the sea, which the tide reaches
+# up the Hudson and into its coves, and the lakes the amphibian lands on) is
+# its surface, whatever else holds, and the land round it climbs from its
+# shore no steeper than world/surfaces.cul's BANK_SLOPE. Other water is a
+# river above the tide or a pond, and a node of it is the lowest the source
+# has within LEVEL_REACH_M in the same polygon: a node by the shore samples
+# the land beside it, the water beyond it does not, and a river comes down
+# its valley. Land is never below sea level (the source has channel depths
+# where a polygon is missing and marsh a metre under). An airport's ground is
+# flat where it is drawn flat on the terrain: every land node within MARGIN of
+# a runway's grid (the runway and the ground cut round it,
+# render/runways.cul) or of a taxiway or apron (pavement.bin,
+# render/pavement.cul) is the field's elevation (world/runways.cul), so the
+# terrain never comes up through them; past MARGIN the field eases into the
+# land round it over RAMP. Only the airports built (world/runways.cul BUILT)
+# are flat; the others stay as the terrain has them until they are built.
+# The sea and the lakes win over the flat ground: where a runway runs out
+# into the bay on a pier, the water beside it stays at its surface, and the
+# terrain meshes stand the pier's edge as a wall, at an airport whose shores
+# are piers and sea walls (world/airports.cul WALLED), or bring the land down
+# to it as a bank at the others (tools/mesh.cul). Other
+# water (a ditch, a culvert under a taxiway) is shaped by an airport as the
+# land is: the field's elevation on its flat ground, easing into its own
+# level over the ramp, since the airport is graded over it.
+
+import airports from '../world/airports.cul'
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import surfaces_mod from '../world/surfaces.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import clip from './lib/clip.cul'
+import grids_file from './lib/grids.cul'
+
+let terrain = data.terrain(data.load('terrain.bin'))
+
+# Metres round the flat surfaces that are flat too: a cell of the finest
+# terrain mesh (tools/mesh.cul's stride 1 samples every node of the
+# coarsest grid) across its diagonal, then a cell of the finest grid the
+# mesh nodes are read from. Every node of a finest mesh cell under a flat
+# surface then reads the field's elevation. The coarser meshes are drawn
+# only far off (render/ground.cul), where a step of the depth bias is
+# metres.
+let MARGIN = Math.sqrt(2.0) * (terrain[0].step + terrain.map(|g| g.step).min())
+# past MARGIN, the field's ground eases into the land round it over this many
+# metres, so the airport has no bank at its edge
+let RAMP = 150.0
+# a node of a river or a pond is the lowest source height this near it in its
+# polygon: farther than a shore node's sample reaches onto the land, nearer
+# than a river falls more than a metre or two
+let LEVEL_REACH_M = 300.0
+
+let water = data.load('water.bin')
+let surfaces = surfaces_mod.load()
+
+# --- water --------------------------------------------------------------------
+
+# The water polygons of each tile, each with its box [x0, x1, y0, y1, rings],
+# decoded when a node first asks.
+let tiles = repeat(area.NX * area.NY, nil)
+
+fn water_of(k) {
+  if tiles[k] == nil {
+    tiles[k] = data.polygons(water, k).map(fn (p) {
+      let boxes = p.rings.map(clip.extent)
+      [
+        boxes.map(|b| b[0]).min(),
+        boxes.map(|b| b[1]).max(),
+        boxes.map(|b| b[2]).min(),
+        boxes.map(|b| b[3]).max(),
+        p.rings,
+      ]
+    })
+  }
+  tiles[k]
+}
+
+# The water polygon (x, y) is in, as a number no other polygon has, or -1 on
+# land (and off the area).
+fn water_at(px, py) {
+  mut (x, y, k) = (px, py, area.tile_of(px, py))
+  if k == nil {
+    # a node on the north or east edge of a tile with no tile beyond belongs
+    # to that tile, and is tested a hair inside it: a polygon cut there has
+    # its edge on that line, which the even-odd test counts as outside
+    for (
+      qx,
+      qy,
+    ) in [(px - 0.001, py), (px, py - 0.001), (px - 0.001, py - 0.001)] {
+      k = area.tile_of(qx, qy)
+      if k != nil {
+        (x, y) = (qx, qy)
+        break
+      }
+    }
+    return -1 if k == nil
+  }
+  for i, w in water_of(k).enumerate() {
+    let inside = x >= w[0] &&
+      x <= w[1] &&
+      y >= w[2] &&
+      y <= w[3] &&
+      data.inside(w[4], x, y)
+    return k * 65536 + i if inside
+  }
+  -1
+}
+
+# The level of the water node `at` of grid `g`, in polygon `body[at]`, whose
+# surface is not flat: the lowest source height of that polygon's nodes
+# within LEVEL_REACH_M.
+fn level(g, body, at) {
+  let reach = to_long(Math.ceil(LEVEL_REACH_M / g.step))
+  let (i, j) = (at % g.nx, at / g.nx)
+  mut low = g.values[at]
+  for jj in Math.max(j - reach, 0)..=Math.min(j + reach, g.ny - 1) {
+    for ii in Math.max(i - reach, 0)..=Math.min(i + reach, g.nx - 1) {
+      let n = jj * g.nx + ii
+      low = Math.min(low, g.values[n]) if body[n] == body[at]
+    }
+  }
+  low
+}
+
+# --- airports -----------------------------------------------------------------
+
+# The ground at (x, y) of the land the source has at `h`: the field's
+# elevation within MARGIN of its flat rings (world/airports.cul), the source
+# RAMP past that, and smoothly from the one to the other between; and whether
+# it is the field's elevation there.
+fn airport_ground(x, y, h) {
+  let flat = airports.flat_at(x, y, MARGIN)
+  return (flat.field, true) if flat != nil
+  for a in airports.ALL {
+    # metres past the flat ground
+    let past = a.dist(x, y, MARGIN + RAMP) - MARGIN
+    continue if past >= RAMP
+    let t = Math.clamp(past / RAMP, 0.0, 1.0)
+    let w = t * t * (3.0 - 2.0 * t)
+    return (a.field * (1.0 - w) + h * w, false)
+  }
+  (h, false)
+}
+
+# --- the grids ----------------------------------------------------------------
+
+# the plane point of node `at` of grid `g`
+fn place(g, at) {
+  (g.x0 + to_float(at % g.nx) * g.step, g.y0 + to_float(at / g.nx) * g.step)
+}
+
+# each node's water polygon (-1 land), of every grid, before a level is taken
+let bodies = terrain.map(|g| range(g.nx * g.ny).map(|at| {
+  let (x, y) = place(g, at)
+  water_at(x, y)
+}).collect())
+
+let counts = {mut sea: 0, mut lake: 0, mut banked: 0, mut inland: 0, mut flat: 0}
+let out = terrain.enumerate().map(fn ((gi, g)) {
+  let body = bodies[gi]
+  let values = repeat(g.nx * g.ny, 0.0)
+  for at in 0..g.nx * g.ny {
+    let (x, y) = place(g, at)
+    let piece = surfaces.piece_at(x, y)
+    if piece != nil {
+      values[at] = piece.level
+      if piece.body == surfaces_mod.SEA {
+        counts.sea += 1
+      } else {
+        counts.lake += 1
+      }
+    } else if body[at] >= 0 {
+      let h = level(g, body, at)
+      let banked = surfaces.bank(x, y, h)
+      let (ground, flat) = airport_ground(x, y, banked)
+      values[at] = ground
+      counts.banked += 1 if banked != h
+      counts.inland += 1
+      counts.flat += 1 if flat
+    } else {
+      let source = Math.max(0.0, g.values[at])
+      let land = surfaces.bank(x, y, source)
+      counts.banked += 1 if land != source
+      let (h, flat) = airport_ground(x, y, land)
+      values[at] = h
+      counts.flat += 1 if flat
+    }
+  }
+  {nx: g.nx, ny: g.ny, x0: g.x0, y0: g.y0, step: g.step, values}
+}).collect()
+
+FS.write("{common.DATA}/heights.bin", grids_file.pack(out))
+notes.write(
+  'heights',
+  {
+    source: 'terrain.bin with the sea and the lakes of surfaces.bin at their surface, the other water polygons (water.bin) at their level, and the runways (runways.toml) and the taxiways and aprons (pavement.bin) as flat ground',
+    flat_margin_m: MARGIN,
+    flat_ramp_m: RAMP,
+    level_reach_m: LEVEL_REACH_M,
+    nodes_at_sea: counts.sea,
+    nodes_at_lakes: counts.lake,
+    bank_slope: surfaces_mod.BANK_SLOPE,
+    nodes_banked: counts.banked,
+    nodes_at_inland_water: counts.inland,
+    nodes_made_flat: counts.flat,
+    min_m: out.map(|g| g.values.min()).min(),
+    max_m: out.map(|g| g.values.max()).max(),
+  },
+)
+println("heights.bin: {counts}, {FS.stat("{common.DATA}/heights.bin").size} bytes")

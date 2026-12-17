@@ -1,0 +1,130 @@
+# The map over the frame's top right: the baked map
+# (world/data/map.png, tools/map.cul) cut round the aircraft and turned north
+# up or heading up (render/map_view.cul places it), the airports' names
+# upright over it and the aircraft's symbol at its middle, drawn through the
+# HUD's pen (render/hud.cul FramePen), in its colours, each name on a plate of
+# the HUD's turquoise. The map itself is in the time of day's colours, the
+# day's, the night's or a mix (render/map_view.cul plte), chosen when it is
+# read: the night's are the dark times' own, so the pen's dimming is not laid
+# over it as over the HUD, nor over the aircraft's symbol on it (LIT), which
+# stands out of the night's map as of the day's.
+#
+#   let map = Map(view, night)
+#   map.draw(frame, pen, x, y, heading, heading_up)   # after the HUD, each frame
+
+import data from '../world/data.cul'
+import units from '../sim/units.cul'
+import hud from './hud.cul'
+import pngw from './png.cul'
+import view_m from './map_view.cul'
+
+let CUT = to_float(view_m.CUT)
+let HALF = CUT / 2.0
+# the map turned (heading up) is sampled so a pixel on the edge of a line
+# takes each side by its share: point-sampled, a turned line breaks into
+# dots; north up, its pixels lie on the frame's, point-sampled as they are
+let TURNED = 'point_coverage'
+# the aircraft's symbol, a GPS's arrowhead: its nose this far ahead of the
+# middle, its tips this far behind and to each side, the notch between them
+# this far behind, frame pixels
+let NOSE = 7.0
+let TAIL = 5.0
+let WING = 3.5
+let NOTCH = 1.5
+# a name's ink: its top this far above its airport, this high (the HUD's
+# text, render/hud.cul); a name is drawn only where its plate lies whole in
+# the box
+let NAME_PAD = 2.0  # the plate's margin round the ink
+let NAME_LIFT = 10.0
+let NAME_H = 7.0
+# the symbol's pen draws the colours as they are, whatever the time
+let LIT = {ink: 1.0, ground: 1.0}
+
+class Map {
+  # `night` the share of the night's colours (render/art/daytime.toml's
+  # overlay.map): a flight's time does not move, so its colours are chosen
+  # once
+  new(view, night) {
+    # point-sampled, as the frame's dots, until it turns (TURNED); past the
+    # edge, the ring of no tile round the map (render/map_view.cul)
+    let png = pngw.with_plte(data.load('map.png'), view_m.plte(night))
+    @tex = view.texture_png(png).filter('point').wrap('clamp')
+    @filter = 'point'
+  }
+
+  # Draw the map into `frame` (render/frame.cul), the names and the frame
+  # through `pen` (a hud.FramePen of the frame), the symbol undimmed (LIT),
+  # for the aircraft at plane point (x, y), its nose `heading` grid degrees,
+  # the nose up when `heading_up`, north up when not.
+  draw(frame, pen, x, y, heading, heading_up) {
+    let c = view_m.cut(x, y, heading, heading_up)
+    let f = heading_up ? TURNED : 'point'
+    if f != @filter {
+      @tex.filter(f)
+      @filter = f
+    }
+    # the box at the frame's top right, clear of the HUD, for the frame as
+    # large as it is now (render/map_view.cul); the pen in the overlay's
+    # pixels, as the frame's draws (render/frame.cul)
+    let b = view_m.box(
+      frame.overlay_w,
+      frame.overlay_h,
+      hud.STRIP_H,
+      hud.COLUMN_TOP,
+    )
+    return if b.side <= 0
+    pen.anchor(-1, -1)
+    frame.alpha(255)
+    frame.clip(b.x, b.y, b.side, b.side)
+    frame.sprite_rec(
+      @tex,
+      c.u - HALF,
+      c.v - HALF,
+      CUT,
+      CUT,
+      b.cx,
+      b.cy,
+      CUT,
+      CUT,
+      c.rot,
+      HALF,
+      HALF,
+    )
+    for a in view_m.AIRPORTS {
+      let (ax, ay) = view_m.place(c, b, a.x, a.y)
+      let w = pen.text_width(a.name)
+      let (x0, y0) = (ax - w / 2.0, ay - NAME_LIFT)
+      let (px, py) = (x0 - NAME_PAD, y0 - NAME_PAD)
+      let (pw, ph) = (w + 2.0 * NAME_PAD, NAME_H + 2.0 * NAME_PAD)
+      continue unless view_m.in_box(b, px, py, 0.0) &&
+        view_m.in_box(b, px + pw, py + ph, 0.0)
+      pen.rect(px, py, pw, ph, hud.turquoise(190))
+      pen.text(a.name, x0, y0, hud.WHITE)
+    }
+    frame.clip_end()
+    pen.rect(b.x, b.y, b.side, b.side, hud.WHITE, false)
+    pen.anchor(0, 0)
+    let lit = hud.FramePen(frame, LIT)
+    lit.anchor(-1, -1)
+    symbol(lit, b, c.mark)
+  }
+}
+
+# The aircraft at the middle of box `b` through `pen`, a magenta arrowhead
+# (hud.OWNSHIP)
+# pointing `deg` degrees clockwise from the screen's up: the two triangles
+# either side of its axis, from the nose to a tip and the notch
+fn symbol(pen, b, deg) {
+  let t = deg * units.D2R
+  let (s, k) = (Math.sin(t), Math.cos(t))
+  # a point `f` ahead of the middle and `r` to its right, on the screen
+  let at = |f, r| (b.cx + f * s + r * k, b.cy - f * k + r * s)
+  let (nx, ny) = at(NOSE, 0.0)
+  let (lx, ly) = at(-TAIL, -WING)
+  let (cx, cy) = at(-NOTCH, 0.0)
+  let (rx, ry) = at(-TAIL, WING)
+  pen.triangle(nx, ny, lx, ly, cx, cy, hud.OWNSHIP)
+  pen.triangle(nx, ny, rx, ry, cx, cy, hud.OWNSHIP)
+}
+
+export {Map}

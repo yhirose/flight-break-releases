@@ -1,0 +1,42 @@
+# Riverside Church on Riverside Drive (west): the limestone nave along the
+# drive under its pitched roof, and the tower at its south end, set back to
+# its pinnacles at 120 m; the low wings of the lot.
+name = "Riverside Church"
+at = [40.81198, -73.96290]
+bins = [1081792]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 18]
+look = "masonry"
+tint = 0
+
+# the nave
+[[part]]
+kind = "prism"
+ring = { rect = [29, 62], at = [-15, 14] }
+z = [18, 32]
+look = "masonry"
+tint = 0
+roof = { gable = 12, ridge = 2, look = "grey" }
+
+# the tower
+[[part]]
+kind = "group"
+at = [-13, -32]
+
+[[part.part]]
+kind = "setbacks"
+ring = { square = 28 }
+z = 0
+tiers = [[100, 0], [8, 2], [4, 2]]
+look = "masonry"
+tint = 0
+
+[[part.part]]
+kind = "loft"
+ring = { square = 20 }
+upper = { square = 8 }
+z = [112, 120]
+look = "stone"

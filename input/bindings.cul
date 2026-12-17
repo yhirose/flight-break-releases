@@ -1,0 +1,538 @@
+# Which input does what: a device's defaults (devices/*.toml), the player's
+# changes to them, and which file a joystick reads, by its USB vendor and
+# product.
+#
+# A device's file has up to three tables of rows, each an action (ACTIONS)
+# bound to one input or a list of them ([] unbinds it):
+#   [buttons]  a key ("e", "shift+e"), a pad button ("lb") or a joystick's
+#              button number
+#   [axes]     {axis, ...AXIS_FIELDS} (devices/gamepad.toml)
+#   [hat]      a joystick's hat 0 direction: "up", "right", "down", "left"
+#
+# The mouse's file binds its wheel to the trim alone, which may only be
+# reversed (MOUSE_ACTIONS, MOUSE_FIELDS).
+#
+# A row is checked in one place (row_error): the action and table, and each
+# input as its device reads it. A change set through `set` that fails is
+# refused (the assignment screen says why); a row read from the player's
+# file that fails is passed over and reported, as is a file that does not
+# parse, so a stale or broken file never keeps the game from starting.
+#
+# The player's changes are kept apart, a file per device under the user's
+# folder holding only the rows that differ from the defaults, so a fix to a
+# default reaches every row the player left alone.
+#
+#   let b = bindings.Bindings.load('keyboard', dir: bindings.user_dir())
+#   b.set('buttons', 'brake', 'x')
+#   b.save(bindings.user_dir())
+
+import app from '../world/app.cul'
+
+let DEVICES = Dir.embedded('devices')
+let TABLES = ['buttons', 'axes', 'hat']
+# hat 0's directions, by the bits the view reads them as
+let HAT_BITS = {up: 1, right: 2, down: 4, left: 8}
+let HAT = HAT_BITS.keys()
+# A gamepad's axes and buttons by the names Scene gives them (SDL's layout;
+# canvas.cul maps the same names onto Canvas)
+let PAD_AXES = ['lx', 'ly', 'rx', 'ry', 'lt', 'rt']
+let PAD_BUTTONS = [
+  'a',
+  'b',
+  'x',
+  'y',
+  'up',
+  'down',
+  'left',
+  'right',
+  'lb',
+  'rb',
+  'lt',
+  'rt',
+  'select',
+  'guide',
+  'start',
+  'l3',
+  'r3',
+]
+# An axis row's fields besides `axis`, with what each is when left out
+let AXIS_FIELDS = {
+  reverse: false,
+  half: false,
+  dead_zone: 0.0,
+  curve: 1.0,
+  scale: 1.0,
+  max_rate: nil,
+}
+# The modifiers a key row may hold before its key ("shift+e")
+let MODIFIERS = ['shift', 'ctrl', 'alt', 'cmd']
+# The keys with a name longer than one character (culebra docs stdlib
+# Scene, "Input"); every other key is its one character
+let KEY_NAMES = [
+  'space',
+  'up',
+  'down',
+  'left',
+  'right',
+  'enter',
+  'escape',
+  'tab',
+  'backspace',
+  'insert',
+  'delete',
+  'home',
+  'end',
+  'pageup',
+  'pagedown',
+  ...iota(12).map(|n| "f{n + 1}"),
+  ...MODIFIERS,
+]
+# Every key a US keyboard has a name for, as culebra reads them by their
+# place: the one-character keys, then KEY_NAMES (what the assignment screen
+# listens to for a new key)
+let KEYS = [
+  ...("abcdefghijklmnopqrstuvwxyz0123456789`-=[]\\;',./")
+    .graphemes()
+    .map(|c| c.to_string())
+    .collect(),
+  ...KEY_NAMES,
+]
+# Every action a row can bind, in the order the assignment screen lists them
+let ACTIONS = [
+  'pitch',
+  'pitch_down',
+  'pitch_up',
+  'roll',
+  'roll_left',
+  'roll_right',
+  'trim_down',
+  'trim_up',
+  'trim_rate',
+  'roll_trim_left',
+  'roll_trim_right',
+  'roll_trim_rate',
+  'rudder',
+  'rudder_left',
+  'rudder_right',
+  'rudder_left_keep',
+  'rudder_right_keep',
+  'throttle',
+  'throttle_rate',
+  'throttle_up',
+  'throttle_down',
+  'throttle_full',
+  'throttle_idle',
+  'brake',
+  'parking',
+  'flaps_up',
+  'flaps_down',
+  'gear',
+  'ap_off',
+  'hdg',
+  'alt',
+  'vs',
+  'flc',
+  'speed',
+  'nav',
+  'apr',
+  'set_minus',
+  'set_plus',
+  'set_minus_10',
+  'set_plus_10',
+  'coffee',
+  'camera_left',
+  'camera_right',
+  'zoom_out',
+  'zoom_in',
+  'camera_reset',
+  'view',
+  'help',
+  'map',
+  'map_up',
+  'approach_guide',
+  'tune',
+  'rewind',
+  'time_slower',
+  'time_faster',
+  'pause',
+  'screenshot',
+  'menu_up',
+  'menu_down',
+  'menu_left',
+  'menu_right',
+  'menu_ok',
+  'menu_back',
+  'menu_search',
+  'menu_fullscreen',
+]
+# The menus' rows (the pause, the debrief, the title and the flight's
+# settings: ui/menu.cul, ui/flow.cul; left and right step a setting; the
+# start's map opens its search with menu_search, ui/search.cul; menu_fullscreen
+# switches the window, in a menu alone: its button is a flight's too). A
+# menu is read only while it is open, when the flight reads nothing, so its
+# rows share keys with the flight's (I, K, J and L are the stick's too)
+let MENU = [
+  'menu_up',
+  'menu_down',
+  'menu_left',
+  'menu_right',
+  'menu_ok',
+  'menu_back',
+  'menu_search',
+  'menu_fullscreen',
+]
+# The rows the player cannot change: pause must stay, or a broken
+# assignment could leave no way back; nor can the menus'
+# rows, which the assignment screen itself is worked by
+let FIXED = ['pause', ...MENU]
+# The actions read as an axis (input/pilot.cul): only an axis, or a pedal
+# that is a key on a keyboard and a trigger on a pad as well
+let AXIS_ONLY = [
+  'pitch',
+  'roll',
+  'rudder',
+  'throttle',
+  'throttle_rate',
+  'trim_rate',
+  'roll_trim_rate',
+]
+let AXIS_TOO = ['rudder_left', 'rudder_right']
+# The actions read as a travel 0..1 from one end to the other (a lever,
+# a pedal; input/pilot.cul): the assignment screen binds an axis to one as
+# a half axis, and to every other action as a whole one
+let TRAVEL = ['throttle', 'rudder_left', 'rudder_right']
+let HEX = re`^[0-9a-f]{32}$`
+
+# The device files there are (keyboard, gamepad, mouse, joystick, and a file per
+# joystick model)
+fn devices() {
+  DEVICES.glob('*.toml').map(|f| FS.stem(f))
+}
+
+fn defaults(device) {
+  TOML.parse(DEVICES.read("{device}.toml"))
+}
+
+# "vvvv:pppp" from SDL's joystick GUID, nil when it holds no USB ids. The
+# GUID is 16 bytes as hex: the bus, a CRC of the name, the vendor, 0, the
+# product, 0, the version, the driver (each 16-bit little-endian, the last
+# two a byte each); only the vendor and product name the model, the rest
+# change with the OS and the driver.
+fn usb_id(guid) {
+  let g = guid.lower()
+  return nil unless HEX.test(g)
+  return nil unless g.slice(12, 16) == '0000' && g.slice(20, 24) == '0000'
+  let word = |at| "{g.slice(at + 2, at + 4)}{g.slice(at, at + 2)}"
+  let (vendor, product) = (word(8), word(16))
+  return nil if vendor == '0000'
+  "{vendor}:{product}"
+}
+
+# The device file a joystick with this GUID reads: its model's, or the
+# generic joystick's
+fn model(guid) {
+  let id = usb_id(guid)
+  return 'joystick' if id == nil
+  devices().find(|d| defaults(d).get('usb', nil) == id) ?? 'joystick'
+}
+
+# Where the player's changes are kept
+fn user_dir() {
+  app.data('controls')
+}
+
+# One input or a list of them, as a list
+fn inputs(v) {
+  v is Array ? v : [v]
+}
+
+# A key's name as the rows and the views use it: lower case ("G" is "g",
+# "F5" "f5"), Space "space"
+fn key_name(k) {
+  k == ' ' ? 'space' : k.to_string().lower()
+}
+
+# A keyboard row's input as (modifiers, key): the known modifiers before
+# the first other part, the rest the key ("shift+e" -> (['shift'], 'e'),
+# "+" and "shift++" have the key "+")
+fn chord(input) {
+  mut mods = []
+  mut rest = key_name(input)
+  while true {
+    let m = MODIFIERS.find(|x| rest.starts_with("{x}+") &&
+      rest.size() > x.size() + 1)
+    break if m == nil
+    mods.push(m) unless mods.contains(m)
+    rest = rest.strip_prefix("{m}+")
+  }
+  (mods, key_name(rest))
+}
+
+# A key culebra names: one character, or a name of KEY_NAMES
+fn is_key(k) {
+  k.graphemes().count() == 1 || KEY_NAMES.contains(k)
+}
+
+# The kind of device a file is for: 'keyboard', 'gamepad', 'mouse' or
+# 'joystick' (the generic file and every model's)
+fn kind(device) {
+  ['keyboard', 'gamepad', 'mouse'].contains(device) ? device : 'joystick'
+}
+
+# The mouse binds its wheel alone, to the trim (devices/mouse.toml), and the
+# player may only reverse it: its stick is fixed (input/mouse.cul)
+let MOUSE_AXES = ['wheel']
+let MOUSE_ACTIONS = ['trim_rate']
+let MOUSE_FIELDS = ['reverse']
+
+# One input of a `kind` of device's `table` (kind()) as an id, what tells
+# it from another: a key with its modifiers in one order ("ctrl+shift+e"),
+# a pad's by its name (a trigger as an axis or a button alike), a
+# joystick's "button 3", "axis 1" (an axis row's axis), "hat up"
+fn input_id(kind, table, i) {
+  match (kind, table) {
+    ('keyboard', _) => {
+      let (mods, key) = chord(i)
+      (mods.sorted() + [key]).join('+')
+    },
+    ('gamepad' | 'mouse', 'axes') => i.axis,
+    ('gamepad', _) => i,
+    ('joystick', 'axes') => "axis {i.axis}",
+    ('joystick', 'hat') => "hat {i}",
+    _ => "button {i}",
+  }
+}
+
+# An axis row's field `f` (one of AXIS_FIELDS), as AXIS_FIELDS has it when
+# the row leaves it out
+fn field(row, f) {
+  row.get(f, AXIS_FIELDS[f])
+}
+
+# The tables `action` is read from on a kind of device (kind()): an axis
+# only from [axes], a key or button only from [buttons] (and a joystick's
+# [hat]); none for an axis on the keyboard; on the mouse, its wheel's
+# action from [axes] and no other
+fn takes(k, action) {
+  if k == 'mouse' {
+    return MOUSE_ACTIONS.contains(action) ? ['axes'] : []
+  }
+  let press = k == 'joystick' ? ['buttons', 'hat'] : ['buttons']
+  let axes = k == 'keyboard' ? [] : ['axes']
+  cond {
+    AXIS_ONLY.contains(action) => axes,
+    AXIS_TOO.contains(action) => axes + press,
+    _ => press,
+  }
+}
+
+# What is wrong with one input of a row, or nil
+fn input_error(k, table, i) {
+  match (table, k) {
+    (
+      'buttons',
+      'keyboard',
+    ) => i is String && is_key(chord(i)[1]) ? nil : 'not a key',
+    (
+      'buttons',
+      'gamepad',
+    ) => i is String && PAD_BUTTONS.contains(i) ? nil : 'not a pad button',
+    ('buttons', _) => i is Long && i >= 0 ? nil : 'not a button number',
+    (
+      'hat',
+      'joystick',
+    ) => i is String && HAT.contains(i) ? nil : 'not a hat direction',
+    ('hat', _) => 'no hat on this device',
+    ('axes', 'keyboard') => 'no axes on this device',
+    ('axes', _) => axis_error(k, i),
+    _ => 'unknown table',
+  }
+}
+
+fn axis_error(k, row) {
+  return 'not an axis row' unless row is Object && row.has('axis')
+  let a = row.axis
+  let ok = match k {
+    'gamepad' => a is String && PAD_AXES.contains(a),
+    'mouse' => a is String && MOUSE_AXES.contains(a),
+    _ => a is Long && a >= 0,
+  }
+  return 'not an axis of this device' unless ok
+  for flag in ['reverse', 'half'] {
+    return "{flag} is not true or false" unless field(row, flag) is Bool
+  }
+  let dz = field(row, 'dead_zone')
+  return 'dead_zone not in 0..1' unless dz is Long | Float &&
+    dz >= 0.0 &&
+    dz < 1.0
+  let curve = field(row, 'curve')
+  return 'curve not above 0' unless curve is Long | Float && curve > 0.0
+  let scale = field(row, 'scale')
+  return 'scale not in above 0 and up to 1' unless scale is Long | Float &&
+    scale > 0.0 &&
+    scale <= 1.0
+  let rate = field(row, 'max_rate')
+  return 'max_rate not above 0' unless rate == nil ||
+    rate is Long | Float && rate > 0.0
+  # the fields a row of this kind may have: the mouse's only reversed
+  let fields = k == 'mouse' ? MOUSE_FIELDS : AXIS_FIELDS.keys()
+  let extra = row.keys().filter(|f| f != 'axis' && !fields.contains(f))
+  extra.empty() ? nil : "no field {extra.join(', ')}"
+}
+
+# What is wrong with a row of `device`'s `table` binding `action` to `v`,
+# or nil; `change` for a row the player sets (FIXED rows cannot be)
+fn row_error(device, table, action, v, *, change = false) {
+  return "no table {table}" unless TABLES.contains(table)
+  return "no action {action}" unless ACTIONS.contains(action)
+  return "{action} cannot be changed" if change && FIXED.contains(action)
+  let k = kind(device)
+  if k == 'mouse' {
+    let read = takes(k, action).contains(table)
+    return "{action} is not on this device" unless read
+    # its one wheel, bound once: a row of none or of two the screen could
+    # not set right, as it only reverses the one there is
+    return "{action} is the wheel, once" unless inputs(v).size() == 1
+  }
+  for i in inputs(v) {
+    let e = input_error(k, table, i)
+    return "{table}.{action} = {i}: {e}" if e != nil
+  }
+  nil
+}
+
+class Bindings {
+  # `changes` as the player's file holds them; a row that fails row_error is
+  # passed over, and `warnings` says which
+  new(@device, *, changes = {}) {
+    @defaults = defaults(@device)
+    @changes = {}
+    @warnings = []
+    for table, rows in changes {
+      if !(rows is Object) {
+        @warnings.push("{@device}: {table} is not a table, passed over")
+        continue
+      }
+      for action, v in rows {
+        let e = row_error(@device, table, action, v, change: true)
+        if e == nil {
+          self.put(table, action, v)
+        } else {
+          @warnings.push("{@device}: {e}, passed over")
+        }
+      }
+    }
+  }
+
+  # The device's defaults with the player's changes from `dir` (none when
+  # nil or when the device has no file there); a file that does not parse
+  # is passed over whole, with a warning
+  static load(device, *, dir = nil) {
+    let path = dir == nil ? nil : FS.join(dir, "{device}.toml")
+    return Bindings(device) unless path != nil && FS.exists(path)
+    let (text, unread) = try {
+      (FS.read(path), nil)
+    } catch e {
+      ('', "{path} cannot be read ({e.message ?? e}), passed over")
+    }
+    if unread != nil {
+      let b = Bindings(device)
+      b.warnings.push(unread)
+      return b
+    }
+    let (changes, warn) = try {
+      (TOML.parse(text), nil)
+    } catch e {
+      ({}, "{path} does not parse ({e.message ?? e}), passed over")
+    }
+    let b = Bindings(device, changes:)
+    b.warnings.push(warn) if warn != nil
+    b
+  }
+
+  # The device's name as its file gives it ("Thrustmaster T.A320 Pilot")
+  get name() {
+    @defaults.get('name', @device)
+  }
+
+  # The table's rows as the device reads them: action -> [inputs]
+  rows(table) {
+    let base = @defaults.get(table, {})
+    let mine = @changes.get(table, {})
+    mut out = {}
+    for action in ACTIONS {
+      let ins = inputs((mine.has(action)
+        ? mine[action]
+        : base.get(action, nil)) ??
+        [])
+      out[action] = ins unless ins.empty()
+    }
+    out
+  }
+
+  # Bind `action` in `table` to `v` (one input, a list, or [] for none); a
+  # row set back to its default is no longer a change
+  set(table, action, v) {
+    let e = row_error(@device, table, action, v, change: true)
+    throw "{@device}: {e}" if e != nil
+    self.put(table, action, v)
+  }
+
+  # The first axis row of `action` with its `field` (one of AXIS_FIELDS)
+  # `v`, left out of the row where `v` is what a row without it reads; the
+  # action's other axis rows as they were. Whether it had an axis row.
+  set_axis_field(action, field, v) {
+    let rows = self.rows('axes').get(action, [])
+    return false if rows.empty()
+    mut next = {}
+    for k, x in rows[0] {
+      next[k] = x unless k == field
+    }
+    next[field] = v unless v == AXIS_FIELDS[field]
+    self.set('axes', action, [next, ...rows.slice(1, rows.size())])
+    true
+  }
+
+  # A checked row kept as a change, or dropped as one when it is the default
+  put(table, action, v) {
+    let base = @defaults.get(table, {}).get(action, nil)
+    let same = base == nil ? inputs(v).empty() : inputs(v) == inputs(base)
+    if same {
+      self.reset(table, action)
+    } else {
+      @changes[table] ??= {}
+      @changes[table][action] = v
+    }
+  }
+
+  # The row back to its default
+  reset(table, action) {
+    let rows = @changes.get(table, nil)
+    return if rows == nil
+    rows.remove(action) if rows.has(action)
+    @changes.remove(table) if rows.empty()
+  }
+
+  # Every row back to its default
+  reset_all() {
+    @changes = {}
+  }
+
+  # The rows that differ from the defaults: {table: {action: value}}
+  get changes() {
+    @changes
+  }
+
+  # Write the changes to `dir` (the file removed when there are none)
+  save(dir) {
+    let path = FS.join(dir, "{@device}.toml")
+    if @changes.empty() {
+      FS.remove(path) if FS.exists(path)
+      return
+    }
+    FS.mkdir(dir)
+    FS.write(path, TOML.stringify(@changes, sort_keys: true))
+  }
+}
+
+export {ACTIONS, MOUSE_FIELDS, MENU, FIXED, KEYS, AXIS_ONLY, AXIS_TOO, TRAVEL, takes, TABLES, HAT, HAT_BITS, AXIS_FIELDS, PAD_AXES, PAD_BUTTONS, MODIFIERS, devices, defaults, usb_id, model, user_dir, inputs, key_name, chord, kind, input_id, field, row_error, Bindings}

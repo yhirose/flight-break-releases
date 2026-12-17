@@ -1,0 +1,435 @@
+# The debrief's moving figure of the landing: the final
+# approach to the stop seen from above (the runway, its centreline, the
+# path, the touchdown) and from the side (the height over the runway's level
+# against the distance along it, the ground under the path, the runway's
+# approach path to the aim point: its lights' angle, else 3 degrees, world/
+# runways.cul's RunwayEnd), the aircraft's symbol on both where the track
+# (sim/track.cul) has it at a time, and the places of the fixes marked
+# (sim/debrief.cul's `at`). Makes values only, in the pixels of each view's
+# box (0, 0 its top left, W x PLAN_H and W x SIDE_H): render/panel.cul draws
+# them.
+#
+#   let plot = plot(track, touchdown, fixes, 'TEB 24')   # nil when the track is too short
+#   plot.duration                              # s from the window's start to its end
+#   plot.plan, plot.side                       # what stays: View
+#   plot.pose(t)                               # the symbol t s in: {plan, side}
+#
+# The window runs from the last sample before the first touchdown at least
+# REACH_M from the runway's threshold (or the flight's first sample) to the
+# last: the final to the stop, or to where it ended. The axis is the runway
+# touched down on (along it to the right, from its physical end); off every
+# runway, the one the flight was for, if it came down within REACH_M of its
+# threshold (short of it, or beside it); else the place it came down (the
+# touchdown, or with none the end) along the way it went there. Heights are over the
+# ground where the aircraft came down (the touchdown's, or the end's), so
+# the wheels run along 0 on the runway.
+#
+# Along the axis both views share one scale, so the side's stretch is
+# under the same stretch from above. Across it the plan has a scale of its
+# own (the path's spread is tens of metres against kilometres along), and
+# the height another: each the round number of feet that holds the window's
+# (SPANS). The symbol is a small aircraft in pixels, turned as the track
+# has it and seen straight down or from the side, so the heading off the
+# runway's and the bank show from above (the wings shorten with the
+# bank), the pitch from the side.
+
+import units from '../sim/units.cul'
+import fdm from '../sim/fdm.cul'
+import trackm from '../sim/track.cul'
+import geo from '../world/geo.cul'
+import runways from '../world/runways.cul'
+
+# the boxes, px
+let W = 560
+let PLAN_H = 96
+let SIDE_H = 104
+let PAD = 6  # px inside a box's edges the window's ends are drawn at
+# how far out the final begins (m from the threshold)
+let REACH_M = 3000.0
+# the round numbers of feet a cross spread or a height is shown to
+let SPANS = [25.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0]
+# a path's points closer than this (px) to the last kept are left out
+let STEP_PX = 1.5
+
+# The symbol: (forward, right, down) in px, and the lines between them
+let SHAPE = [
+  (7.0, 0.0, 0.0),    # 0 nose
+  (-7.0, 0.0, 0.0),   # 1 tail
+  (1.0, -7.0, 0.0),   # 2 left wingtip
+  (1.0, 7.0, 0.0),    # 3 right wingtip
+  (-6.0, -3.0, 0.0),  # 4 left tailplane
+  (-6.0, 3.0, 0.0),   # 5 right tailplane
+  (-7.0, 0.0, -4.0),  # 6 the fin's top
+]
+let SHAPE_LINES = [(0, 1), (2, 3), (4, 5), (1, 6)]
+
+# The smallest of SPANS at least `v`
+fn span(v) {
+  SPANS.find(|s| s >= v) ?? SPANS[SPANS.size() - 1]
+}
+
+# Fix `n`'s number for its mark at (x, y): above and right of it, inside
+# the box, and beside one already `placed` rather than over it: to the left
+# while there is room, else to the right (a digit is a cell of 8 px,
+# render/hud.cul's text)
+fn label(n, x, y, placed) {
+  let x0 = Math.clamp(x + 4.0, 0.0, W - 8.0)
+  let ly = Math.max(y - 12.0, 1.0)
+  let free = |lx| !placed.any(|l| Math.abs(l.x - lx) < 8.0 &&
+    Math.abs(l.y - ly) < 9.0)
+  let left = range(to_long(x0 / 9.0) + 1).map(|k| x0 - 9.0 * k)
+  let right = range(1, to_long((W - 8.0 - x0) / 9.0) + 1).map(|k| x0 + 9.0 * k)
+  {n, x: left.chain(right).find(free) ?? x0, y: ly}
+}
+
+# A straight line on the ground: from (x, y) along `course` (degrees,
+# grid), a point's distance along it and right of it, as a RunwayEnd's
+# `frame` (the axis off every runway; on one, the RunwayEnd itself)
+class Axis {
+  new(@x, @y, @course) {
+    @ux = Math.sin(@course * units.D2R)
+    @uy = Math.cos(@course * units.D2R)
+  }
+
+  frame(x, y) {
+    let (dx, dy) = (x - @x, y - @y)
+    (dx * @ux + dy * @uy, dx * @uy - dy * @ux)
+  }
+}
+
+# A view (Plot's `plan` and `side`): what stays in its box, in its px:
+#
+#   path       the window's points as [x, y, i], i the sample (so the part
+#              flown by a time, and by the bot, is told)
+#   marks      {n, pts: [x, y, ...]}: a fix's place, one point or a stretch
+#   labels     {n, x, y}: the fix's number, where its text goes (above and
+#              right of its first mark, inside the box, left of another
+#              number rather than over it)
+#   touchdown  (x, y) of the first touchdown, or nil
+#   runway     from above [x, y, w, h], from the side [x0, x1]; nil off one
+#   scale      what the box's edge stands for: the cross spread, the height
+#
+# and from above `threshold` (x) and `centre` [x0, y0, x1, y1], from the
+# side `ground` (a path, as `path`), `glide` [x0, y0, x1, y1] and `zero`
+# (the y of the level it came down on)
+
+class Plot {
+  new(@track, touchdown, fixes, dest) {
+    let tr = @track
+    let n = tr.size
+    # the sample of the first touchdown, else the last
+    let end = n - 1
+    let anchor = touchdown == nil
+      ? end
+      : Math.clamp(self.index(touchdown.tick), 0, end)
+    let ai = to_long(Math.round(anchor))
+    @touched = touchdown != nil
+    @anchor = ai
+    # whether sample `i` is within REACH_M of the point `at_a` along the
+    # axis `ax` and `at_c` right of it
+    let within = |ax, at_a, at_c, i| {
+      let (a, c) = ax.frame(tr.x[i], tr.y[i])
+      (a - at_a) ** 2 + (c - at_c) ** 2 < REACH_M ** 2
+    }
+    # the runway touched down on, else the one the flight was for when it
+    # came down on its final (short of it, or off its side)
+    let on = touchdown == nil || touchdown.runway == ''
+      ? nil
+      : runways.ENDS[touchdown.runway]
+    let to = dest == nil ? nil : runways.ENDS.get(dest, nil)
+    let rwy = on ??
+      (to != nil && within(to, to.displaced_m, 0.0, ai) ? to : nil)
+    @rwy = rwy
+    @axis = rwy ?? Axis(tr.x[ai], tr.y[ai], self.course_to(ai))
+    # the final: back from where it came down to the last sample out of
+    # REACH_M of both the threshold and that place (a touchdown far down a
+    # long runway keeps its final), and further back to the first place a
+    # fix of this attempt was read (the 500 ft gate of a shallow final; an
+    # attempt before a go-around is marked only where the window reaches)
+    let gate = rwy == nil ? 0.0 : rwy.displaced_m
+    let (ta, tc) = @axis.frame(tr.x[ai], tr.y[ai])
+    let out = |i| !within(@axis, gate, 0.0, i) && !within(@axis, ta, tc, i)
+    let reach = range(ai, -1, step: -1).find(out) ?? 0
+    let read = fixes
+      .filter(|f| f.get('attempt', nil) == nil)
+      .flat_map(|f| [f] + f.get('effects', []))
+      .map(|p| p.get('at', nil))
+      .filter(|p| p != nil && p.from != nil)
+      .map(|p| to_long(Math.round(self.index(p.from))))
+    @first = Math.clamp(([reach] + read).min(), 0, ai)
+    @last = end
+    # heights over the ground where it came down: the CG's height there when
+    # the wheels touch
+    @level = self.ground_m(ai)
+    # the window's extent
+    mut (a0, a1, cmax, hmax, hmin) = (Math.inf, -Math.inf, 0.0, 0.0, 0.0)
+    for i in range(@first, end + 1) {
+      let (a, c) = @axis.frame(tr.x[i], tr.y[i])
+      a0 = Math.min(a0, a)
+      a1 = Math.max(a1, a)
+      cmax = Math.max(cmax, Math.abs(c))
+      hmax = Math.max(hmax, tr.alt[i] - @level)
+      hmin = Math.min(hmin, self.ground_m(i) - @level)
+    }
+    if rwy != nil {
+      # the runway's width shows, and its threshold and aim point are in
+      # the window (one come down short of it too)
+      cmax = Math.max(cmax, rwy.width_m)
+      a0 = Math.min(a0, rwy.displaced_m)
+      a1 = Math.max(a1, rwy.aim_m)
+    }
+    @a0 = a0
+    @a1 = Math.max(a1, a0 + 1.0)
+    @cross_ft = span(Math.max(cmax / units.FT, 1.0))
+    @cross_m = @cross_ft * units.FT
+    @height_ft = span(Math.max(hmax / units.FT, 50.0))
+    # the ground may fall below the runway's level on the way (a valley
+    # before a ridge's field); the box keeps at most a fifth below 0
+    @low_m = Math.max(hmin, -0.25 * @height_ft * units.FT)
+    @duration = (tr.tick[end] - tr.tick[@first]) * fdm.DT
+    @plan = self.plan_view(fixes)
+    @side = self.side_view(fixes)
+  }
+
+  # The sample (a fraction between two) at `tick`
+  index(tick) {
+    (tick - @track.tick[0]) / to_float(trackm.EVERY)
+  }
+
+  # The height (m above sea level) the CG would be at on the ground under
+  # sample `i`: its altitude less its height over the ground
+  ground_m(i) {
+    @track.alt[i] - @track.agl[i]
+  }
+
+  # The way the aircraft went over the ground in the second before sample
+  # `i` (degrees, grid), or its heading there when it had not moved
+  course_to(i) {
+    let tr = @track
+    let j = Math.max(i - to_long(1.0 / (trackm.EVERY * fdm.DT)), 0)
+    let (dx, dy) = (tr.x[i] - tr.x[j], tr.y[i] - tr.y[j])
+    dx * dx + dy * dy < 1.0
+      ? tr.heading[i]
+      : geo.bearing(tr.x[j], tr.y[j], tr.x[i], tr.y[i])
+  }
+
+  # --- the scales -----------------------------------------------------
+
+  px_along(a) {
+    PAD + (a - @a0) / (@a1 - @a0) * (W - 2 * PAD)
+  }
+
+  # right of the axis is down the box, as seen from above with the landing
+  # going right
+  px_cross(c) {
+    PLAN_H / 2.0 + c / @cross_m * (PLAN_H / 2.0 - PAD)
+  }
+
+  px_height(h) {
+    let top = @height_ft * units.FT
+    let (y0, y1) = (SIDE_H - PAD, PAD)
+    y0 + (h - @low_m) / (top - @low_m) * (y1 - y0)
+  }
+
+  # sample `i`'s point from above, and from the side at its height
+  at_plan(i) {
+    let (a, c) = @axis.frame(@track.x[i], @track.y[i])
+    (self.px_along(a), self.px_cross(c))
+  }
+
+  at_side(i) {
+    self.side_at(i, @track.alt[i] - @level)
+  }
+
+  # sample `i`'s place along, from the side at height `h` (m over the level)
+  side_at(i, h) {
+    let (a, _) = @axis.frame(@track.x[i], @track.y[i])
+    (self.px_along(a), self.px_height(h))
+  }
+
+  # samples `from` to `to` as [x, y, i] from `at` (a sample's point), those
+  # nearer than STEP_PX to the last kept left out, the first and the last
+  # always kept
+  thin(at, from, to) {
+    mut out = []
+    mut (lx, ly) = (-1.0e9, -1.0e9)
+    for i in range(from, to + 1) {
+      let (x, y) = at(i)
+      if i == to || (x - lx) ** 2 + (y - ly) ** 2 >= STEP_PX ** 2 {
+        out.push([x, y, i])
+        (lx, ly) = (x, y)
+      }
+    }
+    out
+  }
+
+  path(at) {
+    self.thin(at, @first, @last)
+  }
+
+  # The fixes' places through `at` (a sample's point), numbered as told (1
+  # the first): (marks, labels) as a view has them, a mark a stretch's
+  # samples (thinned as the path is) or the one a point falls on
+  marks(fixes, at) {
+    mut marks = []
+    mut labels = []
+    for (k, f) in fixes.enumerate() {
+      for p in [f] + f.get('effects', []) {
+        let place = p.get('at', nil)
+        continue if place == nil || place.from == nil
+        # the samples nearest its ends; a place past the last sample by
+        # under one (the step a flight ended on, after it) is on the last
+        let (u0, u1) = (self.index(place.from), self.index(place.to))
+        continue if u1 < @first - 0.5 || u0 >= @last + 1.0
+        let i0 = Math.clamp(to_long(Math.round(u0)), @first, @last)
+        let i1 = Math.clamp(to_long(Math.round(u1)), @first, @last)
+        let pts = self.thin(at, i0, i1).flat_map(|(x, y, _)| [x, y])
+        marks.push({n: k + 1, pts})
+        if !labels.any(|l| l.n == k + 1) {
+          labels.push(label(k + 1, pts[0], pts[1], labels))
+        }
+      }
+    }
+    (marks, labels)
+  }
+
+  # What a view has whatever it shows, through `at`
+  view(fixes, at, scale) {
+    let (marks, labels) = self.marks(fixes, at)
+    {
+      path: self.path(at),
+      marks,
+      labels,
+      touchdown: @touched ? at(@anchor) : nil,
+      scale,
+    }
+  }
+
+  plan_view(fixes) {
+    let r = @rwy
+    let (x0, x1) = self.runway_px()
+    {
+      ...self.view(fixes, |i| self.at_plan(i), "{@cross_ft:.0f} ft"),
+      runway: r == nil
+        ? nil
+        : [
+          x0,
+          self.px_cross(-r.width_m / 2.0),
+          x1 - x0,
+          r.width_m / @cross_m * (PLAN_H / 2.0 - PAD),
+        ],
+      threshold: r == nil ? nil : self.px_along(r.displaced_m),
+      centre: r == nil ? nil : [x0, PLAN_H / 2.0, x1, PLAN_H / 2.0],
+    }
+  }
+
+  side_view(fixes) {
+    # the runway's approach path down to its aim point (off a runway, the
+    # usual path to the touchdown's place), from the top of the box or the
+    # window's start
+    let (
+      aim,
+      tan,
+    ) = @rwy == nil ? (0.0, runways.TAN_PATH) : (@rwy.aim_m, @rwy.tan_path)
+    let a_from = Math.max(aim - @height_ft * units.FT / tan, @a0)
+    {
+      ...self.view(fixes, |i| self.at_side(i), "{@height_ft:.0f} ft"),
+      # the ground under the path
+      ground: self.path(|i| self.side_at(
+        i,
+        Math.max(self.ground_m(i) - @level, @low_m),
+      )),
+      glide: [
+        self.px_along(a_from),
+        self.px_height((aim - a_from) * tan),
+        self.px_along(aim),
+        self.px_height(0.0),
+      ],
+      zero: self.px_height(0.0),
+      runway: @rwy == nil ? nil : self.runway_px(),
+    }
+  }
+
+  # where the runway's pavement is along the box (x0, x1), inside it
+  runway_px() {
+    @rwy == nil
+      ? (0.0, 0.0)
+      : (
+        Math.clamp(self.px_along(0.0), 0.0, W),
+        Math.clamp(self.px_along(@rwy.len), 0.0, W),
+      )
+  }
+
+  # --- the symbol at a time ---------------------------------------------
+
+  # The aircraft `t` s into the window, between the samples either side:
+  # {plan: [x0, y0, x1, y1, ...], side: [...], i} its lines in each box,
+  # and the sample it is past
+  pose(t) {
+    let tr = @track
+    let u = Math.clamp(@first + t / (trackm.EVERY * fdm.DT), @first, @last)
+    # a time on a sample is that sample, not the one before by a rounding
+    let i = Math.min(to_long(Math.floor(u + 1.0e-9)), @last)
+    let j = Math.min(i + 1, @last)
+    let f = u - i
+    let mix = |col| col[i] + (col[j] - col[i]) * f
+    let turn = |col| col[i] + geo.diff_deg(col[j], col[i]) * f
+    let (a, c) = @axis.frame(mix(tr.x), mix(tr.y))
+    let h = mix(tr.alt) - @level
+    let px = self.px_along(a)
+    let (py, sy) = (self.px_cross(c), self.px_height(h))
+    let psi = geo.diff_deg(turn(tr.heading), @axis.course) * units.D2R
+    let th = turn(tr.pitch) * units.D2R
+    let ph = turn(tr.roll) * units.D2R
+    let (cs, ss) = (Math.cos(psi), Math.sin(psi))
+    let (ct, st) = (Math.cos(th), Math.sin(th))
+    let (cp, sp) = (Math.cos(ph), Math.sin(ph))
+    # body to (along, right, down): yaw, then pitch, then roll
+    let pts = SHAPE.map(|(
+      x,
+      y,
+      z,
+    )| (
+      ct * cs * x + (sp * st * cs - cp * ss) * y + (cp * st * cs + sp * ss) * z,
+      ct * ss * x + (sp * st * ss + cp * cs) * y + (cp * st * ss - sp * cs) * z,
+      -st * x + sp * ct * y + cp * ct * z,
+    ))
+    mut plan = []
+    mut side = []
+    for (p, q) in SHAPE_LINES {
+      let (na, nr, nd) = pts[p]
+      let (ma, mr, md) = pts[q]
+      plan += [px + na, py + nr, px + ma, py + mr]
+      side += [px + na, sy + nd, px + ma, sy + md]
+    }
+    {plan, side, i}
+  }
+
+  # whether the bot flew sample `i` (a path point's third), which the
+  # debrief does not judge
+  bot_at(i) {
+    @track.bot[i]
+  }
+
+  get duration() {
+    @duration
+  }
+
+  get plan() {
+    @plan
+  }
+
+  get side() {
+    @side
+  }
+}
+
+# The figure of `track`'s landing, `touchdown` the one the debrief judged
+# (sim/debrief.cul's `touchdown`, or nil), `fixes` the debrief's, `dest`
+# the runway end the flight was for (its name, or nil), or nil when the
+# track has under two samples
+fn plot(track, touchdown, fixes, dest = nil) {
+  track.size < 2 ? nil : Plot(track, touchdown, fixes, dest)
+}
+
+export {plot, W, PLAN_H, SIDE_H, REACH_M}

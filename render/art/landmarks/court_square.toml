@@ -1,0 +1,18 @@
+# One Court Square in Long Island City: the green glass tower alone over the
+# low roofs, its corners stepped (the data's outline), 205 m.
+name = "One Court Square"
+at = [40.74702, -73.94390]
+bins = [4307108]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 200]
+look = "glass"
+tint = 1
+
+[[part]]
+kind = "prism"
+ring = { rect = [44, 38] }
+z = [200, 205]
+look = "steel"

@@ -1,0 +1,182 @@
+# The film looks of the outside view, as values: a
+# look's colour formula made into a 3D LUT, and how strongly the picture
+# takes it, its vignette and its grain (render/art/film.toml). The frame
+# grades the whole outside picture with them once, as it lays it into the
+# window (render/frame.cul's show: Scene's graded sprite); the HUD, the
+# instruments, the map and the text go on after it, in their own colours.
+# Makes values only: nothing here draws.
+#
+#   let l = of('vintage')   # {name, colour, amount, vignette, grain}
+#   l.colour(r, g, b)          # the look's colour of (r, g, b), each 0 to 1
+#                              # (nil for a look that leaves them)
+#   lut('vintage')          # its LUT as an image {w, h, px}, nil for none
+#   NAMES                      # the looks, in the table's order
+#   DEFAULT                    # the look taken when none is named: none
+#
+# A LUT is the strip Scene reads (view.lut's, a sprite's lut:): N slices of
+# N x N side by side, blue picking the slice, red running across it, green
+# down it, each cell the colour of its corner of the cube (N - 1 steps a
+# side), sampled trilinearly between the cells.
+
+let ART = TOML.parse(Dir.embedded('art').read('film.toml'))
+let N = ART.lut_size
+
+fn clamp01(x) {
+  Math.clamp(x, 0.0, 1.0)
+}
+fn mix(a, b, t) {
+  a + (b - a) * t
+}
+fn smooth(e0, e1, x) {
+  let t = clamp01((x - e0) / (e1 - e0))
+  t * t * (3.0 - 2.0 * t)
+}
+fn luma(r, g, b) {
+  0.299 * r + 0.587 * g + 0.114 * b
+}
+
+# Sepia: one tone, toned from a warm black to a cream white, the blacks a
+# little lifted and the whites a little held, as a toned print's are
+fn sepia(r, g, b) {
+  let y0 = luma(r, g, b)
+  # a gentle S, then the paper's range
+  let y = mix(y0, smooth(0.0, 1.0, y0), 0.35)
+  let y1 = 0.07 + 0.86 * y
+  # shadows brown, mids amber, highlights cream
+  let (sr, sg, sb) = (0.22, 0.13, 0.07)
+  let (mr, mg, mb) = (0.70, 0.53, 0.34)
+  let (hr, hg, hb) = (0.98, 0.93, 0.80)
+  if y1 < 0.5 {
+    let t = y1 / 0.5
+    (
+      mix(sr * 0.3, mr * 0.75, t),
+      mix(sg * 0.3, mg * 0.75, t),
+      mix(sb * 0.3, mb * 0.75, t),
+    )
+  } else {
+    let t = (y1 - 0.5) / 0.5
+    (mix(mr * 0.75, hr, t), mix(mg * 0.75, hg, t), mix(mb * 0.75, hb, t))
+  }
+}
+
+# Vintage, a colour slide of the 1950s: rich warm reds and yellows, blues turned toward cyan, greens a
+# little olive, shadows toward teal and highlights toward cream, the blacks
+# a little lifted and the whites rolled off
+fn vintage(r0, g0, b0) {
+  let y = luma(r0, g0, b0)
+  # saturation kept, and pushed where the colour is warm (red over blue)
+  let warm = clamp01((r0 - b0) * 2.0)
+  let sat = mix(0.92, 1.25, warm)
+  mut r = y + (r0 - y) * sat
+  mut g = y + (g0 - y) * sat
+  mut b = y + (b0 - y) * sat
+  # blue toward cyan, green toward olive
+  let blue = clamp01((b - r) * 2.0)
+  g += 0.05 * blue
+  b -= 0.03 * blue
+  let green = clamp01((g - Math.max(r, b)) * 3.0)
+  r += 0.04 * green
+  # split toning by the tone
+  let sh = 1.0 - smooth(0.0, 0.5, y)
+  let hi = smooth(0.5, 1.0, y)
+  r = r - 0.03 * sh + 0.05 * hi
+  g = g + 0.01 * sh + 0.025 * hi
+  b = b + 0.03 * sh - 0.05 * hi
+  # contrast in the mids, then the print's range
+  r = mix(r, smooth(0.0, 1.0, clamp01(r)), 0.4)
+  g = mix(g, smooth(0.0, 1.0, clamp01(g)), 0.4)
+  b = mix(b, smooth(0.0, 1.0, clamp01(b)), 0.4)
+  (
+    0.045 + 0.91 * clamp01(r),
+    0.045 + 0.90 * clamp01(g),
+    0.05 + 0.86 * clamp01(b),
+  )
+}
+
+# The vintage print aged: a warm, yellowed cast, the blues drained to a
+# dusty teal, the greens to olive, the whites yellowed and the blacks
+# lifted. `k` 0 is vintage as is, 1 the aging whole
+fn aged(k) {
+  fn (r0, g0, b0) {
+    let (r1, g1, b1) = vintage(r0, g0, b0)
+    let y = luma(r1, g1, b1)
+    let blue = clamp01((b1 - r1) * 2.5)
+    let green = clamp01((g1 - Math.max(r1, b1)) * 3.0)
+    let sat = 1.0 - 0.4 * blue
+    mut r = y + (r1 - y) * sat
+    mut g = y + (g1 - y) * sat
+    mut b = y + (b1 - y) * sat
+    g += 0.03 * blue
+    r += 0.09 * green
+    b -= 0.05 * green
+    let hi = smooth(0.4, 1.0, y)
+    r += 0.05
+    g += 0.02
+    b -= 0.05 + 0.07 * hi
+    let (
+      r2,
+      g2,
+      b2,
+    ) = (
+      0.09 + 0.87 * clamp01(r),
+      0.08 + 0.86 * clamp01(g),
+      0.07 + 0.8 * clamp01(b),
+    )
+    (mix(r1, r2, k), mix(g1, g2, k), mix(b1, b2, k))
+  }
+}
+
+# The colour formula of look row `l`: a function of (r, g, b), or nil
+fn colour_of(l) {
+  match l.get('colour', nil) {
+    nil => nil,
+    'sepia' => sepia,
+    'vintage' => aged(l.get('aged', 0.0)),
+    c => throw "film: look {l.name} has no colour {c}",
+  }
+}
+
+let LOOKS = ART.look.map(|l| {
+  name: l.name,
+  colour: colour_of(l),
+  amount: l.amount,
+  vignette: l.vignette,
+  grain: l.grain,
+})
+let NAMES = LOOKS.map(|l| l.name)
+let DEFAULT = NAMES[0]
+
+# Look `name`: {name, colour (a function of (r, g, b), or nil), amount,
+# vignette, grain}
+fn of(name) {
+  LOOKS.find(|l| l.name == name) ?? (throw "film: no look {name}")
+}
+
+# The colour (r, g, b), each 0 to 1, packed 0xRRGGBBAA, opaque
+fn packed((r, g, b)) {
+  let byte = |c| Math.round(clamp01(c) * 255.0)
+  byte(r) << 24 | byte(g) << 16 | byte(b) << 8 | 255
+}
+
+# The LUT of the colour formula `f` (a function of (r, g, b)), `n` cells a
+# side, as an image {w: n * n, h: n, px: packed colours, rows from the top}
+fn strip(f, n = N) {
+  let k = 1.0 / (n - 1)
+  let px = []
+  for gi in 0..n {
+    for bi in 0..n {
+      for ri in 0..n {
+        px.push(packed(f(ri * k, gi * k, bi * k)))
+      }
+    }
+  }
+  {w: n * n, h: n, px}
+}
+
+# Look `name`'s LUT (strip's), nil for a look whose colours stay as they are
+fn lut(name) {
+  let f = of(name).colour
+  f == nil ? nil : strip(f)
+}
+
+export {ART, N, LOOKS, NAMES, DEFAULT, sepia, vintage, aged, luma, of, packed, strip, lut}

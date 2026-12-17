@@ -1,0 +1,378 @@
+# The lit windows seen from afar on screen at a time with lamps:
+# render/window_dots.cul's dots on the walls the city draws
+# past its facades' tiles, each its level's `width` metres a side, in squares
+# of its `cell` tiles a side keeping the dots their distance calls for (its
+# levels), as render/dot_squares.cul draws them.
+#
+# They stand on the walls the city draws (render/city.cul's TIERS and
+# layers): nearer than CUT on its real outlines' walls (read from the
+# buildings), past it on the faces of the finest boxes made ahead
+# (render/boxes.cul), each kind of dot drawn only on its side of CUT. Across
+# the band where the city gives its outlines way to the boxes it dithers one
+# away and the other in (city.FADES); CUT is where each holds as many of the
+# pixels (city.FADE_EVEN). A dot is cut there (Scene's distance_fade over a
+# metre), not dithered across the band as the walls are: a dot a pixel
+# across moving over a dither's 4 x 4 pattern would blink.
+#
+# A tile has the dots of its side of CUT by the same rule over its own
+# distance as the city chooses its sets: within its facades' reach the city
+# shows it in its facades' tiles, whose windows are lit, and it has no dots,
+# so a tile shows its windows one way or the other; one wholly nearer than
+# CUT, the outlines' dots; one across it, both kinds; one past it, the
+# boxes' alone; one past the city's last boxes (DRAWN), where it draws no
+# building, none.
+# Where no boxes are made ahead for the scenery's light (a tool's checkout
+# whose set is not made yet: `just boxes`), there are no dots on boxes, and
+# it says so once.
+#
+#   let windows = WindowLights(view, root, tiles, |keeps| Worker(skip, keeps), ahead)
+#   windows.parts     # [(name, part)], render/budget.cul's; off the view
+#                     # with its root
+#   windows.twinkle(t)  # every frame, t s of the caller's clock: those past
+#                       # the near level twinkle (render/twinkle.cul)
+#   windows.close()   # its thread let go
+
+import boxes from './boxes.cul'
+import budget from './budget.cul'
+import city from './city.cul'
+import detail from './detail.cul'
+import ds from './dot_squares.cul'
+import lamps from './lamps.cul'
+import lens from './lens.cul'
+import wd from './window_dots.cul'
+import ww from './window_worker.cul'
+import area from '../world/area.cul'
+
+# the levels by a square's distance, none past [windows.far]'s
+let LEVELS = wd.FAR.levels + [{until: Math.inf, keep: 0.0, width: 0.0}]
+# Where the dots go from the outlines' walls to the boxes', metres from the
+# eye, and the fades that cut each kind of dot there (distance_fade's, over
+# a metre)
+let CUT = city.FADE_EVEN
+let CUTS = {outlines: (CUT + 1.0, CUT), boxes: (CUT, CUT + 1.0)}
+# The shares of the levels the outlines' dots are made at: every level's,
+# a square drawing its dots its level's width across. A tile has them within
+# CUT, or detail.HOLD past it at most, and mostly its square's level is no
+# coarser than the one at CUT * HOLD; but zoomed in, a tile held finer as the
+# view turns from it may have a coarser square, and the dots of a finer level
+# drawn that wide would give off four times the light a level. A level's
+# dots are a quarter of the last's, so the coarse ones cost a third of the
+# finest's at most.
+let KEEPS = LEVELS.filter(|l| l.keep > 0.0).map(|l| l.keep)
+# Where the city's last boxes end, past which it draws no building (its
+# last tier, none)
+let DRAWN = city.TIERS[-2].until
+# A tile's tier by the distance of its nearest point (an index): in the
+# city's facades' tiles; nearer than CUT, its farthest point too (a tile's
+# diagonal farther at most); nearer than CUT; past it; and past DRAWN. A
+# tile has the outlines' dots nearer than CUT and the boxes' where it
+# reaches past CUT, to DRAWN.
+let WITHIN = 1
+let ACROSS = 2
+let PAST = 3
+let BEYOND = 4
+let FACADES_M = city.DISTANCES.facades
+let TIERS = [
+  {until: FACADES_M},
+  {until: Math.max(FACADES_M, CUT - area.TILE * Math.sqrt(2.0))},
+  {until: CUT},
+  {until: DRAWN},
+  {until: Math.inf},
+]
+# (the city's first tier is its facades' tiles to FACADES_M, and CUT
+# lies in its real outlines', the next, the one that gives way to the boxes)
+let FIRST = city.TIERS[0]
+throw "window_lights: the city's first tier is not its facades' to FACADES_M" unless FIRST.textured &&
+  FIRST.until == FACADES_M
+throw "window_lights: CUT is not in the city's real outlines' tier" unless city.outlines(1) &&
+  city.FADING == 1 &&
+  CUT < city.TIERS[1].until
+throw "window_lights: the city's last tier draws a building" unless city.TIERS[-1].none
+throw "window_lights: the city's last boxes end before CUT" unless CUT < DRAWN
+# the boxes the dots stand on: the finest made ahead
+let TIER = boxes.TIERS[0]
+# the things whose dots a step adds, a small share of render/budget.cul's
+# time a frame: a tile of Midtown has a thousand boxes, 16 of them under a
+# millisecond of dots under the executor (64, some 3 ms); the outlines' dots
+# come made (Outlines), and a step puts that many on the screen
+let STEP = {boxes: 16, outlines: 256}
+
+# Each tile's tier for the eye, both kinds of dots reading it: a part of
+# render/budget.cul that chooses ahead of them and makes nothing. A tile in
+# view is chosen by its seen distance as the city's are (`fov()` the frame's
+# field now, render/detail.cul's scales). Neither kind gives a tile up
+# before the other has its dots: a tile goes from one side of ACROSS, where
+# both kinds have it, to the other through it (a zoom's step, or a tile
+# coming in view zoomed in, may take it across in one), and out of ACROSS
+# only once `settled()`, both kinds' squares made as the tiers now are
+# (render/dot_squares.cul's made_to), or the eye came from nowhere.
+# `chosen(s, settled)` is told each time how many times larger the tiles in
+# view are drawn, and whether they were settled.
+class Tiers {
+  new(@tiles, @fov, @settled, @chosen) {
+    # by tile: its distance, the tier it calls for (an index of TIERS; -1
+    # none yet), and its tier; how many times any tile's tier changed, and
+    # whether a tile waits in ACROSS
+    @dist = repeat(@tiles.size(), 0.0)
+    @wanted = repeat(@tiles.size(), -1)
+    @of = repeat(@tiles.size(), -1)
+    @moved = 0
+    @waiting = false
+    @warped = true
+  }
+
+  choose(eye, fwd) {
+    let fov = @fov()
+    let zoom = detail.zoom(fwd, fov)
+    let scale = detail.scales(eye, fwd, fov, zoom)
+    let changed = detail.choose_each(
+      TIERS,
+      @tiles,
+      eye,
+      @wanted,
+      @dist,
+      @warped,
+      scale:,
+    )
+    # (a tile calling for another tier now is one neither kind has made)
+    let settled = @warped || !changed && @settled()
+    self.follow(settled) if changed || @waiting && settled
+    @chosen(zoom, settled)
+    @warped = false
+  }
+
+  # each tile's tier toward the one it calls for, as far as it may go now
+  follow(settled) {
+    let mut moved = false
+    @waiting = false
+    for i, want in @wanted.enumerate() {
+      let was = @of[i]
+      continue if want == was
+      let now = settled || was != ACROSS && (was < ACROSS) == (want < ACROSS)
+        ? want
+        : ACROSS
+      @waiting = true if now != want
+      continue if now == was
+      @of[i] = now
+      moved = true
+    }
+    @moved += 1 if moved
+  }
+
+  warp() {
+    @warped = true
+  }
+
+  wrong() {
+    budget.FINER
+  }
+
+  make(_until) {}
+}
+
+# The dots on a tile's real outlines' walls, made on a thread
+# (render/window_worker.cul's Worker, `maker`; Here in the tests): its
+# buildings, those a landmark stands in place of left out, read and made
+# into the dots of each level there. A tile is asked for when a square first
+# wants it, and its square waits until its dots come (read gives nil). A
+# tile's dots are kept once made, and let go at the first other tile read
+# after the tiers put it past CUT (their rule: coarser only detail.HOLD past
+# it; a square being made reads its tiles whatever their tiers since), at
+# most those of the tiles within it then, so a square made again (another
+# level, another tile of it left out) asks for none again: the most are tile
+# 739's in Midtown, its 1,602 buildings with dots of its 3,111.
+class Outlines {
+  new(@tiles, @tiers, @maker) {
+    # by tile: its dots by level once made (nil: not kept), and whether it
+    # is asked for; and the tiles that have them kept
+    @levels = repeat(@tiles.size(), nil)
+    @asked = repeat(@tiles.size(), false)
+    @held = []
+    @at = @tiles.enumerate().map(|(t, tile)| (tile.k, t)).to_object()
+  }
+
+  # tile t's dots at `keep` (one of KEEPS), handed out a few at a time; nil
+  # while they are being made
+  read(t, keep) {
+    self.receive()
+    self.forget(t)
+    let levels = @levels[t]
+    if levels == nil {
+      self.ask(t)
+      return nil
+    }
+    let at = KEEPS.iter().position(|k| k == keep)
+    throw "window_lights: the outlines' dots asked for at {keep}, not one of {KEEPS}" if at ==
+      nil
+    ww.Dots(levels[at])
+  }
+
+  # read's, waited for
+  wait(t, keep) {
+    while true {
+      let dots = self.read(t, keep)
+      return dots if dots != nil
+      self.hold(@maker.wait())
+    }
+  }
+
+  ask(t) {
+    return if @asked[t]
+    @maker.send(@tiles[t].k)
+    @asked[t] = true
+  }
+
+  # the answers come
+  receive() {
+    while true {
+      let a = @maker.take()
+      break if a == nil
+      self.hold(a)
+    }
+  }
+
+  hold(answer) {
+    let t = @at[answer.k]
+    @asked[t] = false
+    @levels[t] = answer.levels
+    @held.push(t)
+  }
+
+  # let go of the dots of the tiles past CUT, but those of tile `reading`
+  forget(reading) {
+    for t in @held {
+      @levels[t] = nil if t != reading && @tiers.of[t] >= PAST
+    }
+    @held = @held.filter(|t| @levels[t] != nil)
+  }
+
+  dots(handed, _keep) {
+    ww.unpack(handed)
+  }
+
+  left_out(t) {
+    let tier = @tiers.of[t]
+    tier != WITHIN && tier != ACROSS
+  }
+
+  get moved() {
+    @tiers.moved
+  }
+
+  # let the thread go
+  close() {
+    @maker.close()
+  }
+}
+
+# The dots on a tile's boxes made ahead
+class Boxes {
+  new(@tiles, @tiers, @ahead) {}
+
+  read(t, _keep) {
+    @ahead.source(@tiles[t].k, TIER) ?? []
+  }
+
+  dots(bs, keep) {
+    wd.dots(bs, keep)
+  }
+
+  left_out(t) {
+    let tier = @tiers.of[t]
+    tier < ACROSS || tier == BEYOND
+  }
+
+  get moved() {
+    @tiers.moved
+  }
+}
+
+class WindowLights {
+  # `root` the node the dots hang from; `tiles` the tiles with buildings
+  # ({k, x0, y0}: render/buildings.cul's); `maker(keeps)` what makes the
+  # dots on a tile's real outlines at those shares, given KEEPS
+  # (render/window_worker.cul's Worker, given the buildings the landmarks
+  # stand in place of); `ahead` the boxes made ahead
+  # for the scenery's light (render/boxes.cul's Ahead), or nil; `fov()` the
+  # frame's field now (zoomed in, the dots in view cut as many times farther
+  # as they are drawn larger)
+  new(view, root, tiles, maker, ahead, *, shine = 1.0, fov = || lens.FOV) {
+    # Each kind of dots {dots, cut (where it is cut unzoomed, CUTS), near
+    # (whether it keeps the near side of the cut), zoom (what its cut is
+    # moved by)}. Zoomed in or out, a kind's cut goes into the other's side
+    # at once, its dots there coming as they are made, and back from it only
+    # once settled, as the tiles in ACROSS (Tiers): for a moment both kinds
+    # show there, and never neither.
+    let kinds = []
+    let settled = || kinds.all(|k| k.dots.made_to == tiers.moved)
+    let tiers = Tiers(tiles, fov, settled, fn (zoom, done) {
+      for k in kinds {
+        continue if k.zoom == zoom
+        continue unless done || k.near == (zoom > k.zoom)
+        let (gone, whole) = k.cut
+        k.dots.fade((gone * zoom, whole * zoom))
+        k.zoom = zoom
+      }
+    })
+    let size = area.TILE * wd.FAR.cell
+    let squares = ds.squares(tiles, size)
+    let dots = |source, step, fade| ds.DotSquares(
+      view,
+      root,
+      squares,
+      size,
+      LEVELS,
+      1.0,
+      lamps.look().window_lights.map(|l| l.colour),
+      source,
+      step,
+      fade:,
+      shine:,
+      twinkle: 'windows',
+      fov:,
+      world: true,
+      widest: wd.FAR.widest_px,
+    )
+    # the outlines' dots, and the boxes' where there are boxes, made first:
+    # a square's two kinds are centred on it, and Scene draws transparent
+    # nodes at one distance in the order they hang in, so the boxes' (past
+    # CUT) go behind the outlines' (render/dot_squares.cul)
+    let on_boxes = []
+    if ahead == nil {
+      println('window_lights: no boxes made ahead for this light, so no lit windows on the boxes afar (just boxes)')
+    } else {
+      on_boxes.push(dots(Boxes(tiles, tiers, ahead), STEP.boxes, CUTS.boxes))
+    }
+    @outlines = Outlines(tiles, tiers, maker(KEEPS))
+    @dots = [dots(@outlines, STEP.outlines, CUTS.outlines)] + on_boxes
+    kinds.push({dots: @dots[0], cut: CUTS.outlines, near: true, mut zoom: 1.0})
+    if ahead != nil {
+      kinds.push({dots: @dots[1], cut: CUTS.boxes, near: false, mut zoom: 1.0})
+    }
+    # the tiers chosen first, then each kind of dots, sharing a frame's time
+    # as render/budget.cul's parts of a rank do
+    let names = ['windows-outlines', 'windows-boxes']
+    @parts = [('window-tiers', tiers)] +
+      iota(@dots.size()).map(|i| (names[i], @dots[i]))
+  }
+
+  # how many nodes it shows
+  get node_count() {
+    @dots.map(|d| d.node_count).sum()
+  }
+
+  # The twinkling dots as they are at `t` seconds of the caller's clock
+  # (render/dot_squares.cul's twinkle), every frame
+  twinkle(t) {
+    for d in @dots {
+      d.twinkle(t)
+    }
+  }
+
+  # let the thread that makes the outlines' dots go
+  close() {
+    @outlines.close()
+  }
+}
+
+export {WindowLights, CUT, CUTS, KEEPS, WITHIN, ACROSS, PAST}

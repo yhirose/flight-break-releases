@@ -1,0 +1,195 @@
+# Text as the fonts draw it, whatever its language: cut into runs, each in
+# the first font that has its characters, and into the pieces a line may
+# break between. Makes values only: nothing here draws, so the tests read
+# it (render/frame.cul and render/type.cul draw the runs).
+#
+#   let faces = [letters.BUILT_IN, letters.coverage('fusion-pixel/...ttf')]
+#   letters.runs('ALT 1500 m', faces)       # [('ALT 1500 m', 0)]
+#   letters.shares(chars, faces)            # what each face loads
+#   letters.pieces('Hold it, then go')      # ['Hold ', 'it, ', 'then ', 'go']
+#   letters.pieces(s, clauses: true)        # ['Hold it, ', 'then go']
+#   letters.cut(s, w, |t| pen.text_width(t), '..')   # cut to fit `w`
+#
+# A face is anything with has(code point): a font's cmap
+# (render/cmap.cul's Coverage) or the built-in letters'.
+#
+# Where a line may break is the characters', never the language's (as
+# Unicode's line breaking has it, in short): after a space; on either side
+# of a character of a script written without spaces (Han, kana, and their
+# punctuation and full-width forms), but never before one that may not
+# start a line (a closing bracket, a comma or a full stop, a small kana, the
+# long vowel mark) nor after one that may not end one (an opening bracket).
+
+import cmap from './cmap.cul'
+import writing from '../world/writing.cul'
+
+let FONTS = Dir.embedded('art/fonts')
+
+# The built-in letters (raylib's): printable ASCII, and Latin-1's letters
+# and signs (its controls, 0x7F to 0x9F, are blanks there)
+class BuiltIn {
+  has(c) {
+    (0x20..0x7F).contains(c) || (0xA0..=0xFF).contains(c)
+  }
+}
+
+let BUILT_IN = BuiltIn()
+
+# the fonts' cmaps read, by file
+let COVERAGES = {}
+
+# The characters font `file` of `fonts` (a Dir, render/art/fonts/) has,
+# read once
+fn coverage(file, fonts = FONTS) {
+  let key = "{fonts}/{file}"
+  COVERAGES[key] ??= cmap.Coverage(fonts.read(file))
+  COVERAGES[key]
+}
+
+# `s` cut into runs [(text, i)], each character's `i` the index in `faces`
+# of the first that has it (0 when none has it: drawn as that face draws a
+# character it lacks). `first` the faces a screen loaded its characters in
+# (firsts): a character not among them goes to the first face too, as a
+# face has only the characters it was loaded with. `ascii` whether the
+# first face has all of printable ASCII (it has when it is the built-in
+# letters): a line of it one run
+fn runs(s, faces, *, first = nil, ascii = nil) {
+  # the HUD's text, every frame, and most of the menus'
+  if (ascii ?? faces[0] == BUILT_IN) && s.is_ascii() && !s.contains("\n") {
+    return [(s, 0)]
+  }
+  mut out = []
+  mut run = []
+  mut at = -1
+  for c in s.code_points() {
+    let i = first == nil
+      ? faces.iter().position(|f| f.has(c)) ?? 0
+      : first.get(c, 0)
+    if i != at && !run.empty() {
+      out.push((String.from_code_points(run), at))
+      run = []
+    }
+    at = i
+    run.push(c)
+  }
+  out.push((String.from_code_points(run), at)) unless run.empty()
+  out
+}
+
+# Which of `chars` each of `faces` is to load: [String], each the
+# characters it is the first to have (the faces after it need not)
+fn shares(chars, faces) {
+  mut out = faces.map(|_| [])
+  for c in chars.code_points() {
+    let i = faces.iter().position(|f| f.has(c))
+    out[i].push(c) if i != nil
+  }
+  out.map(|cs| String.from_code_points(cs))
+}
+
+# Each character of `shares` (shares'), by the index of the face that has
+# it first: what runs looks up before it searches the faces
+fn firsts(shares) {
+  mut out = {}
+  for (i, cs) in shares.enumerate() {
+    for c in cs.code_points() {
+      out[c] = i
+    }
+  }
+  out
+}
+
+# Whether `face` has every character of printable ASCII
+fn has_ascii(face) {
+  (0x20..0x7F).iter().all(|c| face.has(c))
+}
+
+# may not start a line: closing brackets and quotes, commas and stops,
+# the small kana and the long vowel mark
+let NO_START = (")]},.:;!?%" +
+  String.from_code_points([
+    0x3001, 0x3002, 0x3009, 0x300B, 0x300D, 0x300F, 0x3011, 0x3015, 0x3017,
+    0x3019, 0x301F, 0x30FC, 0x30FB, 0x3041, 0x3043, 0x3045, 0x3047, 0x3049,
+    0x3063, 0x3083, 0x3085, 0x3087, 0x308E, 0x30A1, 0x30A3, 0x30A5, 0x30A7,
+    0x30A9, 0x30C3, 0x30E3, 0x30E5, 0x30E7, 0x30EE, 0x30F5, 0x30F6, 0xFF01,
+    0xFF09, 0xFF0C, 0xFF0E, 0xFF1A, 0xFF1B, 0xFF1F, 0xFF3D, 0xFF5D,
+  ]))
+  .code_points()
+  .to_set()
+# may not end a line: opening brackets and quotes
+let NO_END = ("([\{" +
+  String.from_code_points([
+    0x3008, 0x300A, 0x300C, 0x300E, 0x3010, 0x3014, 0x3016, 0x3018, 0x301D,
+    0xFF08, 0xFF3B, 0xFF5B,
+  ]))
+  .code_points()
+  .to_set()
+# a clause ends after: commas and semicolons, the ideographic and
+# full-width comma, the full-width semicolon
+let CLAUSE = (",;" + String.from_code_points([0x3001, 0xFF0C, 0xFF1B]))
+  .code_points()
+  .to_set()
+
+fn space(c) {
+  c == 0x20
+}
+
+# Whether a line may break between `a` and `b`: after spaces, and either
+# side of a character written without spaces
+fn breaks(a, b) {
+  !space(b) &&
+    (space(a) ||
+      (writing.unspaced(a) || writing.unspaced(b)) &&
+        !NO_START.contains(b) &&
+        !NO_END.contains(a))
+}
+
+# `s` cut into the pieces a line may break between, each with the spaces
+# after it: joined, they are `s`. With `clauses`, only where a clause
+# ends (after a comma, say)
+fn pieces(s, *, clauses = false) {
+  let cs = s.code_points().collect()
+  mut out = []
+  mut from = 0
+  # the comma a clause's spaces follow, while they do
+  mut comma = false
+  for i in 1..cs.size() {
+    let (a, b) = (cs[i - 1], cs[i])
+    let cut = if clauses {
+      comma = CLAUSE.contains(a) || comma && space(a)
+      comma && !space(b)
+    } else {
+      breaks(a, b)
+    }
+    if cut {
+      out.push(String.from_code_points(cs.slice(from, i)))
+      from = i
+    }
+  }
+  out.push(String.from_code_points(cs.slice(
+    from,
+    cs.size(),
+  ))) if from < cs.size()
+  out
+}
+
+# `s` cut to `w` as `width` measures it, ending in `tail` when cut (the
+# spaces before it dropped): the longest cut by its characters, found by
+# halves (a few measures a label a frame)
+fn cut(s, w, width, tail) {
+  return s if width(s) <= w
+  let cs = s.code_points().collect()
+  let head = |n| "{String.from_code_points(cs.slice(0, n)).trim_end()}{tail}"
+  mut (lo, hi) = (0, cs.size())
+  while lo < hi {
+    let mid = (lo + hi + 1) / 2
+    if width(head(mid)) <= w {
+      lo = mid
+    } else {
+      hi = mid - 1
+    }
+  }
+  head(lo)
+}
+
+export {BUILT_IN, coverage, runs, shares, firsts, has_ascii, pieces, cut}

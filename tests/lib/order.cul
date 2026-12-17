@@ -1,0 +1,33 @@
+# Which of some things, each following others, goes first
+# (tools/lib/bakes.cul update: the stale bakes, each after what it reads).
+
+# {name: the set of those it follows, near or far}, of `follow` ({name:
+# [those it follows]}).
+fn ancestors(follow) {
+  let out = {}
+  for n in follow.keys() {
+    let seen = [].to_set()
+    mut todo = [...follow[n]]
+    while !todo.empty() {
+      let m = todo.pop()
+      continue if seen.contains(m)
+      seen.add(m)
+      todo.extend(follow.get(m, []))
+    }
+    out[n] = seen
+  }
+  out
+}
+
+# The one of `owed` to go next, given ancestors(): of those no other of
+# `owed` comes before (but one in a cycle with it), the first by name.
+fn next_of(owed, before) {
+  let ready = owed
+    .sorted()
+    .filter(|t| owed.all(|m| m == t ||
+      !before[t].contains(m) ||
+      before[m].contains(t)))
+  ready[0]
+}
+
+export {ancestors, next_of}

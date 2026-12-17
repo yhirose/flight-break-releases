@@ -1,0 +1,58 @@
+# Where the location's data is read from: the one
+# place that says, so every reader of data/ reads the same files.
+#
+# Run from source it is data/ beside this file, read live. Built ahead of time
+# the executable carries none of it: the data is the ny package beside the
+# executable (ny/ next to it, or Contents/Resources/ny/ in a macOS .app), its
+# package.toml and its files under data/, as dev/ny_package.sh lays them out.
+# The name handed to Dir.embedded is not a literal at the call, so culebra
+# build bakes nothing in for it (culebra docs stdlib Dir, "Embedded assets");
+# `just build` stops when a build bakes data/ in all the same.
+#
+# A built game is told apart by Sys.script being nil, as culebra has no
+# other mark of one. Code read from the REPL or a piped stdin has no script
+# either, so there importing world/ looks for a package beside culebra itself
+# and stops: run such code from a .cul file instead.
+#
+# Reads nothing but the package's own files and draws nothing: the tests read
+# it. A bake runs from source and reaches none of the package's check
+# (tests/lib/reach.cul cuts DATA's built arm), so the check changes no asset's
+# making.
+
+let SOURCE = 'data'
+
+# the newest package format this game reads (the package's `format`)
+let FORMAT = 1
+# the id of the package of the location's data, the game's own: an id that
+# begins system- is flight-break's, one of a player's package its author's
+# (dev/lib/ny.cul writes it in the package dev/ny_package.sh lays out)
+let ID = 'system-ny'
+
+# The ny package for the executable at `exe`: the Dir of its data, or a throw
+# that says what is wrong with it.
+fn packaged(exe) {
+  let here = FS.dirname(exe)
+  let roots = [FS.join(here, 'ny'), FS.join(here, '..', 'Resources', 'ny')]
+  let root = roots.find(|r| FS.exists(FS.join(r, 'package.toml')))
+  if root == nil {
+    throw "no ny package beside {exe}: looked for {roots.join(' and ')} (from source, run a .cul file: the REPL and stdin read it as a built game)"
+  }
+  check(root)
+}
+
+# The ny package laid out at `root`, its package.toml and data/: the Dir of
+# its data, or a throw that says what is wrong with it
+fn check(root) {
+  let toml = FS.join(root, 'package.toml')
+  throw "{root} has no package.toml: it is no package" unless FS.exists(toml)
+  let pkg = TOML.parse(FS.read(toml))
+  throw "{root} is the package '{pkg.id}', not {ID}" if pkg.id != ID
+  if pkg.format > FORMAT {
+    throw "{root} has format {pkg.format}, newer than the {FORMAT} this game reads"
+  }
+  Dir.disk(FS.join(root, 'data'))
+}
+
+let DATA = Sys.script == nil ? packaged(Sys.executable) : Dir.embedded(SOURCE)
+
+export {DATA, FORMAT, ID, packaged, check}

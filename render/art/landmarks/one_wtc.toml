@@ -1,0 +1,54 @@
+# One World Trade Center: a 57 m podium, then the square's corners cut back
+# all the way up, a square turning 45 degrees on its way to the 417 m roof
+# (eight tall triangles), a ring on the roof and the spire to 541 m.
+name = "One World Trade Center"
+at = [40.7130, -74.0132]
+bins = [1088469]
+
+[rings]
+# a square as wide as the footprint
+base = { square = "footprint" }
+
+[[part]]
+kind = "prism"
+ring = "base"
+z = [0, 57]
+look = "glass"
+tint = 2
+
+# the roof's square stands on the midpoints of the base's sides: both rings
+# split at their sides' midpoints, so each corner of the roof is over one
+[[part]]
+kind = "loft"
+ring = { ring = "base", split = true }
+upper = { midpoints = "base", split = true }
+z = [57, 417]
+look = "glass"
+tint = 0
+
+[[part]]
+kind = "prism"
+ring = { ngon = 8, radius = 14, start = 22.5 }
+z = [417, 424]
+look = "steel"
+
+[[part]]
+kind = "mast"
+radius = [2.2, 0.6]
+z = [424, 541]
+look = "white"
+
+# At night (README.md, the `lights` part): the spire lit white from its foot
+# to its tip, a line up each of four sides just off it, and a ring of light
+# round the roof's ring at the spire's foot
+[[part]]
+kind = "lights"
+line = [[2.6, 0, 424], [0.8, 0, 541]]
+around = 4
+colour = 27
+
+[[part]]
+kind = "lights"
+ring = { ngon = 8, radius = 14.5, start = 22.5 }
+z = [424]
+colour = 27

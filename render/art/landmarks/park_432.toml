@@ -1,0 +1,20 @@
+# 432 Park Avenue: a 28.5 m square of concrete and square windows, 426 m,
+# behind its plaza on Park Avenue; the low annex along 56th Street and the
+# west.
+name = "432 Park Avenue"
+at = [40.7616, -73.9719]
+bins = [1088817, 1035787]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 25]
+look = "masonry"
+tint = 1
+
+[[part]]
+kind = "prism"
+ring = { square = 28.5, at = [-19.3, 12] }
+z = [25, 426]
+look = "whitewall"
+tint = 1

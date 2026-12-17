@@ -1,0 +1,357 @@
+# The game's flight: the scenery seen from the pilot's eye or from outside,
+# the aircraft and its shadow before it (render/scenery.cul,
+# render/own_ship.cul), the flight stepped at 120 Hz and drawn
+# between its steps at the screen's rate (render/motion.cul),
+# with the HUD over it
+# (render/hud.cul), the aircraft heard while
+# it flies (audio/cockpit.cul: the engine, the wind, the ground, its
+# contacts; after a crash the crash alone, in the quiet before the
+# debrief), and the pause and the debrief over it once it stops
+# (render/panel.cul; the assignment screen render/assign_panel.cul).
+# What the player goes through, from the start to the debrief and again, is
+# ui/play.cul's Play: this draws it.
+#
+#   let screen = Screen(view, flight.setup('JFK 31L', 'TEB 24', start: 'final'))
+#   while !view.closing() && screen.outcome == nil {
+#     screen.frame(dt)
+#     view.present()
+#   }
+#
+# The debrief is read over the scenery and the map: the HUD goes while it is
+# up.
+#
+# The keys are the actions' (input/devices/keyboard.toml, its comments
+# saying what each does), as the player bound them (input/bindings.cul);
+# the help (?) lists them as bound.
+
+import fdm from '../sim/fdm.cul'
+import attitude from '../sim/attitude.cul'
+import daytime from '../render/daytime.cul'
+import film from '../render/film.cul'
+import assistm from '../input/assists.cul'
+import bindings from '../input/bindings.cul'
+import controls from '../input/controls.cul'
+import camera from '../input/camera.cul'
+import hud from '../render/hud.cul'
+import guidem from '../render/guide.cul'
+import pathm from '../sim/guide.cul'
+import lens from '../render/lens.cul'
+import mapm from '../render/map.cul'
+import panel from '../render/panel.cul'
+import assignp from '../render/assign_panel.cul'
+import scenerym from '../render/scenery.cul'
+import space from '../render/space.cul'
+import aircraft from '../render/aircraft.cul'
+import ownm from '../render/own_ship.cul'
+import motion from '../render/motion.cul'
+import cockpit from '../audio/cockpit.cul'
+import voicem from '../audio/voice.cul'
+import feelm from './feel.cul'
+import playm from './play.cul'
+import stamp from './stamp.cul'
+import textm from './text.cul'
+
+class Screen {
+  # `view` a Scene view, `setup` the flight's (pilots/flight.cul: its ground
+  # is made the world's, as the scenery is; its turbulence's factor is the
+  # assists', the session's); `tier` the assists it starts with
+  # (input/assists.cul; the pause switches them), `bot` the bot flies from the
+  # start, `approach_guide` it starts shown, `mute` no sound, `clouds` and
+  # `seed` the sky and `time` its time of day
+  # (render/backdrop.cul), `look` the film look the outside view is graded in
+  # (render/film.cul); `devices` what the devices are read from, the
+  # view unless a script's (input/script.cul), and `input` their actions
+  # (input/controls.cul: the game's, shared with its menus, else the
+  # player's own); `scenery` the view's (render/scenery.cul), when it has
+  # one: a view holds one, as what a second put in it would show over the
+  # first's; `shots` the folder the screenshots go to (ui/stamp.cul's
+  # shots_dir is the player's), none taken without one; `stats` shows the
+  # frames a second and the memory the process holds, at the HUD's top left
+  # (the settings' row, ui/settings.cul); `text` the game's text in the
+  # player's language (ui/text.cul), and its fonts the frame's
+  new(
+    @view,
+    setup,
+    *,
+    @tier = 'blend',
+    bot = false,
+    approach_guide = false,
+    @mute = false,
+    clouds = 'auto',
+    seed = 0,
+    time = daytime.DEFAULT,
+    look = film.DEFAULT,
+    devices = nil,
+    input = nil,
+    scenery = nil,
+    @shots = nil,
+    @stats = false,
+    text = textm.Text(),
+  ) {
+    @setup = {...setup, ground: 'world'}
+    # the game's frame follows the window, its dots whole (render/frame.cul)
+    @scenery = scenery ??
+      scenerym.Scenery(view, clouds:, seed:, fit: true, time:, look:)
+    let daylight = daytime.of(@scenery.time)
+    # the HUD, the map and the text over the view, as bright as the time
+    # has them
+    @scenery.frame.use_fonts(text.fonts('flight'), text.chars())
+    @pen = hud.FramePen(@scenery.frame, daylight.overlay)
+    @map = mapm.Map(view, daylight.overlay.map)
+    # the map shown, and its nose up (north up when not)
+    @map_shown = true
+    @map_heading_up = false
+    # the eye the scenery is drawn from and the HUD's lines on the outside
+    # view are placed by: the plate's centre, the picture's focal length in
+    # the overlay's pixels (the frame's as it is drawn, frame())
+    @eye = space.Eye(hud.W / 2.0, hud.H / 2.0, @scenery.frame.overlay_focal)
+    # the view, and which way the eye looks off the nose or round the
+    # aircraft
+    @camera = camera.Camera()
+    @voice = voicem.Voice(volume: cockpit.VOLUMES.voice)
+    # the player's feel when the devices are the view's (ui/feel.cul), the
+    # defaults unkept for a script's
+    let feel = feelm.Feel.load(devices == nil ? feelm.user_path() : nil)
+    for w in feel.warnings {
+      IO.eprintln(w)
+    }
+    @play = playm.Play(
+      @setup,
+      input ?? controls.Input(dir: devices == nil ? bindings.user_dir() : nil),
+      devices ?? view,
+      assists: assistm.assists(@tier),
+      bot:,
+      approach_guide:,
+      feel:,
+      text:,
+    )
+    @hud = hud.of(@play.session.model.ac, @play.session.takeoff_setting.trim)
+    # the aircraft seen from outside, and its shadow seen from either view
+    # (stop() takes them off), in the light of the scenery's time
+    @ship = ownm.OwnShip(
+      view,
+      aircraft.builtin(@setup.aircraft),
+      daylight.light,
+      @scenery.on_ground_bias,
+    )
+    # the ground its shadow lies on and the outside eye stays over: the
+    # flight's (the world's terrain)
+    @ground = @play.session.model.env.terrain
+    # nil: a flight with no destination, nothing drawn of one
+    @dest = @play.session.destination
+    # the approach guide's gates of the final to the destination and its
+    # flag; none with no destination, which Play.guided
+    # does not draw
+    let model = @play.session.model
+    @path = @dest == nil
+      ? nil
+      : pathm.final_path(@dest, model.env, model.ac.gear_height)
+    @flag = @dest == nil
+      ? nil
+      : guidem.Flag(@dest, pathm.field_m(@dest, model.env))
+    @sound = cockpit.CockpitSound(@play.session.model.ac)
+    @heard = @play.session.restarts
+    # the player's seconds since the screen opened, the frames' own: the
+    # clock the obstruction lights and the aircraft's own flash and the lights
+    # afar twinkle by (the scenery's, not the flight's: they go on flashing in
+    # a pause and at a Coffee Break's rate as they would outside, and nothing
+    # the flight does reads them)
+    @clock = 0.0
+    self.restart()
+  }
+
+  # From the start of the flight (the Play's motion is there already): the
+  # scenery's (a warp: what it makes next is for the start, as from
+  # nothing), the HUD's, the camera's (ahead and behind again, the view
+  # kept) and the sound's
+  restart() {
+    @scenery.making.warp()
+    @hud.restart()
+    @camera.restart()
+    @sound.stop()
+    @voice.stop()
+  }
+
+  # the HUD's notes with `stats`: the frames a second, and the memory
+  # (Sys.memory_footprint; none where the platform does not say)
+  stats_notes() {
+    return (nil, nil) unless @stats
+    let bytes = Sys.memory_footprint()
+    let held = bytes == nil ? nil : "{bytes / 1048576.0:.0f}MB"
+    ("{@view.fps()} FPS", held)
+  }
+
+  # where the picture shows the aircraft (render/motion.cul)
+  get shown() {
+    @play.shown
+  }
+
+  # nil while the flight is on, 'title' once the player leaves it
+  # (ui/play.cul)
+  get outcome() {
+    @play.outcome
+  }
+
+  get play() {
+    @play
+  }
+
+  get session() {
+    @play.session
+  }
+
+  # One frame `dt` seconds after the last: the Play's (the devices, the
+  # steps the time owes), then the picture
+  frame(dt) {
+    let play = @play
+    # as the Play decides the rewind: by the screen up as the frame began
+    let teaching = play.teaching
+    let n = play.frame(dt)
+    let ss = play.session
+    # the flight started again (Backspace, a menu): so does what is kept of it
+    if ss.restarts != @heard {
+      @heard = ss.restarts
+      self.restart()
+    }
+    # the map is the screen's: its keys are read here, after the Play polled,
+    # but not on a screen that teaches the inputs (Play.teaching)
+    if !teaching {
+      @map_shown = !@map_shown if play.input.take('map')
+      @map_heading_up = !@map_heading_up if play.input.take('map_up')
+    }
+    # the camera is the screen's too: it turns while the flight is on,
+    # whoever flies it (the hands or the bot, through a Coffee Break), by
+    # the player's time whatever the flight's rate: a long frame (a hitch)
+    # cut where the Clock cuts it before the rate (render/motion.cul), so
+    # it never jumps. While the flight is stopped it is not polled, and lets
+    # go of its holds (input/camera.cul's idle)
+    let held = Math.clamp(dt, 0.0, motion.MOST_S)
+    if play.state == 'flying' {
+      @camera.poll(held, play.input)
+    } else {
+      @camera.idle()
+    }
+    # the eye: the pilot's, or outside the aircraft drawn where the picture
+    # shows it (its zoom is its distance: the field stays the widest)
+    let shown = play.shown
+    # the player's clock the flashing lights go by (the aircraft's own and
+    # the scenery's)
+    @clock += Math.max(dt, 0.0)
+    # the aircraft outside, its shadow alone from the cockpit
+    @ship.show(body: @camera.outside)
+    @ship.flash(@clock)
+    @ship.place(shown, @ground)
+    if @camera.outside {
+      @camera.follow(shown)
+      @eye.place_at(
+        space.chase(
+          shown,
+          @camera.heading,
+          @camera.orbit,
+          @camera.dist,
+          camera.ELEV,
+          @ground,
+        ),
+        shown,
+      )
+    } else {
+      @eye.place(shown, @camera.yaw)
+    }
+    @scenery.frame.fov = lens.fov_at(@camera.field_zoom)
+    @scenery.flash(@clock)
+    # the haze thickens over the band in from the area's edge,
+    # and the HUD warns there
+    let edge_m = play.edge_m
+    @scenery.haze(edge_m)
+    let (gx, gy) = ss.air_gone
+    @scenery.drift(gx, gy)
+    let d = @eye.d
+    @scenery.draw(@eye.e, @eye.f, (-d[0], -d[1], -d[2]))
+    # the frame may have taken the window's new size in drawing; its focal
+    # length is the zoom's too, so the HUD's lines lie on the view zoomed
+    @eye.focal = @scenery.frame.overlay_focal
+    let told = play.over
+    # the approach guide, under the HUD
+    guidem.draw(@pen, @eye, ss.o, @path, @flag) if play.guided
+    @hud.draw(
+      @pen,
+      @eye,
+      ss.o,
+      ss.c,
+      ss.hands,
+      ss.bot?.phase,
+      @dest,
+      @setup.wind,
+      n * fdm.DT,
+      rate: play.rate,
+      notes: self.stats_notes(),
+      warning: play.warning(edge_m),
+      flare: play.flare,
+      stick: play.mouse_stick,
+      outside: @camera.outside,
+      lags: play.feel.lags,
+    ) unless told
+    if @map_shown {
+      @map.draw(
+        @scenery.frame,
+        @pen,
+        shown.px,
+        shown.py,
+        attitude.heading(shown),
+        @map_heading_up,
+      )
+    }
+    panel.draw(@pen, play)
+    # the assignment screen's own file: it draws through panel.cul's plate,
+    # so panel.cul cannot import it back
+    assignp.draw(@pen, play)
+    # the frame as drawn, before present() (culebra docs stdlib Scene,
+    # view.screenshot); the notice after it, so no shot shows it
+    if play.shot && @shots != nil {
+      let view = @view
+      let path = stamp.keep(
+        @shots,
+        '.png',
+        |p| view.screenshot(p),
+        prefix: 'flight-break-',
+      )
+      let dir = stamp.shown(@shots)
+      if path == nil {
+        play.tell('notice.screenshot_failed', dir:)
+      } else {
+        play.tell('notice.screenshot', file: FS.basename(path), dir:)
+      }
+    }
+    panel.notice(@pen, play)
+    # the aircraft is heard while the flight is on (not paused, not over),
+    # and its crash in the quiet after it; the steps' contacts and the
+    # autopilot's letting go are taken every frame, heard or not
+    let contacts = ss.take_contacts()
+    let let_go = ss.hands.ap.take_alarm()
+    if play.sounding && !@mute {
+      @sound.follow(ss.o, ss.c, ss.ears)
+      @sound.hear(contacts, play.rate)
+      @sound.disconnect() if let_go
+      @sound.hush() if play.wrecked
+    } else if !(play.over && @sound.hushed) {
+      # a crash rings out over its debrief (nothing else is left in it);
+      # a restart or the title stops it
+      @sound.stop()
+    }
+    # the instructor: what the Play calls said, over the debrief too; quiet
+    # while paused, the key list or the assignment screen is up
+    let said = play.take_voice()
+    if said != nil && !@mute {
+      @sound.duck(@voice.say(said))
+    }
+    @voice.stop() if ['paused', 'keys', 'assign'].contains(play.state)
+  }
+
+  stop() {
+    @sound.stop()
+    @voice.stop()
+    @ship.unload()
+  }
+}
+
+export {Screen}

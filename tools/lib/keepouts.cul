@@ -1,0 +1,75 @@
+# What the ground images keep off, as world/data/keepouts.bin holds it
+# (tools/keepouts.cul bakes it): the plan of every bridge built as a landmark
+# (tools/lib/decks.cul), where no road is painted, and each airport's flat
+# ground (tools/lib/flats.cul), which the towns keep off. Each ring is the
+# flat [x0, y0, x1, y1, ...].
+#
+# tools/ground.cul reads them here as bytes, not through the landmarks' and
+# the airports' code: its ledger (tools/lib/bakes.cul) then follows the
+# rings, and a change to a landmark or an airport that moves none of them
+# bakes keepouts.bin again to the same bytes and the ground not at all.
+#
+# The file: an i64 count of the decks' rings, each ring an i64 count of its
+# Floats and those as f64; then an i64 count of the airports, each an i64
+# count of its rings and those rings.
+
+# Rings `rings` in the order of their values to the centimetre:
+# the last digits of a ring's points, which
+# the libm moves from one machine to the next, move no ring past another (the
+# f64 bytes themselves, little end first, compared those digits first).
+# Rings the same to the centimetre keep the order they came in.
+fn in_order(rings) {
+  rings.sorted_by(|r| String.pack(
+    'i64',
+    r.map(|v| to_long(Math.round(v * 100.0)) + ORIGIN),
+    endian: 'big',
+  ))
+}
+
+# what each centimetre count is raised by, so that none is below zero and
+# their bytes, big end first, are in the order of the counts
+let ORIGIN = 1 << 62
+
+fn pack_rings(rings) {
+  String.pack('i64', [rings.size()]) +
+    rings
+      .map(|r| String.pack('i64', [r.size()]) + String.pack('f64', r))
+      .join('')
+}
+
+# The bytes of `decks` ([ring]) and `flats` ([[ring]], an airport's apart).
+fn pack(decks, flats) {
+  pack_rings(decks) +
+    String.pack('i64', [flats.size()]) +
+    flats.map(pack_rings).join('')
+}
+
+# {decks, flats} of `bytes` (pack()'s).
+fn unpack(bytes) {
+  mut at = 0
+  let i64 = fn () {
+    at += 8
+    String.unpack('i64', bytes, at: at - 8, count: 1)[0]
+  }
+  let rings = fn () {
+    let n = i64()
+    let out = []
+    for _ in 0..n {
+      let size = i64()
+      out.push(size == 0 ? [] : String.unpack('f64', bytes, at:, count: size))
+      at += 8 * size
+    }
+    out
+  }
+  let decks = rings()
+  let airports = i64()
+  let flats = []
+  for _ in 0..airports {
+    flats.push(rings())
+  }
+  throw "keepouts.bin: {bytes.size() - at} bytes past the rings" unless at ==
+    bytes.size()
+  {decks, flats}
+}
+
+export {in_order, pack, unpack}

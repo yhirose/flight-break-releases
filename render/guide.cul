@@ -1,0 +1,176 @@
+# The approach guide on the outside view: the approach
+# path's gates, a bracket either side one after another down the path (as MSFS
+# draws its landing path), and the destination's flag, which shows where the
+# runway is while it is too far to make out (as the airport signs of Garmin's
+# synthetic vision). They are placed in the world and drawn over the picture
+# as the HUD's lines are (render/hud.cul: through a pen, by the eye's camera,
+# render/space.cul's Eye), so they stay where the path is however the camera
+# turns, and show through what stands in front of them, as a HUD's symbols do.
+# The gates are magenta, the route's colour (Garmin's pathways on its
+# synthetic vision), amber off the path. The flare's cue is the HUD's own
+# (Hud.draw's `flare`), at the nose.
+#
+#   guide.draw(pen, eye, o, path, flag)
+#   guide.Flag(rwy, field_m)    the flag of a flight to runway end `rwy`
+#
+# `path` the gates (sim/guide.cul), `flag` the destination's (none if not
+# given). The caller draws it only while the player has the guide on
+# (ui/play.cul).
+
+import hud from './hud.cul'
+
+# The gates drawn: those still to fly through, within VIEW_M along the path,
+# fading from NEAR_A to FAR_A as they lie further on (the farther, the
+# smaller and the busier the ground under them)
+let VIEW_M = 6000.0
+let NEAR_A = 255
+let FAR_A = 110
+# A gate's bracket is a bar BAR_M wide in the world, so it thins as the gate
+# lies further off, as a thing there would; never thinner than a pixel nor
+# thicker than MAX_PX as the aircraft flies through it
+let BAR_M = 2.3
+let MAX_PX = 3
+# A bracket's ends, turned in from its side, as long as TICK of the gate's
+# half height
+let TICK = 0.5
+# The gates' colour: the route's magenta while the aircraft flies inside
+# them (sim/guide.cul Path.place), the HUD's amber of caution while it has
+# strayed out of them, as a sim's landing gates change colour off the path
+let ON_PATH = hud.MAGENTA
+let OFF_PATH = hud.AMBER
+
+# The flag: a white pole of POLE_H px with a pennant PENNANT_W by PENNANT_H at
+# its head, the same size however far off. The pennant is a deeper magenta
+# than the gates', to stand apart from them
+let POLE_H = 60
+let POLE = (255, 255, 255, 255)
+let PENNANT = (230, 0, 170, 255)
+let PENNANT_W = 17
+let PENNANT_H = 14
+# The runway's size on the picture (px: Flag.size_px) up to which the flag is
+# whole, and from which it is gone, fading between
+let FLAG_WHOLE_PX = 30.0
+let FLAG_GONE_PX = 45.0
+
+# The flag of runway end `rwy`, over the field at `field_m` above sea level:
+# at its landing threshold, which the HUD's destination arrow points to
+class Flag {
+  new(rwy, field_m) {
+    let (x, y) = rwy.threshold()
+    @at = (x, y, field_m)
+    # a side of the square as large as the runway
+    @side_m = Math.sqrt(rwy.len * rwy.width_m)
+  }
+
+  get at() {
+    @at
+  }
+
+  # How large the runway is on `eye`'s picture: its side over the distance
+  # from the eye, whichever way the camera looks
+  size_px(eye) {
+    let (x, y, z) = @at
+    let (ex, ey, ez) = eye.e
+    let d = Math.sqrt((x - ex) ** 2 + (y - ey) ** 2 + (z - ez) ** 2)
+    @side_m * eye.focal / Math.max(d, 1.0)
+  }
+
+  # The flag's opacity seen by `eye`, 0 once the runway can be made out
+  alpha(eye) {
+    let k = (FLAG_GONE_PX - self.size_px(eye)) / (FLAG_GONE_PX - FLAG_WHOLE_PX)
+    to_long(Math.round(255.0 * Math.clamp(k, 0.0, 1.0)))
+  }
+}
+
+# The guide of the flight whose last Obs is `o`, seen by `eye`, through
+# `pen` (the HUD's, its plate centred)
+fn draw(pen, eye, o, path, flag = nil) {
+  pen.anchor(0, 0)
+  gates(pen, eye, o, path)
+  pennant(pen, eye, flag) if flag != nil
+}
+
+# `flag` standing on its runway's threshold, upright on the picture
+fn pennant(pen, eye, flag) {
+  let alpha = flag.alpha(eye)
+  return nil if alpha == 0
+  let (x, y, z) = flag.at
+  let (ex, ey, ez) = eye.e
+  let p = eye.dir(x - ex, y - ey, z - ez)
+  return nil if p == nil
+  let (px, py) = p
+  let top = py - POLE_H
+  let pole = faded(POLE, alpha)
+  # up into the pennant's wide end and no further, so none of it shows through
+  # a fading pennant or past its side
+  let neck = top + PENNANT_H - 1
+  pen.line(px, py, px, neck, pole)
+  pen.line(px + 1, py, px + 1, neck, pole)
+  pen.triangle(
+    px,
+    top,
+    px + PENNANT_W,
+    top + PENNANT_H / 2,
+    px,
+    top + PENNANT_H,
+    faded(PENNANT, alpha),
+  )
+}
+
+# `color` at opacity `alpha`
+fn faded((r, g, b, _), alpha) {
+  (r, g, b, alpha)
+}
+
+# The gates ahead (sim/guide.cul Path.ahead), each its brackets, in the
+# colour of where the aircraft is against them
+fn gates(pen, eye, o, path) {
+  let at = path.place(o.x, o.y, o.alt)
+  let base = at.inside ? ON_PATH : OFF_PATH
+  for g in path.ahead(at.along, VIEW_M) {
+    let d = Math.sqrt((g.x - o.x) ** 2 + (g.y - o.y) ** 2)
+    let k = Math.clamp(d / VIEW_M, 0.0, 1.0)
+    let color = faded(base, to_long(NEAR_A + (FAR_A - NEAR_A) * k))
+    let px = gate_px(eye, g)
+    for (p, q) in brackets(g) {
+      seg(pen, eye, p, q, color, px)
+    }
+  }
+}
+
+# A gate's brackets, the left's three segments then the right's (as it is
+# flown through): the side, its foot's end and its head's, both turned in
+fn brackets(g) {
+  # right of the way it is flown, level
+  let (rx, ry) = (g.uy, -g.ux)
+  let (w, h) = (g.half_w, g.half_h)
+  # the point `right` m right of its middle and `up` m above it
+  let at = |right, up| (g.x + right * rx, g.y + right * ry, g.z + up)
+  [-1.0, 1.0].flat_map(fn (side) {
+    let (x, in_x) = (side * w, side * (w - TICK * h))
+    [(at(x, -h), at(x, h)), (at(x, -h), at(in_x, -h)), (at(x, h), at(in_x, h))]
+  })
+}
+
+# How many pixels wide gate `g`'s brackets are drawn, seen by `eye`: its
+# bar's width at the gate's depth before the eye
+fn gate_px(eye, g) {
+  let (_, _, c) = eye.view(g.x, g.y, g.z)
+  return MAX_PX if c <= 0.0
+  Math.clamp(to_long(Math.round(BAR_M * eye.focal / c)), 1, MAX_PX)
+}
+
+# The segment from `p` to `q` on the picture, `px` wide: as many lines side
+# by side across its run, centred on it
+fn seg(pen, eye, p, q, color, px) {
+  let l = eye.segment(p, q)
+  return nil if l == nil
+  let (x0, y0, x1, y1) = l
+  let (ox, oy) = Math.abs(x1 - x0) >= Math.abs(y1 - y0) ? (0, 1) : (1, 0)
+  for i in range(px) {
+    let k = i - (px - 1) / 2
+    pen.line(x0 + k * ox, y0 + k * oy, x1 + k * ox, y1 + k * oy, color)
+  }
+}
+
+export {draw, gate_px, Flag, VIEW_M, MAX_PX, ON_PATH, OFF_PATH, POLE_H, POLE, PENNANT}

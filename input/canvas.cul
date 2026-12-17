@@ -1,0 +1,131 @@
+# Canvas read as a view with Scene's input methods (controls.cul), so the
+# wireframe tools (dev/trainer/) fly through the same Input as the game.
+# The one file of input/ that reads a device itself. The pad's names are
+# bindings.cul's, each mapped onto Canvas's number for it.
+#
+#   let view = canvas.CanvasView()
+#   view.refresh(t)    # once a frame, before Input.poll(view, dt)
+
+import bindings from './bindings.cul'
+
+let AXES = {
+  lx: Canvas.AXIS_LX,
+  ly: Canvas.AXIS_LY,
+  rx: Canvas.AXIS_RX,
+  ry: Canvas.AXIS_RY,
+  lt: Canvas.AXIS_LT,
+  rt: Canvas.AXIS_RT,
+}
+let BUTTONS = {
+  a: Canvas.PAD_A,
+  b: Canvas.PAD_B,
+  x: Canvas.PAD_X,
+  y: Canvas.PAD_Y,
+  up: Canvas.PAD_UP,
+  down: Canvas.PAD_DOWN,
+  left: Canvas.PAD_LEFT,
+  right: Canvas.PAD_RIGHT,
+  lb: Canvas.PAD_LB,
+  rb: Canvas.PAD_RB,
+  lt: Canvas.PAD_LT,
+  rt: Canvas.PAD_RT,
+  select: Canvas.PAD_SELECT,
+  guide: Canvas.PAD_GUIDE,
+  start: Canvas.PAD_START,
+  l3: Canvas.PAD_L3,
+  r3: Canvas.PAD_R3,
+}
+
+# the names are bindings.cul's, none missing and none more
+let sorted = |xs| xs.sorted_by(|x| x)
+assert_eq(
+  sorted(AXES.keys()),
+  sorted(bindings.PAD_AXES),
+  'canvas.cul: the pad axes',
+)
+assert_eq(
+  sorted(BUTTONS.keys()),
+  sorted(bindings.PAD_BUTTONS),
+  'canvas.cul: the pad buttons',
+)
+
+class CanvasView {
+  new() {
+    @pressed = Set()
+  }
+
+  # Once a frame: the keys pressed since the last (Canvas keeps a queue
+  # where Scene answers for the frame), by the names the rows use
+  refresh(_t) {
+    @pressed = Set()
+    for k in Canvas.key_queue() {
+      @pressed.add(bindings.key_name(k))
+    }
+  }
+
+  key(name) {
+    Canvas.key(name)
+  }
+
+  key_pressed(name) {
+    @pressed.contains(name)
+  }
+
+  pad_available(index = 0) {
+    Canvas.pad_available(index)
+  }
+
+  pad_name(index = 0) {
+    Canvas.pad_name(index)
+  }
+
+  pad_axis(name, index = 0) {
+    Canvas.pad_axis(AXES[name], index)
+  }
+
+  pad(name, index = 0) {
+    Canvas.pad_held(BUTTONS[name], index)
+  }
+
+  pad_pressed(name, index = 0) {
+    Canvas.pad_pressed(BUTTONS[name], index)
+  }
+
+  joy_count() {
+    Canvas.joy_count()
+  }
+
+  joy_name(index = 0) {
+    Canvas.joy_name(index)
+  }
+
+  joy_guid(index = 0) {
+    Canvas.joy_guid(index)
+  }
+
+  joy_axes(index = 0) {
+    Canvas.joy_axes(index)
+  }
+
+  joy_buttons(index = 0) {
+    Canvas.joy_buttons(index)
+  }
+
+  joy_hats(index = 0) {
+    Canvas.joy_hats(index)
+  }
+
+  joy_axis(axis, index = 0) {
+    Canvas.joy_axis(axis, index)
+  }
+
+  joy(button, index = 0) {
+    Canvas.joy_held(button, index)
+  }
+
+  joy_hat(hat, index = 0) {
+    Canvas.joy_hat(hat, index)
+  }
+}
+
+export {CanvasView, AXES, BUTTONS}

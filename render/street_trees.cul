@@ -1,0 +1,54 @@
+# The street trees as the ground paints them and a tile near the eye stands
+# them up: where each stands, how
+# wide its crown is and in which colour, the one rule for both (of), so a
+# standing tree (render/standing_trees.cul) gives way to the crown painted
+# under it (tools/ground.cul, render/road_field.cul's CROWNS) with nothing
+# moving but the dither. The ground's images follow this file (their bake's
+# ledger, tools/lib/bakes.cul), not how the trees are stood up.
+#
+#   let bytes = data.load('trees.bin')
+#   of(bytes, k)                  # [{x, y, r, colour}], world metres
+#   reader(bytes, k).take(n)      # the same, some at a time
+
+import data from '../world/data.cul'
+import noise from '../world/noise.cul'
+import art from './ground_art.cul'
+
+let STREET = art.ART.street_trees
+# the crowns' colours, (r, g, b) each: a tree's is an index of them
+let COLOURS = STREET.colours.map(art.colour)
+let SEED = noise.seed('street_trees.colour')
+
+# Tree `t` of trees.bin (world/data.cul's trees) as it is drawn: {x, y
+# (world metres), r (the crown's radius), colour (an index of COLOURS)}, the
+# colour picked by the trunk's place, so a tree over two tiles is one.
+fn tree(t) {
+  let c = STREET.crown
+  {
+    x: t.x,
+    y: t.y,
+    r: Math.min(c.base + c.per_inch * to_float(t.dbh), c.max) / 2.0,
+    colour: noise.pick(
+      SEED,
+      to_long(Math.floor(t.x)),
+      to_long(Math.floor(t.y)),
+      COLOURS.size(),
+    ),
+  }
+}
+
+# The street trees over tile k of trees.bin (`bytes`), tree()'s
+fn of(bytes, k) {
+  data.trees(bytes, k).map(tree)
+}
+
+# of() of tile `k` in `src` (trees.bin's bytes, or a data.Tiled of it) read
+# some at a time: world/data.cul's Reader (take(n), left)
+fn reader(src, k) {
+  data.Reader(src, k, |bytes, kk, at| {
+    let (t, next) = data.tree_at(bytes, kk, at)
+    (tree(t), next)
+  })
+}
+
+export {STREET, COLOURS, of, reader}

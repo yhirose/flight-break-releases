@@ -1,0 +1,120 @@
+# Text drawn in runs of fonts (render/letters.cul's runs): the fonts a
+# screen draws in, each loaded at the sizes asked with only the characters
+# it is the first to have, the metrics (Scene's view.text_em and
+# view.text_baseline) that size a run's font by its em and set it on the
+# same baseline as the run beside it, and the runs drawn and measured.
+# render/frame.cul draws the flight's text with it beside the built-in
+# letters, render/type.cul the menus'.
+#
+#   let fonts = Fonts(view, [nil, 'fusion-pixel/...ttf'], text.chars())
+#   fonts.at(1, 14)              # the second font at 14, nil the built-in's
+#   fonts.fit(1, 10.0, 8.0)      # sized to an em of 10 px, on a baseline 8 down
+#   fonts.draw(s, x, y, r, g, b, sized)   # sized(i): run font i's
+#   fonts.width(s, sized)        #   (font, size, drop, gap after the run)
+
+import letters from './letters.cul'
+
+# the size a font is loaded at once to read its em
+let PROBE = 64
+
+class Fonts {
+  # `files` the fonts (render/art/fonts/'s) in the order a character is
+  # looked for, nil the built-in letters; `chars` every character the
+  # screen may draw (empty: printable ASCII)
+  new(@view, @files, chars = '') {
+    @faces = files.map(|f| f == nil ? letters.BUILT_IN : letters.coverage(f))
+    let all = chars.empty()
+      ? String.from_code_points(range(32, 127).collect())
+      : chars
+    @shares = letters.shares(all, @faces)
+    @first = letters.firsts(@shares)
+    @ascii = letters.has_ascii(@faces[0])
+    # the fonts loaded, by "font@size", and each font's em a size of 1
+    @loaded = {}
+    @ems = {}
+  }
+
+  # `s` cut into runs [(text, i)] of these fonts
+  runs(s) {
+    letters.runs(s, @faces, first: @first, ascii: @ascii)
+  }
+
+  # Font `i` at size `n` (a whole number), loaded once with the characters
+  # it is the first to have; nil for the built-in letters
+  at(i, n) {
+    return nil if @files[i] == nil
+    @loaded["{i}@{n}"] ??= self.load(i, n)
+    @loaded["{i}@{n}"]
+  }
+
+  # Font `i` for size `n`: at `n`, or where its characters at `n` are more
+  # than a font's atlas holds (Scene's ValueError, a very large window's
+  # lettering in a language of many characters) at the largest size that
+  # holds them, a tenth less at a time, drawn at `n` scaled up
+  load(i, n) {
+    mut m = n
+    while true {
+      try {
+        return @view.font_bytes(@faces[i].bytes, m, @shares[i])
+      } catch {kind: 'ValueError'} if m > 1 {
+        m = to_long(m * 0.9)
+      }
+    }
+  }
+
+  # Font `i`'s em at a size of 1 (1 for the built-in letters, whose em is
+  # their size)
+  em(i) {
+    return 1.0 if @files[i] == nil
+    if !@ems.has(i) {
+      # one of its characters is enough to read it by
+      let one = @shares[i].code_points().first()
+      let chars = one == nil ? '' : String.from_code_point(one)
+      let probe = @view.font_bytes(@faces[i].bytes, PROBE, chars)
+      @ems[i] = @view.text_em(PROBE, probe) / PROBE
+    }
+    @ems[i]
+  }
+
+  # How far below the top of a run in font `i` at size `n` its baseline is
+  baseline(i, n) {
+    @view.text_baseline(n, self.at(i, n))
+  }
+
+  # Font `i` sized so its em is `em` pixels, with its baseline `base` below
+  # the top of the run beside it: (font, size, how far below the top it is
+  # drawn)
+  fit(i, em, base) {
+    let n = to_long(Math.round(em / self.em(i)))
+    (self.at(i, n), n, base - self.baseline(i, n))
+  }
+
+  # The index in `files` of font `file`, nil when it is not one of them
+  index(file) {
+    @files.iter().position(|f| f == file)
+  }
+
+  # `s` with its top at (x, y) in (r, g, b), `sized(i)` run font i's (font,
+  # size, drop, gap after the run)
+  draw(s, x, y, r, g, b, sized) {
+    mut at = x
+    for (t, i) in self.runs(s) {
+      let (f, n, drop, gap) = sized(i)
+      @view.text(t, at, y + drop, n, r, g, b, f)
+      at += @view.text_width(t, n, f) + gap
+    }
+  }
+
+  # How wide `s` is drawn so, without the gap after its last run
+  width(s, sized) {
+    let runs = self.runs(s)
+    mut w = 0.0
+    for (k, (t, i)) in runs.enumerate() {
+      let (f, n, _, gap) = sized(i)
+      w += @view.text_width(t, n, f) + (k + 1 < runs.size() ? gap : 0.0)
+    }
+    w
+  }
+}
+
+export {Fonts}

@@ -1,0 +1,990 @@
+# The converted map data under data/ (made by tools/, formats in
+# data/README.md), decoded into plain values in the local plane of geo.cul.
+# Every layer is read from the bytes of its file: `load(name)` gets them
+# (from where data_dir.cul says), the decoders below turn them
+# into values; the buildings' files, too large to hold, are read a tile at a
+# time (Tiled). Coordinates come out in metres, absolute in the plane.
+
+import area from './area.cul'
+import data_dir from './data_dir.cul'
+import far from './far.cul'
+import poly from './polygon.cul'
+
+let DM = 0.1
+
+fn load(name) {
+  data_dir.DATA.read(name)
+}
+
+# `size` bytes of data/`name` from byte `at`, the rest of the file unread.
+# The file is opened at each read, so one made again under a running program
+# is read by what was read of the one before: start again.
+fn load_part(name, at, size) {
+  data_dir.DATA.read_at(name, at, size)
+}
+
+# Whether data/ holds `name`: the ground images are baked in each checkout,
+# not kept in git.
+fn has(name) {
+  data_dir.DATA.exists(name)
+}
+
+# The names of the files in data/`dir`, sorted.
+fn list(dir) {
+  data_dir.DATA.list_dir(dir)
+}
+
+# --- height grids -------------------------------------------------------------
+
+# A regular grid of values, south row first: cell (i, j) is at
+# (x0 + step * i, y0 + step * j).
+class Grid {
+  new(@nx, @ny, @x0, @y0, @step, @values) {
+    # the far edges
+    @x1 = x0 + step * to_float(nx - 1)
+    @y1 = y0 + step * to_float(ny - 1)
+  }
+
+  # bilinear height at (x, y), clamped to the grid's edge
+  at(x, y) {
+    let fx = Math.clamp((x - @x0) / @step, 0.0, to_float(@nx - 1))
+    let fy = Math.clamp((y - @y0) / @step, 0.0, to_float(@ny - 1))
+    let i = Math.min(to_long(Math.floor(fx)), @nx - 2)
+    let j = Math.min(to_long(Math.floor(fy)), @ny - 2)
+    let (u, v) = (fx - to_float(i), fy - to_float(j))
+    let k = j * @nx + i
+    (@values[k] * (1.0 - u) + @values[k + 1] * u) * (1.0 - v) +
+      (@values[k + @nx] * (1.0 - u) + @values[k + @nx + 1] * u) * v
+  }
+
+  # the value of the cell (x, y) is in: for class grids, where `at` would
+  # blend the codes; the edge cell for a point outside
+  cell(x, y) {
+    @values[self.index(x, y)]
+  }
+
+  # The class of a class grid at (x, y): of the four cells round it, the
+  # class with the most bilinear weight (as the GPU's point_majority reads the
+  # ground's images), so the cells' edges run as
+  # lines between their centres, not in steps; the first of the heaviest wins. A
+  # point past the grid's edge reads its edge cells.
+  majority(x, y) {
+    let fx = (x - @x0) / @step - 0.5
+    let fy = (y - @y0) / @step - 0.5
+    let i = Math.clamp(to_long(Math.floor(fx)), 0, @nx - 2)
+    let j = Math.clamp(to_long(Math.floor(fy)), 0, @ny - 2)
+    let k = j * @nx + i
+    let (
+      a,
+      b,
+      c,
+      d,
+    ) = (@values[k], @values[k + 1], @values[k + @nx], @values[k + @nx + 1])
+    return a if a == b && a == c && a == d
+    let u = Math.clamp(fx - to_float(i), 0.0, 1.0)
+    let v = Math.clamp(fy - to_float(j), 0.0, 1.0)
+    let (
+      wa,
+      wb,
+      wc,
+      wd,
+    ) = ((1.0 - u) * (1.0 - v), u * (1.0 - v), (1.0 - u) * v, u * v)
+    # each corner's class's whole weight; the first of the heaviest wins
+    let of_a = wa +
+      (b == a ? wb : 0.0) +
+      (c == a ? wc : 0.0) +
+      (d == a ? wd : 0.0)
+    let of_b = (a == b ? wa : 0.0) +
+      wb +
+      (c == b ? wc : 0.0) +
+      (d == b ? wd : 0.0)
+    let of_c = (a == c ? wa : 0.0) +
+      (b == c ? wb : 0.0) +
+      wc +
+      (d == c ? wd : 0.0)
+    let of_d = (a == d ? wa : 0.0) +
+      (b == d ? wb : 0.0) +
+      (c == d ? wc : 0.0) +
+      wd
+    mut best = a
+    mut most = of_a
+    if of_b > most {
+      best = b
+      most = of_b
+    }
+    if of_c > most {
+      best = c
+      most = of_c
+    }
+    best = d if of_d > most
+    best
+  }
+
+  # the index j * nx + i of the cell (x, y) is in (of a class grid, its
+  # cells spanning step from (x0, y0)); the edge cell for a point outside
+  index(x, y) {
+    let i = Math.clamp(to_long(Math.floor((x - @x0) / @step)), 0, @nx - 1)
+    let j = Math.clamp(to_long(Math.floor((y - @y0) / @step)), 0, @ny - 1)
+    j * @nx + i
+  }
+
+  # the centre (x, y) of cell k of a class grid
+  centre(k) {
+    (
+      @x0 + (to_float(k % @nx) + 0.5) * @step,
+      @y0 + (to_float(k / @nx) + 0.5) * @step,
+    )
+  }
+
+  # the steepest rise between neighbouring values, per metre
+  max_slope() {
+    let v = @values
+    mut steepest = 0.0
+    for j in range(@ny) {
+      for i in range(@nx) {
+        let k = j * @nx + i
+        steepest = Math.max(steepest, Math.abs(v[k + 1] - v[k])) if i < @nx - 1
+        steepest = Math.max(
+          steepest,
+          Math.abs(v[k + @nx] - v[k]),
+        ) if j < @ny - 1
+      }
+    }
+    steepest / @step
+  }
+
+  contains(x, y) {
+    x >= @x0 && y >= @y0 && x <= @x1 && y <= @y1
+  }
+
+  # The same grid with its values frozen, for isolates to read without a
+  # copy each: a send copies an Array a node an element, about 1 KB each.
+  shared() {
+    Grid(@nx, @ny, @x0, @y0, @step, Shared.new(@values))
+  }
+}
+
+# terrain.bin: the 100 m grid of the whole area first, then the 30 m grids
+# around the airports. Heights in metres above mean sea level.
+fn terrain(bytes) {
+  let count = String.unpack('u32', bytes, at: 0, count: 1)[0]
+  mut at = 4
+  mut grids = []
+  for _ in 0..count {
+    let dims = String.unpack('u32', bytes, at:, count: 2)
+    let f = String.unpack('f32', bytes, at: at + 8, count: 3)
+    let n = dims[0] * dims[1]
+    grids.push(Grid(
+      dims[0],
+      dims[1],
+      f[0],
+      f[1],
+      f[2],
+      String.unpack('f32', bytes, at: at + 20, count: n),
+    ))
+    at += 20 + 4 * n
+  }
+  grids
+}
+
+# far_heights.bin, the ground beyond the area (world/far.cul): {nodes: [{x0,
+# y0}], heights(n)}, the metres above the sea at node n's SIDE x SIDE places,
+# south row first.
+fn far_heights(bytes) {
+  let n = String.unpack('u32', bytes, at: 0, count: 1)[0]
+  let corners = String.unpack('f32', bytes, at: 4, count: 2 * n)
+  let at = 4 + 8 * n
+  let each = far.SIDE * far.SIDE
+  {
+    nodes: range(n)
+      .map(|k| {x0: corners[2 * k], y0: corners[2 * k + 1]})
+      .collect(),
+    heights: |k| String
+      .unpack('i16', bytes, at: at + 2 * each * k, count: each)
+      .map(|v| to_float(v) * DM),
+  }
+}
+
+# far_classes.bin (gzip) of `n` nodes: |k| node k's PX x PX NLCD classes, row
+# 0 north.
+fn far_classes(bytes, n) {
+  let all = Compress.gunzip(bytes)
+  let each = far.PX * far.PX
+  throw "far_classes.bin holds {all.size()} classes, {n} nodes want {each} each" if all.size() !=
+    each * n
+  |k| String.unpack('u8', all, at: k * each, count: each)
+}
+
+# landcover.bin: NLCD class codes (11 water, 21 to 24 developed, 41 to 43
+# forest, ..., 0 no data out at sea), one per 30 m cell, in the same Grid
+# shape (nearest cell).
+fn landcover(bytes) {
+  let dims = String.unpack('u32', bytes, at: 0, count: 2)
+  let f = String.unpack('f32', bytes, at: 8, count: 3)
+  Grid(dims[0], dims[1], f[0], f[1], f[2], String.unpack('u8', bytes, at: 20))
+}
+
+# The land cover as everything after the land tool reads it:
+# landcover.bin's Grid with
+# land.bin's cells put over it (tools/land.cul decides them). Its classes are
+# NLCD's and three of the land tool's own: LAND_FLOOR, a pier's or a wharf's
+# concrete deck over the water, LAND_MOWN, an airport's mown grass, and
+# LAND_PARK, a park's lawns and paths.
+#
+# land.bin, little-endian: u32 n, then n u32 cell indices (ascending, as
+# landcover.bin's j * nx + i), then n u8 classes.
+let LAND_FLOOR = 201
+let LAND_MOWN = 202
+let LAND_PARK = 203
+# NLCD's classes of water: open water, and no data (out at sea)
+let WET = [0, 11]
+fn wet(c) {
+  WET.contains(c)
+}
+# land.bin's cells and their classes, (Array, Array)
+fn land_cells(land_bytes) {
+  let n = String.unpack('u32', land_bytes, at: 0, count: 1)[0]
+  (
+    String.unpack('u32', land_bytes, at: 4, count: n),
+    String.unpack('u8', land_bytes, at: 4 + 4 * n, count: n),
+  )
+}
+fn land(landcover_bytes, land_bytes) {
+  let grid = landcover(landcover_bytes)
+  let (cells, classes) = land_cells(land_bytes)
+  for i in 0..cells.size() {
+    grid.values[cells[i]] = classes[i]
+  }
+  grid
+}
+
+# cover.bin (tools/cover.cul): (the Grid of landcover.bin's cells, with no
+# values, and the byte its bits start at): cell k is an obstacle when bit
+# k % 64 of the k / 64th i64 word from there is set (little-endian, so bit
+# k % 8 of byte at + k / 8).
+fn cover(bytes) {
+  let dims = String.unpack('u32', bytes, at: 0, count: 2)
+  let f = String.unpack('f32', bytes, at: 8, count: 3)
+  let want = 20 + 8 * ((dims[0] * dims[1] + 63) / 64)
+  throw "cover.bin holds {bytes.size()} bytes, {dims[0]} x {dims[1]} cells want {want}" if bytes.size() !=
+    want
+  (Grid(dims[0], dims[1], f[0], f[1], f[2], nil), 20)
+}
+
+# water_strips.bin (tools/water_strips.cul has the layout): {strips (a
+# tile), strip_m, base (a cell's first strip, -1 none), starts (a strip's
+# first word, one more at the end), words (an edge each)}.
+fn water_strips(bytes) {
+  let h = String.unpack('u32', bytes, at: 0, count: 2)
+  throw "water_strips.bin has {h[0]} cells, the area {area.NX * area.NY}" if h[0] !=
+    area.NX * area.NY
+  let strip_m = String.unpack('f32', bytes, at: 8, count: 1)[0]
+  mut at = 12
+  let base = String.unpack('i32', bytes, at:, count: h[0])
+  at += 4 * h[0]
+  let n = String.unpack('u32', bytes, at:, count: 1)[0]
+  let starts = String.unpack('i32', bytes, at: at + 4, count: n + 1)
+  at += 4 + 4 * (n + 1)
+  let count = String.unpack('u32', bytes, at:, count: 1)[0]
+  {
+    strips: h[1],
+    strip_m,
+    base,
+    starts,
+    words: String.unpack('i64', bytes, at: at + 4, count:),
+  }
+}
+
+# --- tile containers ----------------------------------------------------------
+
+# (byte offset, record count) of tile `k`'s records. The container has a
+# slot for each cell of the grid; one outside the area (world/area.cul) is
+# empty, and asking for it is an error.
+fn span(bytes, k) {
+  let n = String.unpack('u32', bytes, at: 0, count: 1)[0]
+  throw "container of {n} tiles, the grid has {area.NX * area.NY}" if n !=
+    area.NX * area.NY
+  throw "no tile {k}: it is outside the area" if k == nil || !area.has(k)
+  let e = String.unpack('u32', bytes, at: 4 + 8 * k, count: 2)
+  (4 + 8 * n + e[0], e[1])
+}
+
+# A tile container read a tile at a time, not held whole: its slots (the
+# head) are read once, a tile's records when they are asked for. The
+# buildings' files are 115 MB of which a flight reads the tiles round the eye;
+# held whole they were most of what the buildings' thread kept. A
+# tile's records run to where the next tile's begin in the file, or to its
+# end: the records follow one another with nothing between or after them, and
+# no two tiles that have any begin at the same byte (data/README.md, "Tile
+# containers"), each part read by `load_part`.
+class Tiled {
+  new(@name) {
+    # how many tiles' records were read: what a test of who reads when counts
+    @reads = 0
+    let n = String.unpack('u32', load_part(name, 0, 4), count: 1)[0]
+    throw "container of {n} tiles, the grid has {area.NX * area.NY}" if n !=
+      area.NX * area.NY
+    # each tile's (bytes from the first record, records), as its slot has them
+    @slots = String.unpack('u32', load_part(name, 4, 8 * n))
+    @first = 4 + 8 * n
+    let held = iota(n)
+      .filter(|k| @slots[2 * k + 1] > 0)
+      .sorted_by(|k| @slots[2 * k])
+    let last = data_dir.DATA.size(name) - @first
+    @sizes = repeat(n, 0)
+    for i in 0..held.size() {
+      let next = i + 1 < held.size() ? @slots[2 * held[i + 1]] : last
+      @sizes[held[i]] = next - @slots[2 * held[i]]
+    }
+  }
+
+  # how many records tile `k` has
+  count(k) {
+    throw "no tile {k}: it is outside the area" if k == nil || !area.has(k)
+    @slots[2 * k + 1]
+  }
+
+  # how many bytes tile `k`'s records are
+  size(k) {
+    self.count(k) == 0 ? 0 : @sizes[k]
+  }
+
+  # the bytes of tile `k`'s records ('' for a tile with none), read now
+  bytes(k) {
+    return '' if self.count(k) == 0
+    @reads += 1
+    load_part(@name, @first + @slots[2 * k], @sizes[k])
+  }
+}
+
+# Tile `k`'s records in `src`, a container's bytes whole or one read a tile at
+# a time (Tiled): (the bytes they are in, the byte they start at there, how
+# many).
+fn tile(src, k) {
+  return (src.bytes(k), 0, src.count(k)) if src is Tiled
+  let (start, count) = span(src, k)
+  (src, start, count)
+}
+
+# how many records tile `k` has in `src` (`tile`'s), off its slot alone
+fn count_in(src, k) {
+  src is Tiled ? src.count(k) : span(src, k)[1]
+}
+
+# The records of tile `k`: `read(at)` decodes the record at byte `at` and
+# returns it with the byte where the next one starts.
+fn records(bytes, k, read) {
+  let (start, count) = span(bytes, k)
+  mut at = start
+  mut out = []
+  for _ in 0..count {
+    let (record, next) = read(at)
+    out.push(record)
+    at = next
+  }
+  out
+}
+
+# The i16 dm pairs at `at`, n of them, as plane metres of tile k.
+fn points(bytes, k, at, n) {
+  plane_points(k, String.unpack('i16', bytes, at:, count: 2 * n))
+}
+
+# A flat array of dm about tile k's south-west corner (as a record holds an
+# outline: tools/lib/clip.cul rel_dm) as plane metres.
+fn plane_points(k, v) {
+  let (ox, oy) = area.tile_origin(k)
+  let n = v.size() / 2
+  let out = repeat(2 * n, 0.0)
+  for i in 0..n {
+    out[2 * i] = ox + to_float(v[2 * i]) * DM
+    out[2 * i + 1] = oy + to_float(v[2 * i + 1]) * DM
+  }
+  out
+}
+
+# The building of tile `k` whose record is at byte `at`, and the byte where
+# the next starts: {bin, code, year, ground, height, use, floors, class, pts},
+# `pts` the outline counter-clockwise as [x, y, ...], height 0 when unknown
+# (metres, roof above ground).
+fn building(bytes, k, at) {
+  let a = String.unpack('u32', bytes, at:, count: 1)[0]
+  let b = String.unpack('u16', bytes, at: at + 4, count: 2)
+  let g = String.unpack('i16', bytes, at: at + 8, count: 1)[0]
+  let h = String.unpack('u16', bytes, at: at + 10, count: 1)[0]
+  let c = String.unpack('u8', bytes, at: at + 12, count: 4)
+  let n = String.unpack('u16', bytes, at: at + 16, count: 1)[0]
+  let rec = {
+    bin: a,
+    code: b[0],
+    year: b[1],
+    ground: to_float(g) * DM,
+    height: to_float(h) * DM,
+    use: c[0],
+    floors: c[1],
+    class: String.from_bytes(c.slice(2, 4).filter(|x| x != 0)),
+    pts: points(bytes, k, at + 18, n),
+  }
+  (rec, record_end(bytes, at))
+}
+
+# The byte after the building record at `at`: an 18-byte head, its point count
+# at +16, 4 bytes a point.
+fn record_end(bytes, at) {
+  at + 18 + 4 * String.unpack('u16', bytes, at: at + 16, count: 1)[0]
+}
+
+# The buildings of tile `k` (see `building`) in `src`, one file of them
+# (`tile`'s: its bytes, or a Tiled).
+fn buildings(src, k) {
+  let (bytes, start, count) = tile(src, k)
+  mut at = start
+  mut out = []
+  for _ in 0..count {
+    let (b, next) = building(bytes, k, at)
+    out.push(b)
+    at = next
+  }
+  out
+}
+
+# The buildings of tile `k` whose numbers are in the Set `bins`, as an object
+# from number to building: a record's number and its point count are all that
+# is read of the others.
+fn find_buildings(src, k, bins) {
+  let (bytes, start, count) = tile(src, k)
+  let out = {}
+  mut at = start
+  for _ in 0..count {
+    let bin = String.unpack('u32', bytes, at:, count: 1)[0]
+    out[bin] = building(bytes, k, at)[0] if bins.contains(bin)
+    at = record_end(bytes, at)
+  }
+  out
+}
+
+# The buildings of tile `k` whose first corner lies in one of the `boxes`
+# ((x0, x1, y0, y1) each): the others are passed over on that corner alone,
+# so the few buildings near some places are found in a tile of thousands
+# without decoding them all.
+fn buildings_from(src, k, boxes) {
+  let (bytes, start, count) = tile(src, k)
+  let (ox, oy) = area.tile_origin(k)
+  # the box round them all, to pass over most corners in one test
+  let (u0, u1) = (boxes.map(|b| b[0]).min(), boxes.map(|b| b[1]).max())
+  let (v0, v1) = (boxes.map(|b| b[2]).min(), boxes.map(|b| b[3]).max())
+  let out = []
+  mut at = start
+  for _ in 0..count {
+    let p = String.unpack('i16', bytes, at: at + 18, count: 2)
+    let (x, y) = (ox + to_float(p[0]) * DM, oy + to_float(p[1]) * DM)
+    if x >= u0 && x <= u1 && y >= v0 && y <= v1 {
+      for (x0, x1, y0, y1) in boxes {
+        if x >= x0 && x <= x1 && y >= y0 && y <= y1 {
+          out.push(building(bytes, k, at)[0])
+          break
+        }
+      }
+    }
+    at = record_end(bytes, at)
+  }
+  out
+}
+
+# The buildings of tile `k` in the files `parts` (Buildings'), a few at a
+# time: a tile of Queens has 15,000 of them, 80 ms to read at once. `left` is
+# how many remain, `read(n)` reads up to n more, the files in turn. Given
+# blocks.bin (`blocks`, as `tile` takes a file), each building also has
+# `block`, its block's number in the tile, and `frame`, the block's
+# (`tile_blocks`), for the boxes afar (render/city.cul). A file's records of
+# the tile are read with the first of them and let go with the last: a reader
+# made and never read (a tier of nothing's, render/city.cul's Job) reads no
+# byte, and the readers of a patch's tiles hold the one being read.
+class BuildingReader {
+  new(@parts, @k, @blocks = nil) {
+    @left = parts.map(|src| count_in(src, k)).sum()
+    # the file being read (an index of `parts`; none yet), the bytes its
+    # records of the tile are in (nil between files), where the next record
+    # is there and how many of the file's are left
+    @file = -1
+    @bytes = nil
+    @at = 0
+    @here = 0
+    # the tile's record of the blocks (nil until the first building is
+    # read), and how many of its buildings are read
+    @tile = nil
+    @taken = 0
+  }
+
+  # the next file that has records of the tile, its bytes read (one has:
+  # some are left)
+  open() {
+    @file += 1
+    while count_in(@parts[@file], @k) == 0 {
+      @file += 1
+    }
+    let (bytes, start, count) = tile(@parts[@file], @k)
+    @bytes = bytes
+    @at = start
+    @here = count
+  }
+
+  read(n) {
+    mut out = []
+    while out.size() < n && @left > 0 {
+      if @blocks != nil && @tile == nil {
+        @tile = tile_blocks(@blocks, @k, @left)
+      }
+      self.open() if @bytes == nil
+      let (b, at) = building(@bytes, @k, @at)
+      if @tile != nil {
+        let block = @tile.of[@taken]
+        b.block = block
+        b.frame = @tile.frames[block]
+      }
+      out.push(b)
+      @at = at
+      @left -= 1
+      @here -= 1
+      @taken += 1
+      @bytes = nil if @here == 0
+    }
+    out
+  }
+}
+
+# blocks.bin's step of a way: a quarter turn in 65536
+let WAY_STEP = Math.pi / 2.0 / 65536.0
+
+# The way of the edges summed as (c, s) (world/polygon.cul's edge_sums) in
+# `steps` to a quarter turn (WAY_STEPs unless told), 0 to steps - 1: a way a
+# hair under a quarter turn is no turn, as a square's edges' sums can come
+# out.
+fn way_steps(c, s, *, steps = 65536) {
+  to_long(Math.round(poly.way(c, s) / (Math.pi / 2.0 / to_float(steps)))) %
+    steps
+}
+
+# Tile k's record of blocks.bin (tools/blocks.cul makes it; the layout is in
+# data/README.md) for its `n` buildings: {of (each building's block, in the
+# order BuildingReader reads them), frames (each block's)}. A block's frame is
+# {way, ux, uy, u0, u1, v0, v1}: the way its buildings' edges run (radians,
+# from 0 to a quarter turn), that way's cosine and sine, and the span of its
+# buildings' corners along the way (u = x ux + y uy) and across it
+# (v = y ux - x uy), metres, x and y from the tile's south-west corner. Stops
+# when the record is not of `n` buildings: the buildings were made again and
+# the blocks were not.
+fn tile_blocks(src, k, n) {
+  let (bytes, at, count) = tile(src, k)
+  let head = count == 0 ? [0, 0] : String.unpack('u16', bytes, at:, count: 2)
+  if head[0] != n {
+    throw "blocks.bin has {head[0]} buildings of tile {k}, the buildings' files {n}: make it again (tools/blocks.cul)"
+  }
+  return {of: [], frames: []} if n == 0
+  let m = head[1]
+  let of = String.unpack('u16', bytes, at: at + 4, count: n)
+  let ways = String.unpack('u16', bytes, at: at + 4 + 2 * n, count: m)
+  let spans = String.unpack(
+    'i16',
+    bytes,
+    at: at + 4 + 2 * n + 2 * m,
+    count: 4 * m,
+  )
+  let frames = range(m).map(fn (i) {
+    let way = to_float(ways[i]) * WAY_STEP
+    let s = |j| to_float(spans[4 * i + j])
+    {
+      way,
+      ux: Math.cos(way),
+      uy: Math.sin(way),
+      u0: s(0),
+      u1: s(1),
+      v0: s(2),
+      v1: s(3),
+    }
+  })
+  {of, frames: frames.collect()}
+}
+
+# The buildings of the whole area: the five boroughs' (buildings.bin, NYC's
+# footprints) and the rest of the area's (buildings_out.bin, Overture's),
+# a tile's of both together, the city's first. The files are kept apart on
+# disk, so that a new release of either does not rewrite the other in git,
+# and apart in memory, so that no reader pays for a copy of them joined.
+let BUILDING_FILES = ['buildings.bin', 'buildings_out.bin']
+# The first number of buildings_out.bin's buildings: the City's BINs are
+# under 10^7, Overture's 2^31 and up (tools/overture.cul).
+let OUT_BIN0 = 0x80000000
+
+class Buildings {
+  # `parts`: the files, in the order of BUILDING_FILES, each its bytes or a
+  # Tiled (`tile`); `blocks`: blocks.bin so, or nil for buildings without
+  # their blocks
+  new(@parts, @blocks = nil) {}
+
+  # how many buildings tile `k` has
+  count(k) {
+    @parts.map(|src| count_in(src, k)).sum()
+  }
+
+  # every building of tile `k` (see `building`)
+  of(k) {
+    @parts.flat_map(|src| buildings(src, k))
+  }
+
+  # the buildings of tile `k` whose numbers are in the Set `bins`, as an
+  # object from number to building
+  find(k, bins) {
+    let out = {}
+    for src in @parts {
+      for bin, b in find_buildings(src, k, bins) {
+        out[bin] = b
+      }
+    }
+    out
+  }
+
+  # the buildings of tile `k` whose first corner lies in one of the `boxes`
+  # (`buildings_from`)
+  near(k, boxes) {
+    @parts.flat_map(|src| buildings_from(src, k, boxes))
+  }
+
+  # the buildings of tile `k` a few at a time; with `blocks`, each with its
+  # block (the blocks must have been given)
+  reader(k, *, blocks = false) {
+    throw 'these buildings were given no blocks' if blocks && @blocks == nil
+    BuildingReader(@parts, k, blocks ? @blocks : nil)
+  }
+}
+
+# What the buildings' files were made of, their notes in one line: an asset
+# made from them (obstructions.bin, solids.bin) keeps it in its own notes, so
+# that one left behind when the buildings are made again is told.
+fn buildings_made_of() {
+  ['buildings', 'buildings_out'].map(|name| {
+    let m = TOML.parse(load("{name}.meta.toml"))
+    let kv = m.keys().sorted().map(|k| "{k}={m[k]}").join(';')
+    "{name}:{kv}"
+  }).join('|')
+}
+
+# Throws unless the asset `name` (its notes data/<name>.meta.toml) was made of
+# the buildings as they are (`buildings_made_of`), naming `tool` to make it
+# again.
+fn check_made_of_buildings(name, tool) {
+  let meta = TOML.parse(load("{name}.meta.toml"))
+  throw "{name} was made of other buildings: make it again ({tool})" if meta.get(
+    'made_of',
+    nil,
+  ) !=
+    buildings_made_of()
+}
+
+# The buildings of the whole area (Buildings), read from data/ a tile at a
+# time as they are asked for; with `blocks`, with their blocks too
+# (blocks.bin, for the boxes afar).
+fn load_buildings(*, blocks = false) {
+  Buildings(
+    BUILDING_FILES.map(|name| Tiled(name)),
+    blocks ? Tiled('blocks.bin') : nil,
+  )
+}
+
+# roads.bin's flags (world/data/README.md): a bridge, a tunnel, in the two
+# bits from ROAD_SURFACE_SHIFT the surface, an index of ROAD_SURFACES (the
+# tracks' own: every other road is paved), and whether its traffic goes one
+# way, against its line's direction if ROAD_AGAINST too
+let (ROAD_BRIDGE, ROAD_TUNNEL) = (2, 4)
+let ROAD_SURFACE_SHIFT = 3
+let (ROAD_ONEWAY, ROAD_AGAINST) = (32, 64)
+let ROAD_SURFACES = ['paved', 'dirt', 'gravel', 'grass']
+# roads.bin's classes (ranks) of a highway, a ramp (between highways) and a
+# track (of the woods and the fields)
+let (ROAD_HIGHWAY, ROAD_RAMP, ROAD_TRACK) = (1, 4, 5)
+
+# the flags of surface `name` (one of ROAD_SURFACES)
+fn surface_flags(name) {
+  let i = ROAD_SURFACES.index_of(name)
+  throw "unknown road surface {name}" if i < 0
+  i << ROAD_SURFACE_SHIFT
+}
+
+# The flags of a road going `way` (roads()'s oneway: 0 both ways, 1 along its
+# points, -1 against them).
+fn oneway_flags(way) {
+  return 0 if way == 0
+  ROAD_ONEWAY | (way < 0 ? ROAD_AGAINST : 0)
+}
+
+# Whether road `r` (roads()) is on the ground, on neither a bridge nor in a
+# tunnel: a road the ground's images draw and houses and lamps line.
+fn on_ground(r) {
+  !r.bridge && !r.tunnel
+}
+
+# roads.bin, the road pieces of tile `k`: {class, sidewalk, place, bridge,
+# tunnel, surface, oneway, lanes, width, along, length, pts}, `class` its
+# rank (1 highway, 2 major road, 3 street, 4 ramp, 5 track), `sidewalk`
+# whether it has one each side, `place` the land cover (an NLCD class) its
+# sidewalks are made for, 0 for none (render/road_field.cul sidewalk_of),
+# `bridge` and `tunnel` whether it is on one (on_ground),
+# `surface` one of ROAD_SURFACES, `oneway` 0 if its traffic goes both ways,
+# 1 one way along its points, -1 one way against them, `lanes` its lanes
+# with markings (0: none marked), `along` how far along its whole road the
+# piece begins and `length` the whole road's (metres), so every tile can
+# measure along a road the same way. `src` is `tile`'s: the bytes, or a Tiled.
+fn roads(src, k) {
+  let reader = road_reader(src, k)
+  reader.take(reader.left)
+}
+
+# The records of tile `k` in `src` (`tile`'s: the bytes, or a Tiled) read
+# some at a time, for a reader that has a frame's budget to keep
+# (render/road_marks.cul's and render/street_trees.cul's Builders):
+# `read(bytes, k, at)` decodes the record at byte `at` of `bytes` and returns
+# it with the byte where the next one starts.
+class Reader {
+  new(src, @k, @read) {
+    let (bytes, start, count) = tile(src, k)
+    @bytes = bytes
+    @at = start
+    # how many are still to read
+    @left = count
+  }
+
+  # The next `n` records, fewer at the end ([] once all are read).
+  take(n) {
+    let out = []
+    while @left > 0 && out.size() < n {
+      let (record, next) = @read(@bytes, @k, @at)
+      out.push(record)
+      @at = next
+      @left -= 1
+    }
+    out
+  }
+}
+
+# roads() of tile `k` in `src` read some at a time (Reader)
+fn road_reader(src, k) {
+  Reader(src, k, road_at)
+}
+
+# The road of tile `k` whose record is at byte `at` of `bytes`, and the byte
+# where the next begins.
+fn road_at(bytes, k, at) {
+  let (cls, flags, lanes, place) = String.unpack('u8', bytes, at:, count: 4)
+  let width = String.unpack('u16', bytes, at: at + 4, count: 1)[0]
+  let (along, length) = String.unpack('f32', bytes, at: at + 6, count: 2)
+  let n = String.unpack('u16', bytes, at: at + 14, count: 1)[0]
+  let road = {
+    class: cls,
+    sidewalk: place != 0,
+    place,
+    bridge: flags & ROAD_BRIDGE != 0,
+    tunnel: flags & ROAD_TUNNEL != 0,
+    surface: ROAD_SURFACES[flags >> ROAD_SURFACE_SHIFT & 3],
+    oneway: cond {
+      flags & ROAD_ONEWAY == 0 => 0,
+      flags & ROAD_AGAINST != 0 => -1,
+      _ => 1,
+    },
+    lanes,
+    width: to_float(width) * DM,
+    along,
+    length,
+    pts: points(bytes, k, at + 16, n),
+  }
+  (road, at + 16 + 4 * n)
+}
+
+# streams.bin: the stream pieces of tile `k`: {mtfcc, pts}.
+fn streams(bytes, k) {
+  records(bytes, k, fn (at) {
+    let h = String.unpack('u16', bytes, at:, count: 2)
+    ({mtfcc: h[0], pts: points(bytes, k, at + 4, h[1])}, at + 4 + 4 * h[1])
+  })
+}
+
+# trees.bin: the street trees within its reach of tile `k` (their crowns,
+# their shadows): {dbh, x, y}, the trunk's diameter in inches at breast
+# height (0 unknown).
+fn trees(bytes, k) {
+  let reader = Reader(bytes, k, tree_at)
+  reader.take(reader.left)
+}
+
+# The tree of tile `k` whose record is at byte `at` of `bytes`, and the byte
+# where the next begins.
+fn tree_at(bytes, k, at) {
+  let dbh = String.unpack('u8', bytes, at:, count: 1)[0]
+  let p = points(bytes, k, at + 1, 1)
+  ({dbh, x: p[0], y: p[1]}, at + 5)
+}
+
+# The `count` rings of tile `k` at byte `at`, each a u16 vertex count and its
+# i16 dm pairs: (the rings as flat [x, y, ...] arrays, the byte after them).
+fn rings_at(bytes, k, at, count) {
+  mut p = at
+  mut rings = []
+  for _ in 0..count {
+    let n = String.unpack('u16', bytes, at: p, count: 1)[0]
+    rings.push(points(bytes, k, p + 2, n))
+    p += 2 + 4 * n
+  }
+  (rings, p)
+}
+
+# water.bin and parks.bin: the polygons of tile `k`: {kind, rings}, each
+# ring a flat [x, y, ...] array; fill a polygon's rings even-odd.
+fn polygons(bytes, k) {
+  records(bytes, k, fn (start) {
+    let h = String.unpack('u16', bytes, at: start, count: 2)
+    let (rings, next) = rings_at(bytes, k, start + 4, h[1])
+    ({kind: h[0], rings}, next)
+  })
+}
+
+# surfaces.bin (tools/surfaces.cul): the pieces of tile `k` of the water whose
+# surface is flat, {body, level, rings}: the body's number (0 the sea, then
+# the lakes; its pieces in every tile share it), its surface in metres above
+# mean sea level, and the piece's rings, filled even-odd.
+fn surfaces(bytes, k) {
+  records(bytes, k, fn (start) {
+    let level = String.unpack('f32', bytes, at: start, count: 1)[0]
+    let h = String.unpack('u16', bytes, at: start + 4, count: 2)
+    let (rings, next) = rings_at(bytes, k, start + 8, h[1])
+    ({body: h[0], level, rings}, next)
+  })
+}
+
+# cut_cells.bin (tools/mesh.cul): the cells of tile `k`'s finest terrain mesh
+# that a line cuts (a lake's shore, a steep road's bench: world/cut.cul) and
+# those whose ground the grids give otherwise than it is drawn, in `src`
+# (`tile`'s: the bytes, or a Tiled): {cell, xy, z, tris}, the cell (row-major
+# from the south-west), its points as a flat [x, y, ...] array in metres from
+# the tile's south-west corner, their heights, and its triangles as indices
+# into them, three each, counter-clockwise.
+fn cut_cells(src, k) {
+  let (bytes, start, count) = tile(src, k)
+  mut at = start
+  range(count).map(fn (_) {
+    let ((cell, n, t), next) = cut_head(bytes, at)
+    let xy = String.unpack('f32', bytes, at: at + 6, count: 2 * n)
+    let z = String.unpack('f32', bytes, at: at + 6 + 8 * n, count: n)
+    let tris = String.unpack('u16', bytes, at: at + 6 + 12 * n, count: 3 * t)
+    at = next
+    {cell, xy, z, tris}
+  }).collect()
+}
+
+# The cells of tile `k` that cut_cells.bin has, their records' heads alone.
+fn cut_cell_keys(src, k) {
+  let (bytes, start, count) = tile(src, k)
+  mut at = start
+  range(count).map(fn (_) {
+    let ((cell, _, _), next) = cut_head(bytes, at)
+    at = next
+    cell
+  }).collect()
+}
+
+# The head of the cut_cells.bin record at `at`, (cell, points, triangles),
+# and the byte where the next starts.
+fn cut_head(bytes, at) {
+  let h = String.unpack('u16', bytes, at:, count: 3)
+  ((h[0], h[1], h[2]), at + 6 + 12 * h[1] + 6 * h[2])
+}
+
+# benches.bin's flags (world/data/README.md): a pad, a building's lot, its
+# line closed
+let BENCH_PAD = 1
+
+# benches.bin (tools/benches.cul): the benches of the steep roads and the
+# pads of the buildings on slopes whose ground reaches tile `k`
+# (world/benches.cul), in `src` (`tile`'s): {half, xy, h, closed}, the half
+# width of the bench's top (metres; a pad's 0), its middle line as a flat [x,
+# y, ...] in decimetres from the tile's south-west corner (the units the
+# terrain's cells are cut in, tools/mesh.cul), its height at each point,
+# metres above mean sea level, and whether it is a pad (its line a
+# building's lot, a ring round it, closed).
+fn benches(src, k) {
+  let (bytes, start, count) = tile(src, k)
+  mut at = start
+  range(count).map(fn (_) {
+    let (half, n, flags) = String.unpack('u16', bytes, at:, count: 3)
+    let xy = String
+      .unpack('i32', bytes, at: at + 6, count: 2 * n)
+      .map(|v| to_float(v))
+    let h = String.unpack('f32', bytes, at: at + 6 + 8 * n, count: n)
+    at += 6 + 12 * n
+    {half: to_float(half) * DM, xy, h, closed: flags & BENCH_PAD != 0}
+  }).collect()
+}
+
+# terrain/<tile>.bin (tools/mesh.cul): the tile's meshes, one per distance,
+# each {stride, vertices, index_count, positions, normals, uvs, indices,
+# walls}: the byte strings are what Scene's Mesh.load takes (f32 xyz, f32 xyz,
+# f32 uv, u16), the vertices in Scene's axes relative to the tile's centre at
+# height 0. `walls` {vertices, positions, normals}: the walls' triangles
+# (world/cut.cul walled), a vertex a corner, drawn apart from the ground
+# image (render/terrain.cul). The byte strings are views into the file's
+# bytes, not copies, and keep them all alive while one is held: a tile is
+# read again each time a patch it is in is made, and a copy is garbage only
+# the collector reclaims, as Strings are not counted.
+fn terrain_mesh(k) {
+  let bytes = Compress.gunzip(load("terrain/{k:04}.bin"))
+  let n = String.unpack('u32', bytes, at: 0, count: 1)[0]
+  mut at = 4 + 16 * n
+  range(n).map(fn (m) {
+    let h = String.unpack('u32', bytes, at: 4 + 16 * m, count: 4)
+    let (v, i, w) = (h[1], h[2], h[3])
+    let take = fn (size) {
+      let part = bytes.slice(at, at + size)
+      at += size
+      part
+    }
+    {
+      stride: h[0],
+      vertices: v,
+      index_count: i,
+      positions: take(12 * v),
+      normals: take(12 * v),
+      uvs: take(8 * v),
+      indices: take(2 * i),
+      walls: {vertices: w, positions: take(12 * w), normals: take(12 * w)},
+    }
+  }).collect()
+}
+
+# pavement.bin (tools/pavement.cul): each airport's taxiways and aprons,
+# {airport: [{ring, tris}, ...]}, one per piece of pavement: `ring` a flat
+# [x, y, ...] array, counter-clockwise, `tris` its triangles as indices into
+# it, three each, counter-clockwise. Pieces meet along shared seams (every
+# corner of a seam is in both), and a piece that reaches a runway goes a
+# little under it.
+fn pavement(bytes) {
+  let out = {}
+  mut at = 4
+  for _ in 0..String.unpack('u32', bytes, at: 0, count: 1)[0] {
+    let name = bytes.slice(at, at + 4).to_string().trim_end("\0")
+    let count = String.unpack('u32', bytes, at: at + 4, count: 1)[0]
+    at += 8
+    out[name] = range(count).map(fn (_) {
+      let n = String.unpack('u32', bytes, at:, count: 1)[0]
+      let ring = String.unpack('f32', bytes, at: at + 4, count: 2 * n)
+      at += 4 + 8 * n
+      let t = String.unpack('u32', bytes, at:, count: 1)[0]
+      let tris = String.unpack('u16', bytes, at: at + 4, count: 3 * t)
+      at += 4 + 6 * t
+      {ring, tris}
+    }).collect()
+  }
+  out
+}
+
+# Whether (x, y) is inside the rings, filled even-odd (world/polygon.cul).
+let inside = poly.inside
+
+export {Reader, road_reader, tree_at, BENCH_PAD, building, LAND_FLOOR, LAND_MOWN, LAND_PARK, WET, wet, land_cells, land, DM, OUT_BIN0, ROAD_BRIDGE, ROAD_TUNNEL, ROAD_ONEWAY, ROAD_AGAINST, ROAD_SURFACES, ROAD_HIGHWAY, ROAD_RAMP, ROAD_TRACK, surface_flags, oneway_flags, on_ground, plane_points, load, load_part, has, list, Grid, terrain, terrain_mesh, far_heights, far_classes, landcover, cover, water_strips, span, Tiled, BUILDING_FILES, Buildings, load_buildings, buildings_made_of, check_made_of_buildings, buildings, find_buildings, buildings_from, BuildingReader, WAY_STEP, way_steps, tile_blocks, roads, streams, trees, polygons, surfaces, cut_cells, cut_cell_keys, benches, pavement, inside}

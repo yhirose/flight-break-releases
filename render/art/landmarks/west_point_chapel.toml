@@ -1,0 +1,68 @@
+# The Cadet Chapel at West Point, on the hillside 90 m over the river (the
+# Academy's book of the chapel, 1958): granite, a cross of the nave, the
+# transepts 22 m (72 ft) across and the chancel to the south under steep
+# slate roofs, and the square tower over the crossing to 44 m (145 ft), 19 m
+# (61 ft) over the roofs, and its four pinnacles; to the south-east, the low
+# quarters joined to it. The plan is the outline in OpenStreetMap
+# (© OpenStreetMap contributors), at its middle, x east. A box is [x0, x1,
+# y0, y1].
+name = "Cadet Chapel"
+at = [41.390169, -73.959935]
+angle = 0
+ground = 80.5
+
+[rings]
+tower = { box = [-12.4, -0.3, 3.4, 15.4] }
+
+# the low quarters
+[[part]]
+kind = "prism"
+ring = { box = [-12.6, 5.8, -6.9, 3.4] }
+z = [0, 10]
+look = "ashlar"
+
+[[part]]
+kind = "prism"
+ring = { points = [[3.7, -11.0], [6.2, -22.7], [12.8, -28.6], [21.6, -18.9], [5.9, -4.9]] }
+z = [0, 10]
+look = "ashlar"
+
+# the nave
+[[part]]
+kind = "prism"
+ring = { box = [-12.2, -0.5, 15.4, 54.3] }
+z = [0, 18]
+look = "ashlar"
+roof = { gable = 7.6, ridge = 1, look = "dark" }
+
+# the transepts
+[[part]]
+kind = "prism"
+ring = { box = [-16.0, 7.2, 3.4, 15.4] }
+z = [0, 18]
+look = "ashlar"
+roof = { gable = 7.6, ridge = 1, look = "dark" }
+
+# the chancel
+[[part]]
+kind = "prism"
+ring = { box = [-10.2, 1.4, -11.4, 3.4] }
+z = [0, 16]
+look = "ashlar"
+roof = { gable = 6, ridge = 1, look = "dark" }
+
+[[part]]
+kind = "prism"
+ring = "tower"
+z = [0, 44.2]
+look = "ashlar"
+
+# the pinnacles on the tower's corners: walls, not thin members, so they
+# shrink with distance as the tower does
+[[part]]
+kind = "loft"
+at = [[-12.4, 3.4], [-0.3, 3.4], [-0.3, 15.4], [-12.4, 15.4]]
+ring = { square = 1.2 }
+upper = { square = 0.3 }
+z = [44.2, 47.5]
+look = "stone"

@@ -1,0 +1,10 @@
+source = "landcover.bin (USGS NLCD 2021) with land.bin (tools/land.cul) over it, classes by tools/cover.toml"
+nx = 2800
+ny = 5134
+x0 = -66000.0
+y0 = -17000.0
+step = 30.0
+obstacle_classes = [22, 23, 24, 41, 42, 43, 52, 90, 95, 201]
+obstacle_cells = 10068108
+open_cells = 4307092
+area = "f42bee69a16d"

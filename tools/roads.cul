@@ -1,0 +1,368 @@
+# Roads of the whole area, cut to the tiles: NYC Street Centerline (NYC Open
+# Data) for the five boroughs, OpenStreetMap (tools/lib/osm.cul) around them.
+# Written to world/data/roads.bin (layout: world/data/README.md).
+#
+#   culebra --jit tools/roads.cul [--refresh]
+#
+# Lines are simplified to 0.5 m and cut to the tile grown by 16 m, so a wide
+# road does not end short at the edge. A record is a road's class (its rank:
+# 1 highway, 2 major road, 3 street, 4 ramp, 5 track), its flags (a bridge,
+# a tunnel, the surface, one way: world/data.cul ROAD_*), its lanes with
+# markings and the place its sidewalks are made for (the land cover it runs
+# on, 0 for none). Outside the City, a way's class, width, sidewalk,
+# structure, surface, direction and marked lanes come from its tags and
+# tools/roads.toml.
+
+import units from '../sim/units.cul'
+import data from '../world/data.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import socrata from './lib/socrata.cul'
+import tiger from './lib/tiger.cul'
+import osm from './lib/osm.cul'
+import duckdb from './lib/duckdb.cul'
+import clip from './lib/clip.cul'
+import tiled from './lib/tiled.cul'
+import structures from '../world/structures.cul'
+import fields from '../render/road_field.cul'
+
+let CSCL = 'inkn-q76z'
+let MARGIN = 16.0
+let TOLERANCE = 0.5
+# NYC Street Centerline rw_type (1 street, 2 highway, 9 ramp; 3 and 4 are
+# below, the rest are paths, steps, alleys and ferries) -> the class,
+# whether it has sidewalks (a street; a ramp has a shoulder, which its edge
+# line marks) and the width when the City gives none (m).
+let CSCL_ROAD = {
+  '1': {class: 3, sidewalk: true, width: 10.0},
+  '2': {class: data.ROAD_HIGHWAY, sidewalk: false, width: 22.0},
+  '9': {class: data.ROAD_RAMP, sidewalk: false, width: 8.0},
+}
+# The City's bridges (rw_type 3) and tunnels (4) -> their flag. Each is a
+# structure, not a kind of road: it carries the road it joins
+# (world/structures.cul), that road's class, as wide as the City gives it
+# or else as that road; with no sidewalk, as a bridge or a tunnel outside the
+# City has none (sidewalk_of: the ground draws a bridge's road bare). One that
+# joins no road, a footbridge in a park joined to its paths alone, is left
+# out.
+let CSCL_STRUCTURE = {'3': data.ROAD_BRIDGE, '4': data.ROAD_TUNNEL}
+let OSM = TOML.parse(FS.read("{FS.dirname(Sys.script)}/roads.toml"))
+
+# The built classes, the least dense first: the places a road's sidewalks
+# are made for (ground.toml's [roads.sidewalk])
+let BUILT = fields.PLACES
+
+let buckets = tiled.empty()
+let stats = {
+  mut lines: 0,
+  mut pieces: 0,
+  mut vertices: 0,
+  mut nyc: 0,
+  mut osm: 0,
+  mut sidewalks: {},
+  mut structures_left_out: 0,
+}
+
+# Cut one polyline (plane coordinates) into the tile records.
+fn emit(cls, flags, lanes, place, width_m, pts) {
+  let (
+    pieces,
+    vertices,
+  ) = tiled.put_line(
+    buckets,
+    pts,
+    TOLERANCE,
+    MARGIN,
+    |n, along, length| String.pack('u8', [cls, flags, lanes, place]) +
+      String.pack('u16', [clip.dm(width_m)]) +
+      String.pack('f32', [along, length]) +
+      String.pack('u16', [n]),
+  )
+  stats.lines += 1 if pieces > 0
+  stats.pieces += pieces
+  stats.vertices += vertices
+  if pieces > 0 && place != 0 {
+    let key = to_string(place)
+    stats.sidewalks[key] = stats.sidewalks.get(key, 0) + 1
+  }
+}
+
+# --- the five boroughs --------------------------------------------------------
+
+# The City's trafdir (the traffic's direction: FT with the line, TF against
+# it, TW both ways, NV no traffic) -> its way (world/data.cul roads' oneway)
+let CSCL_DIRECTION = {FT: 1, TF: -1, TW: 0, NV: 0}
+
+# The flags of a row's trafdir `v` (CSCL_DIRECTION; none when it gives none):
+# a value the City has not used before stops the tool rather than reading as
+# both ways.
+fn cscl_direction(v) {
+  return 0 if v == nil
+  let k = to_string(v)
+  throw "the City's trafdir {k} is not one of {CSCL_DIRECTION.keys()}" unless CSCL_DIRECTION.has(k)
+  data.oneway_flags(CSCL_DIRECTION[k])
+}
+
+# A row of the City's number of travel lanes as the lanes marked, 0 when it
+# gives none.
+fn cscl_lanes(v) {
+  v == nil ? 0 : Math.clamp(to_long(to_float(v)), 0, 255)
+}
+
+let landcover = data.landcover(data.load('landcover.bin'))
+
+# The land cover classes of a line (plane points), read every sample_m along
+# it at each segment's middles: [class].
+fn cover_along(pts) {
+  let out = []
+  for i in 0..pts.size() / 2 - 1 {
+    let (
+      x0,
+      y0,
+      x1,
+      y1,
+    ) = (pts[2 * i], pts[2 * i + 1], pts[2 * i + 2], pts[2 * i + 3])
+    let len = Math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2)
+    let n = Math.max(1, to_long(len / OSM.sample_m))
+    for s in 0..n {
+      let f = (to_float(s) + 0.5) / to_float(n)
+      out.push(landcover.cell(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f))
+    }
+  }
+  out
+}
+
+# The land along line `pts` (cover_along): {built, of} how many of its
+# samples are of each of BUILT, of how many.
+fn land_along(pts) {
+  let cover = cover_along(pts)
+  let built = repeat(BUILT.size(), 0)
+  for c in cover {
+    let j = BUILT.index_of(c)
+    built[j] += 1 if j >= 0
+  }
+  {built, of: cover.size()}
+}
+
+# Whether most of `land` (land_along's) is built land (BUILT).
+fn on_built_land(land) {
+  mut n = 0
+  for b in land.built {
+    n += b
+  }
+  2 * n > land.of
+}
+
+# The place a road along `land` (land_along's) with sidewalks has them made
+# for: the built class most of its built land
+# is, the denser on a tie, the least dense (houses') on none.
+fn place_of(land) {
+  mut best = BUILT[0]
+  mut most = 0
+  for i, c in BUILT.enumerate() {
+    let n = land.built[i]
+    if n > 0 && n >= most {
+      best = c
+      most = n
+    }
+  }
+  best
+}
+
+# the City's roads and structures, in its order: {structure, class,
+# sidewalk, flags (a structure's), direction (its flags of CSCL_DIRECTION),
+# lanes, width (a structure's the City's alone, 0 for none), lines}
+let nyc = []
+let nyc_version = socrata.each_page(CSCL, 'the_geom,rw_type,streetwidth,trafdir,number_travel_lanes', 'the_geom', 100.0, fn (feats) {
+  for f in feats {
+    let g = f.geometry
+    continue if g == nil
+    let kind = to_string(f.properties.rw_type)
+    let road = CSCL_ROAD.get(kind, nil)
+    let structure = CSCL_STRUCTURE.get(kind, nil)
+    continue if road == nil && structure == nil
+    let w = f.properties.streetwidth == nil
+      ? 0.0
+      : to_float(f.properties.streetwidth) * units.FT
+    let lines = g.type == 'MultiLineString' ? g.coordinates : [g.coordinates]
+    nyc.push({
+      structure: road == nil,
+      class: road == nil ? 0 : road['class'],
+      sidewalk: road != nil && road.sidewalk,
+      flags: road == nil ? structure : 0,
+      direction: cscl_direction(f.properties.trafdir),
+      lanes: cscl_lanes(f.properties.number_travel_lanes),
+      width: w > 0.0 || road == nil ? w : road.width,
+      lines: lines.map(clip.project_pairs),
+    })
+  }
+  println("  {nyc.size()} of the City's lines fetched")
+})
+let carried = structures.carried(nyc)
+for i, it in nyc.enumerate() {
+  let road = it.structure ? carried[i] : it
+  if road == nil {
+    stats.structures_left_out += 1
+    continue
+  }
+  for pts in it.lines {
+    emit(
+      road['class'],
+      it.flags | it.direction,
+      it.lanes,
+      it.sidewalk ? place_of(land_along(pts)) : 0,
+      it.width > 0.0 ? it.width : road.width,
+      pts,
+    )
+    stats.nyc += 1
+  }
+}
+println("  {stats.lines} lines of the City")
+
+# --- around the boroughs -------------------------------------------------------
+
+# The leading number of a tag's value ('3', '7.5 m', '2;3'), nil for none.
+fn number(v) {
+  let head = v.split(';')[0].split(' ')[0].split("'")[0]
+  return nil if head.empty()
+  try {
+    to_float(head)
+  } catch e {
+    nil
+  }
+}
+
+# A length tag's metres: '7.5', '7.5 m', or in feet ('24 ft', "24'").
+fn metres(v) {
+  let n = number(v)
+  return nil if n == nil
+  v.contains('ft') || v.contains("'") ? n * units.FT : n
+}
+
+# Whether a tag says yes: present, and not 'no'.
+fn says(v) {
+  v != '' && v != 'no'
+}
+
+# Whether a way has a sidewalk by its tags: true, false, or nil when they do
+# not say ('separate' is one mapped as a way of its own: there is one).
+fn tagged_sidewalk(t) {
+  let one = |v| v == 'no' || v == 'none'
+    ? false
+    : ['both', 'left', 'right', 'yes', 'separate'].contains(v) ? true : nil
+  let both = one(t['sidewalk:both']) ?? one(t.sidewalk)
+  return both if both != nil
+  let (l, r) = (one(t['sidewalk:left']), one(t['sidewalk:right']))
+  return nil if l == nil && r == nil
+  (l ?? false) || (r ?? false)
+}
+
+# A way's direction: 0 both ways, 1 one way along its points, -1 against
+# them, by its oneway tag, else its kind's (a motorway is one way).
+fn oneway_of(kind, t) {
+  return 1 if ['yes', '1', 'true'].contains(t.oneway)
+  return -1 if t.oneway == '-1'
+  return 0 if t.oneway == 'no'
+  kind.get('oneway', false) ? 1 : 0
+}
+
+# A way's lanes, by its lanes tag, else its kind's usual (one way or not).
+fn lanes_of(kind, t) {
+  let lanes = number(t.lanes) ?? 0.0
+  return to_long(Math.round(lanes)) if lanes >= 1.0
+  oneway_of(kind, t) != 0 ? kind.get('oneway_lanes', kind.lanes) : kind.lanes
+}
+
+# A way's metres across: its width tag, else its lanes' and shoulders'.
+fn width_of(kind, t) {
+  let w = metres(t.width) ?? 0.0
+  return w if w > 0.0
+  to_float(lanes_of(kind, t)) * kind.lane + kind.shoulders
+}
+
+# A way's lanes with markings: its lanes
+# where its kind is `marked` (OpenStreetMap's lanes counts the marked ones),
+# none on a kind that is not (a residential street, a track).
+fn marked_lanes(kind, t) {
+  kind.get('marked', false) ? Math.clamp(lanes_of(kind, t), 0, 255) : 0
+}
+
+# A way's surface (world/data.cul ROAD_SURFACES): paved for a kind with no
+# `surface`, else as its tags say by roads.toml's [surface], else the kind's.
+fn surface_of(kind, t) {
+  let none = kind.get('surface', nil)
+  return 'paved' if none == nil
+  OSM.surface.surface.get(t.surface, nil) ??
+    OSM.surface.tracktype.get(t.tracktype, nil) ??
+    none
+}
+
+# A way's flags: on a bridge or in a tunnel as its tags say; its surface
+# beside them.
+fn flags_of(kind, t) {
+  let surface = data.surface_flags(surface_of(kind, t))
+  return data.ROAD_TUNNEL | surface if says(t.tunnel)
+  return data.ROAD_BRIDGE | surface if says(t.bridge)
+  surface
+}
+
+# The place a way's sidewalks are made for (place_of), 0 for none: where its
+# tags say it has one or, when they do not, as its kind's `sidewalk` decides
+# (none on a bridge or in a tunnel, which the ground draws bare).
+fn sidewalk_of(kind, t, pts) {
+  return 0 if says(t.tunnel) || says(t.bridge)
+  let tagged = tagged_sidewalk(t)
+  return 0 if tagged == false || tagged == nil && kind.sidewalk != 'built'
+  let land = land_along(pts)
+  return 0 if tagged == nil && !on_built_land(land)
+  place_of(land)
+}
+
+# the state each way was first read from: an extract holds whole the ways
+# that cross its border, so the next state's has them again
+let owner = {}
+let osm_versions = {}
+for code in tiger.STATES {
+  let (path, version) = osm.roads(code)
+  osm_versions[osm.EXTRACTS[code]] = version
+  for row in FS.read(path).split("\n") {
+    continue if row.empty()
+    let f = row.split("\t")
+    let first = owner.get(f[0], code)
+    continue if first != code
+    owner[f[0]] = code
+    let kind = OSM.highway[f[1]]
+    let t = range(osm.TAGS.size()).map(|i| (osm.TAGS[i], f[2 + i])).to_object()
+    let pts = clip.project_pairs(duckdb.wkt_pairs(f[f.size() - 1]))
+    emit(
+      kind['class'],
+      flags_of(kind, t) | data.oneway_flags(oneway_of(kind, t)),
+      marked_lanes(kind, t),
+      sidewalk_of(kind, t, pts),
+      width_of(kind, t),
+      pts,
+    )
+    stats.osm += 1
+  }
+  println("  {code}: {stats.lines} lines so far")
+}
+
+FS.write("{common.DATA}/roads.bin", tiled.pack(buckets))
+notes.write(
+  'roads',
+  {
+    source: 'NYC Street Centerline (OTI) and OpenStreetMap (Geofabrik extracts)',
+    nyc_url: "https://data.cityofnewyork.us/d/{CSCL}",
+    nyc_version,
+    osm_licence: 'ODbL 1.0: © OpenStreetMap contributors',
+    osm: osm_versions,
+    lines: stats.lines,
+    pieces: stats.pieces,
+    vertices: stats.vertices,
+    nyc_lines: stats.nyc,
+    nyc_structures_left_out: stats.structures_left_out,
+    osm_lines: stats.osm,
+    sidewalk_lines: stats.sidewalks,
+  },
+)
+println("roads: {stats}, {FS.stat("{common.DATA}/roads.bin").size} bytes")

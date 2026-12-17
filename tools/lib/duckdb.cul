@@ -1,0 +1,34 @@
+# The one way the tools run duckdb (docs/development.md, "Making the map
+# data: duckdb"): the command `duckdb`, or the binary FLIGHT_DUCKDB names,
+# with the spatial and httpfs extensions loaded from duckdb's own folder, or
+# from the folder FLIGHT_DUCKDB_EXTENSIONS names (a machine whose duckdb is
+# not installed, as a downloaded binary in the cache).
+
+# The duckdb run: FLIGHT_DUCKDB's, unset or empty the command `duckdb`
+# (Sys.env gives '' for an unset one).
+fn bin() {
+  Sys.env('FLIGHT_DUCKDB').presence() ?? 'duckdb'
+}
+
+fn run(sql) {
+  let ext = Sys.env('FLIGHT_DUCKDB_EXTENSIONS')
+  let head = ext.empty() ? '' : "SET extension_directory = '{ext}';\n"
+  Proc.run(
+    [bin(), '-no-agent', '-c', head + "LOAD spatial; LOAD httpfs;\n" + sql],
+    check: true,
+    stdout: 'inherit',
+    stderr: 'inherit',
+  )
+}
+
+# A line duckdb writes as text (ST_AsText), "LINESTRING (lon lat, lon lat,
+# ...)", as [[lon, lat], ...].
+fn wkt_pairs(s) {
+  let open = s.index_of('(')
+  s.slice(open + 1, s.size() - 1).split(', ').map(fn (pair) {
+    let sp = pair.index_of(' ')
+    [to_float(pair.slice(0, sp)), to_float(pair.slice(sp + 1, pair.size()))]
+  })
+}
+
+export {bin, run, wkt_pairs}

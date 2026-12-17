@@ -1,0 +1,14 @@
+# Units: sim/ integrates in SI (metres, seconds, kilograms, radians); its
+# Obs and its inputs also speak degrees and knots, and people read feet
+# and feet per minute. These convert between them. The one place they are
+# defined.
+
+let G = 9.80665            # m/s^2, standard gravity
+let KT = 0.514444          # m/s per knot
+let FT = 0.3048            # m per foot
+let FPM = 196.85           # ft/min per m/s
+let NM = 1852.0            # m per nautical mile
+let D2R = Math.pi / 180.0  # rad per degree
+let R2D = 180.0 / Math.pi  # degrees per rad
+
+export {G, KT, FT, FPM, NM, D2R, R2D}

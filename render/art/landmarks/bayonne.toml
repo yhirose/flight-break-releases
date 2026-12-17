@@ -1,0 +1,84 @@
+# The Bayonne Bridge: x from Staten Island to Bayonne over the Kill Van Kull.
+# Its two trussed ribs 22.6 m apart, grey steel, spring from pins 503.5 m
+# apart a few metres over the water; the lower chord a parabola to 88 m, the
+# upper 11 m over it at the crown and 21 m at the pins, 99 m high. The
+# roadway raised (2019) to 65.5 m clear passes through the ribs, hung from
+# them over the middle and on posts on them toward the ends, then on the
+# raised abutments (30 m beyond the pins) and the approaches.
+#
+# Between its towers' (abutments') outlines in OpenStreetMap (© OpenStreetMap
+# contributors), the line from one to the other.
+name = "Bayonne Bridge"
+at = [40.641854, -74.142215]
+angle = 72.41
+kind = "arch"
+span = 503.5
+end = 281.75
+
+# Two 12 ft (3.66 m) lanes each way, shoulders 4 ft inside and 8 ft
+# outside (NJDOT STIP, Route 440), either side of a tall concrete median
+# barrier (ENR, "The Bayonne Bridge's New and Higher Road Deck"; NJDOT
+# STIP), a concrete barrier with a steel rail along each edge, the
+# suspenders outside it (photographed: Commons "Bayonne Bridge nb
+# approaching arch, Oct. 2024.jpg", "Crossing Bayonne Bridge.jpg"). The
+# shared path on the east side (-y), out past the rib over a maintenance
+# walk, and a maintenance walk out past the west rib (WSP, "Bayonne Bridge
+# Navigational Clearance Project"), each carried out past the deck's edge,
+# their fences not drawn (a strip starts from the deck's edge).
+[deck]
+# between the ribs
+width = 22.6
+z = [65.5, 68.5]
+look = "concrete"
+roadways = [
+  # two 12 ft lanes (NJDOT STIP); the place across of the main span's
+  # narrower shoulders estimated
+  { y = -5.2, width = 7.3, lanes = 2, way = 1 },
+  { y = 5.2, width = 7.3, lanes = 2, way = -1 },
+]
+strips = [
+  # the median barrier (ENR); its size estimated from the photographs
+  { y = 0, width = 0.8, z = [0, 1.07], look = "concrete" },
+  # the edges' barriers inside the ribs (the photographs above); estimated
+  { y = -10.1, width = 0.6, z = [0, 1.07], look = "concrete" },
+  { y = 10.1, width = 0.6, z = [0, 1.07], look = "concrete" },
+  # the shared path out from the east rib, 12 ft (NJDOT STIP; ENR says
+  # 10 ft), about level with the roadway; its depth estimated
+  { y = -13.13, width = 3.66, z = [-0.4, 0.05], look = "concrete", road = "sidewalk" },
+  # the west maintenance walk out from the west rib (WSP); its width and
+  # depth estimated
+  { y = 11.9, width = 1.2, z = [-0.3, 0], look = "steel" },
+]
+
+# the rib's depth at the crown and at the springs
+[rib]
+y = [-11.3, 11.3]
+spring = 6.6
+crown = 87.7
+depth = [11.4, 20.6]
+flare = 2.0
+panel = 25
+diagonals = "v"
+radius = { chord = 1.2, web = 0.7 }
+look = "steel"
+
+[hangers]
+radius = 0.4
+look = "steel"
+
+[bracing]
+every = 2
+clear = 6
+radius = 0.7
+look = "steel"
+
+[abutment]
+length = 30
+width = 30
+top = 65.5
+look = "concrete"
+
+[approach]
+ends = [[[864, 0, 16.7]], [[1054, 0, 5.3]]]
+look = "concrete"
+piers = { every = 75, size = 5, look = "concrete" }

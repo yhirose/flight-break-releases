@@ -1,0 +1,287 @@
+# What is held on each device now, and what went down, named as the binding
+# rows name the inputs (bindings.cul): a key "e", a pad's "lb" or "lx", a
+# joystick's button 3, axis 1, hat "up". The screens that teach the inputs
+# read it (the key list, ui/keymap.cul: a mark lights while its input is
+# held; the assignment screen: a row lights, and the input to bind is
+# listened for), so a device with no picture can be learned by pressing.
+#
+#   let h = Held()
+#   h.poll(view, dt, joy: input.joy_index)  # once a frame, after Input.poll
+#   h.now('joystick')      # {buttons: Set, axes: Set, hat: Set}
+#   h.pressed('gamepad')   # the same, what went down at this poll
+#   h.mark()               # the axes' baseline: where they are now
+#   h.moved('joystick')    # the axes moved from the baseline
+#   h.lit('keyboard', b)   # the actions of Bindings `b` held now
+#   h.bound('keyboard', b, 'buttons', 'e')  # the actions of `b` an input does
+#   h.works('gamepad', b, 'buttons', 'a')   # whether it works those screens
+#
+# An axis is held while it is off where it rests: a pad's stick more than
+# `moved` of its travel either way, its trigger past half. A joystick's axes
+# rest nowhere known (a throttle lever stays where it was left), so one is
+# held while it moves (more than `stir` between two polls, and `lit_s`
+# seconds after) and goes down as it gets `moved` from its baseline. The
+# baseline is where the axes were at mark(), or when the device was first
+# seen (the pad plugged in, another joystick read: another GUID). It serves
+# only "moved from where it was": moved() as a screen listens, and a
+# joystick's axis going down; it says nothing of where an axis rests.
+
+import bindings from './bindings.cul'
+
+fn none() {
+  {buttons: Set(), axes: Set(), hat: Set()}
+}
+
+# The ways of hat 0 its `bits` hold
+fn ways(bits) {
+  bindings.HAT.filter(|h| bits & bindings.HAT_BITS[h] != 0).to_set()
+}
+
+# The actions whose inputs work the screens that teach the inputs: the
+# menus' (up and down move their rows, left and right their tabs), the key
+# list's and the pause's (they close it). Pressed there, such an input
+# works the screen; it never finds itself (switches the tab, moves the
+# cursor to its row)
+let WORKS = [...bindings.MENU, 'help', 'pause']
+
+# The actions of a keyboard's Bindings `b` the keys `keys` (a Set, without
+# their modifiers) do with the modifiers `mods` held, as the flight reads
+# them (input/controls.cul's poll): of the rows naming a key, those naming
+# the most of the modifiers held
+fn keyed(b, keys, mods) {
+  return Set() if keys.empty()
+  mut by_key = {}
+  for action, ins in b.rows('buttons') {
+    for i in ins {
+      let (need, key) = bindings.chord(i)
+      continue unless keys.contains(key) && need.all(|m| mods.contains(m))
+      by_key[key] ??= []
+      by_key[key].push((action, need.size()))
+    }
+  }
+  mut out = Set()
+  for _, fits in by_key {
+    let most = fits.map(|(_, n)| n).max()
+    for (action, n) in fits {
+      out.add(action) if n == most
+    }
+  }
+  out
+}
+
+# Whether a pad's axis `a` at `x` is off rest
+fn pad_off(a, x, moved) {
+  a == 'lt' || a == 'rt' ? x > 0.0 : Math.abs(x) > moved
+}
+
+class Held {
+  # `moved` of an axis's travel -1..1 is an axis meant; a joystick's axis
+  # moving more than `stir` between polls is held, and `lit_s` seconds after
+  new(*, moved = 0.5, @stir = 0.02, @lit_s = 0.4) {
+    @far = moved
+    @t = 0.0
+    @on = {keyboard: none(), gamepad: none(), joystick: none()}
+    @down = {keyboard: none(), gamepad: none(), joystick: none()}
+    @mods_on = []
+    @pad = false    # a pad was read at the last poll
+    @joy = nil      # the GUID of the joystick read at the last poll
+    @pad_x = {}     # each pad axis at the last poll
+    @joy_x = []     # each joystick axis at the last poll
+    @pad_base = {}  # each pad axis at mark()
+    @joy_base = []  # each joystick axis at mark()
+    @lit_to = {}    # a joystick's axis -> until when it is held
+  }
+
+  # Once a frame, `dt` seconds after the last, from `view` (Scene's input
+  # methods, or input/script.cul's); `joy` the view's index of the joystick
+  # read (Input.joy_index), nil for none
+  poll(view, dt, *, joy = nil) {
+    @t += dt
+    let was = @on
+    @on = {}
+    @down = {}
+    @mods_on = bindings.MODIFIERS.filter(|m| view.key(m))
+    self.keyboard(view)
+    self.gamepad(view)
+    self.joystick(view, joy, was.joystick)
+  }
+
+  keyboard(view) {
+    @on.keyboard = {
+      buttons: bindings.KEYS.filter(|k| view.key(k)).to_set(),
+      axes: Set(),
+      hat: Set(),
+    }
+    @down.keyboard = {
+      buttons: bindings.KEYS.filter(|k| view.key_pressed(k)).to_set(),
+      axes: Set(),
+      hat: Set(),
+    }
+  }
+
+  gamepad(view) {
+    let on = view.pad_available()
+    if !on {
+      @pad = false
+      @on.gamepad = none()
+      @down.gamepad = none()
+      return
+    }
+    let xs = bindings.PAD_AXES.map(|a| (a, view.pad_axis(a))).to_object()
+    # a pad first seen: its baseline where it is, no axis gone off rest
+    @pad_base = xs unless @pad
+    let off = bindings.PAD_AXES.filter(|a| pad_off(a, xs[a], @far)).to_set()
+    let off_was = @pad
+      ? bindings.PAD_AXES.filter(|a| pad_off(a, @pad_x[a], @far)).to_set()
+      : off
+    @on.gamepad = {
+      buttons: bindings.PAD_BUTTONS.filter(|b| view.pad(b)).to_set(),
+      axes: off,
+      hat: Set(),
+    }
+    @down.gamepad = {
+      buttons: bindings.PAD_BUTTONS.filter(|b| view.pad_pressed(b)).to_set(),
+      axes: off.diff(off_was),
+      hat: Set(),
+    }
+    @pad = true
+    @pad_x = xs
+  }
+
+  # `was` what it held at the last poll
+  joystick(view, i, was) {
+    if i == nil {
+      @joy = nil
+      @on.joystick = none()
+      @down.joystick = none()
+      return
+    }
+    let xs = iota(view.joy_axes(i)).map(|a| view.joy_axis(a, i))
+    let guid = view.joy_guid(i)
+    let first = guid != @joy
+    if first {
+      # another device: its baseline where it is, nothing held before
+      @joy_base = xs
+      @joy_x = xs
+      @lit_to = {}
+    }
+    for a, x in xs.enumerate() {
+      @lit_to[a] = @t + @lit_s if Math.abs(x - @joy_x[a]) > @stir
+    }
+    let far = self.moved_joy(xs)
+    let far_was = first ? far : self.moved_joy(@joy_x)
+    let now = {
+      buttons: iota(view.joy_buttons(i)).filter(|b| view.joy(b, i)).to_set(),
+      axes: iota(xs.size()).filter(|a| @lit_to.get(a, -1.0) > @t).to_set(),
+      hat: ways(view.joy_hat(0, i)),
+    }
+    let before = first ? now : was
+    @on.joystick = now
+    @down.joystick = {
+      buttons: now.buttons.diff(before.buttons),
+      axes: far.diff(far_was),
+      hat: now.hat.diff(before.hat),
+    }
+    @joy = guid
+    @joy_x = xs
+  }
+
+  # The joystick's axes at `xs` `moved` or more from the baseline
+  moved_joy(xs) {
+    let base = @joy_base
+    iota(Math.min(xs.size(), base.size()))
+      .filter(|a| Math.abs(xs[a] - base[a]) >= @far)
+      .to_set()
+  }
+
+  # What is held now on `kind` ('keyboard', 'gamepad', 'joystick'):
+  # {buttons, axes, hat}, each a Set of inputs as the rows name them (a
+  # keyboard's keys, its modifiers among them, as its buttons); nothing on
+  # a device it does not read (the mouse, whose wheel is never held)
+  now(kind) {
+    @on.get(kind, nil) ?? none()
+  }
+
+  # What went down at the last poll, the same way: a key or button pressed,
+  # a pad's axis gone off rest, a joystick's axis gone `moved` from its
+  # baseline, a hat's way pressed
+  pressed(kind) {
+    @down.get(kind, nil) ?? none()
+  }
+
+  # The axes' baseline where they are now, as a screen begins to listen:
+  # what moved() (and a joystick's axis going down) measures from
+  mark() {
+    @pad_base = @pad_x
+    @joy_base = @joy_x
+  }
+
+  # A pad's or the joystick's axes `moved` or more from the baseline
+  moved(kind) {
+    match kind {
+      'gamepad' => {
+        return Set() unless @pad
+        bindings
+          .PAD_AXES
+          .filter(|a| Math.abs(@pad_x[a] - @pad_base[a]) >= @far)
+          .to_set()
+      },
+      'joystick' => @joy == nil ? Set() : self.moved_joy(@joy_x),
+      _ => Set(),
+    }
+  }
+
+  # The modifiers held, in MODIFIERS' order
+  mods() {
+    @mods_on
+  }
+
+  # `key` with the other modifiers held, as a keyboard row names it
+  # ("shift+e"; Shift itself "shift")
+  chord(key) {
+    (@mods_on.filter(|m| m != key) + [key]).join('+')
+  }
+
+  # The actions of `binds` (kind's Bindings) an input held now is bound to
+  # (bound)
+  lit(kind, binds) {
+    let on = self.now(kind)
+    return keyed(binds, on.buttons, @mods_on) if kind == 'keyboard'
+    mut lit = Set()
+    for table in bindings.TABLES {
+      for i in on[table] {
+        lit = lit.union(self.bound(kind, binds, table, i))
+      }
+    }
+    lit
+  }
+
+  # The actions of `binds` (kind's Bindings) `input` of `table` (as now()
+  # names it) does: a key, without its modifiers, with those held now, as
+  # the flight reads it (keyed); a pad's trigger as a button or an axis
+  # alike, as the pad has one name for both
+  bound(kind, binds, table, input) {
+    return keyed(binds, Set(input), @mods_on) if kind == 'keyboard'
+    let pad = kind == 'gamepad'
+    mut out = Set()
+    for t in bindings.TABLES {
+      continue unless t == table || pad
+      for action, ins in binds.rows(t) {
+        let hit = t == 'axes'
+          ? ins.any(|r| r.axis == input)
+          : ins.any(|i| i == input)
+        out.add(action) if hit
+      }
+    }
+    out
+  }
+
+  # Whether `input` of `table` (as now() names it) works the screens that
+  # teach the inputs on `kind`'s Bindings `binds`: an action it does as the
+  # flight reads it (bound: a key with the modifiers held now, so Shift+I
+  # is not I) is one of WORKS'
+  works(kind, binds, table, input) {
+    self.bound(kind, binds, table, input).to_array().any(|a| WORKS.contains(a))
+  }
+}
+
+export {Held}

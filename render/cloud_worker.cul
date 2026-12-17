@@ -1,0 +1,133 @@
+# The heaps within the far plane pictured a group at a time
+# (render/cloud_field.cul's asks), and their shadows built a block at a
+# time (render/cloud_shadow.cul's), on a thread of their own
+# (render/pool.cul), or here at once on a core a request (a
+# heap whose look has changed is pictured again behind the flight). Makes
+# values only: render/clouds.cul puts the answers on screen.
+#
+# A group's answer is its heaps' pictures in one image, a PNG, and where
+# each is in it; a near heap's body's (render/cloud_body.cul), its spheres
+# as meshes and their texels in an image, a PNG, over its plate, its base
+# seen from straight below in an image, a PNG, on a mesh at the heights it
+# is at, and the heap's body to weigh how deep an eye is in it. A heap
+# asked as it was asked before keeps the picture made then (the same look
+# makes the same picture), so a block pictured again for its one heap the
+# eye has gone round pictures that one alone.
+#
+#   let w = Worker('few', seed, 'day')   # pool.Pool: send(req), take(), close();
+#                                        # a group's request, a block's shadows',
+#                                        # or a heap's body's: {body: {id, w, h, key}}
+#   made_here(reqs, painter('few', seed, 'day'))  # the same answers, each group on a core of its own
+
+import cloudscape from './cloudscape.cul'
+import cloud_body from './cloud_body.cul'
+import cloud_shadow from './cloud_shadow.cul'
+import daytime from './daytime.cul'
+import pool from './pool.cul'
+import pngw from './png.cul'
+
+let NAME = 'the clouds worker'
+# the requests not yet taken: one being pictured, one waiting
+let DEPTH = 2
+
+# What pictures the heaps of the kind of sky `kind` (its name) of a flight
+# with `seed` at the time `time` (render/daytime.cul's name): {c (its
+# cumulus), lt (its light), sun (the time's facade.Light, the shadows'),
+# eddies (the turbulence under the bases)}
+fn painter(kind, seed, time) {
+  let t = daytime.of(time)
+  {
+    c: cloudscape.kind_of(kind).cumulus,
+    lt: cloudscape.lighting(t),
+    sun: t.light,
+    eddies: cloudscape.fractal(cloudscape.streams(seed).eddies),
+  }
+}
+
+# The answer to the request `req` made by `p` (painter): a block's shadows
+# (cloud_shadow.Shadows' ask) built (cloud_shadow.built's), a heap's body
+# ({body: the heap}) made: {body: its id, plate: {png, mesh} (cloudscape's
+# plate_of's image and mesh), skin: {png, meshes} (render/cloud_body.cul's
+# image and meshes), map (cloudscape's plate_map)}, or a group
+# (cloud_field's ask) pictured: {group, serial, w, h, png, cards: [{id, w,
+# h, lo, s, at (its top left in the image)}]}. `kept`, {heap id: (look,
+# card), "s:" heap id: its shadow's image}: what was made before, used again
+# for a look the same, and this request's kept; the request's gone let go.
+fn answer(req, p, kept) {
+  if req.has('block') {
+    return cloud_shadow.built(req, p.sun, p.c.base_m, kept)
+  }
+  if req.has('body') {
+    let pl = cloudscape.plate_of(req.body, p.lt, p.eddies)
+    let b = cloud_body.of(pl)
+    return {
+      body: req.body.id,
+      plate: {png: pngw.image(pl), mesh: pl.mesh},
+      skin: {png: pngw.image(b.image), meshes: b.meshes},
+      map: cloudscape.plate_map(pl),
+    }
+  }
+  for hid in req.gone {
+    kept.remove(hid)
+    kept.remove("s:{hid}")
+  }
+  let cards = req.heaps.map(fn (h) {
+    let was = kept.get(h.id, nil)
+    let card = was != nil && was[0] == h.look
+      ? was[1]
+      : cloudscape.look_card(h, p.c, p.lt, p.eddies, h.look)
+    kept[h.id] = (h.look, card)
+    card
+  })
+  let atlas = cloudscape.atlas(cards)
+  {
+    group: req.group,
+    serial: req.serial,
+    w: atlas.w,
+    h: atlas.h,
+    png: pngw.image(atlas),
+    cards: range(cards.size()).map(fn (k) {
+      let cd = cards[k]
+      {
+        id: req.heaps[k].id,
+        w: cd.w,
+        h: cd.h,
+        lo: cd.lo,
+        s: cd.s,
+        at: atlas.at[k],
+      }
+    }).collect(),
+  }
+}
+
+# The worker of the kind of sky `kind` (its name) of a flight with `seed` at
+# the time `time` (a name): a Pool of a thread, which keeps the pictures it
+# makes
+fn Worker(kind, seed, time) {
+  pool.Pool(
+    NAME,
+    || {
+      let p = painter(kind, seed, time)
+      let kept = {}
+      |req| answer(req, p, kept)
+    },
+    depth: DEPTH,
+    about: |req| cond {
+      req.has('block') => "block {req.block}'s shadows",
+      req.has('body') => "heap {req.body.id}'s body",
+      _ => "group {req.group}",
+    },
+  )
+}
+
+# The answers to the requests `reqs` pictured by `p` (painter), made here,
+# each group on a core of its own, in the order asked (so the same whatever
+# the cores). None asked, none sent: sending `answer` copies all it reads,
+# the mottle's lattice among it (render/cumulus.cul's VALUES), some 2 ms,
+# and a making with no deadline (a shot's) calls here every frame.
+fn made_here(reqs, p) {
+  return [] if reqs.empty()
+  Parallel.map(reqs, |req| answer(req, p, {}))
+}
+
+export {Worker, made_here, painter, answer, DEPTH}

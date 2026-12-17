@@ -1,0 +1,264 @@
+# The ground of each 2 km tile, the part that draws nothing (render/terrain.cul
+# puts it on screen): the sets of detail the terrain has, the colour the sun
+# gives its slopes, where a patch of tiles (render/patches.cul) lies in the
+# ground afar, the tiles' meshes joined into a patch's, and the tiles that
+# keep their finest mesh. Tests read it.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import markings from '../world/markings.cul'
+import detail from './detail.cul'
+import profile from './profile.cul'
+import fields from './road_field.cul'
+
+# The sets of detail, finest first, each reaching `until` metres from the eye
+# to the tile (render/detail.cul): `mesh` is the tile's mesh (an index of
+# world/data/terrain/<tile>.bin's: a node every 100, 200 or 400 m), `far` the
+# ground image it wears: 0 its own, f its part of level f of the ground afar
+# (world/area.cul's far_place), and `near` whether it draws its roads and
+# street trees from their distance images over its ground without them
+# (render/road_field.cul), not from its own image: within NEAR_UNTIL, where a
+# pixel of its own image is some two pixels on screen or more and the roads'
+# pixels would show as steps.
+#
+# Level 1 is the own image's mip level of a quarter of each side: with a 60
+# degree view, the GPU samples that level or smaller beyond about 6.5 km, so
+# the change at the Mac's and the PC's IMAGE_UNTIL does not show (at a
+# nearer one, a profile's, it does). Each level up has pixels twice as
+# large, which the GPU samples from twice as far: level f reaches IMAGE_UNTIL
+# times 2^f (FAR_UNTIL[f - 1] .. FAR_UNTIL[f]), and the top level the rest.
+# The distances are the machine's (render/profile.cul; on the Mac and the PC
+# 8 and 16 km for the meshes, 6 km for the own image, 1 km for the roads).
+let MESH_UNTIL = profile.TERRAIN_MESH_M + [Math.inf]
+let IMAGE_UNTIL = profile.IMAGE_M
+let NEAR_UNTIL = profile.ROADS_M
+
+let FAR_UNTIL = range(area.FAR_LEVELS)
+  .map(|f| IMAGE_UNTIL * to_float(2 ** f))
+  .collect() +
+  [Math.inf]
+
+# where either changes, and what each band up to there shows
+let TIERS = detail
+  .bands([MESH_UNTIL, FAR_UNTIL, [NEAR_UNTIL, Math.inf]])
+  .map(|(until, at)| {until, mesh: at[0], far: at[1], near: at[2] == 0})
+
+# metres a skirt hangs below a mesh's border (the area's tiles' and the nodes'
+# beyond it): deeper than the largest step between a tile's fine border and a
+# coarse one (91 m, on the Ramapo's sides; tests/world/test_terrain.cul checks
+# every tile)
+let SKIRT_M = 120.0
+
+# The Scene-axes unit normal (x east, y up, z south) of ground that falls `sx`
+# a metre eastward and `sy` a metre northward.
+fn slope_normal(sx, sy) {
+  let len = Math.sqrt(sx * sx + sy * sy + 1.0)
+  [sx / len, 1.0 / len, -sy / len]
+}
+
+# The farthest vertex from a mesh's origin, of `positions` packed f32.
+fn radius(positions) {
+  let p = String.unpack('f32', positions)
+  mut r2 = 0.0
+  for v in range(p.size(), step: 3) {
+    r2 = Math.max(r2, p[v] * p[v] + p[v + 1] * p[v + 1] + p[v + 2] * p[v + 2])
+  }
+  Math.sqrt(r2)
+}
+
+# the metres a pixel of the ground image of level `f` covers (0: a tile's own)
+fn pixel_m(f) {
+  area.TILE / to_float(f == 0 ? area.GROUND_PX : area.far_px(f))
+}
+
+# A patch's texture coordinates run over its square, 0 to 1, north up
+# (Joiner below); level `f` of the ground afar (f >= g) holds the square of
+# the patch of level `g` whose south-west tile is `k` (render/patches.cul's)
+# within one node. The material's (scale u, scale v, offset u, offset v) that
+# takes the one to the other.
+fn patch_uv(g, k, f) {
+  let n = 1 << g
+  # the patch's south-west tile; its top is n - 1 tiles below the patch's
+  # (the top level's image may end before an edge patch does)
+  let p = area.far_place(k, f)
+  let (w, h) = (to_float(p.w), to_float(p.h))
+  let side = to_float(p.px * n)
+  let top = to_float(p.row - (n - 1) * p.px)
+  (side / w, side / h, to_float(p.col) / w, top / h)
+}
+
+# The meshes of the tiles of a patch (world/data.cul's terrain_mesh) joined
+# into one about the centre of the patch whose south-west corner is (x0, y0),
+# `size` metres a side, a tile at a time (`add`, the mesh and the tile's
+# south-west corner): the vertices moved from their tile's centre to the
+# patch's and the texture coordinates from the tile's square to the patch's,
+# north up, the triangles in the order the tiles came, and their walls
+# likewise. `done` gives {positions, normals, uvs, indices, index_count,
+# vertices, walls, r}, `walls` as a tile's (world/data.cul terrain_mesh), r
+# the farthest vertex from the centre. A mesh holds at most 65535 vertices: a
+# patch of 8 tiles a side in the coarsest mesh is well under, with the tiles
+# under a runway in their finest.
+class Joiner {
+  new(@x0, @y0, @size) {
+    @cx = x0 + size / 2.0
+    @cy = y0 + size / 2.0
+    @parts = {
+      pos: [],
+      normals: [],
+      uv: [],
+      idx: [],
+      walls: [],
+      wall_normals: [],
+    }
+    @vertices = 0
+    @walls = 0
+    @count = 0
+    @r2 = 0.0
+  }
+
+  add(m, tx0, ty0) {
+    let half = area.TILE / 2.0
+    let (dx, dz) = (tx0 + half - @cx, @cy - ty0 - half)
+    let du = (tx0 - @x0) / @size
+    let dv = (@y0 + @size - ty0 - area.TILE) / @size
+    let k = area.TILE / @size
+    let t = String.unpack('f32', m.uvs)
+    let uv = []
+    for v in range(t.size(), step: 2) {
+      uv.push(du + t[v] * k)
+      uv.push(dv + t[v + 1] * k)
+    }
+    let base = @vertices
+    let idx = String.unpack('u16', m.indices).map(|i| i + base)
+    @vertices += m.vertices
+    throw "a patch of {@vertices} vertices: a mesh holds 65535" if @vertices >
+      65535
+    @count += idx.size()
+    @parts.pos.push(self.moved(m.positions, dx, dz))
+    @parts.normals.push(m.normals)
+    @parts.uv.push(String.pack('f32', uv))
+    @parts.idx.push(String.pack('u16', idx))
+    @walls += m.walls.vertices
+    @parts.walls.push(self.moved(m.walls.positions, dx, dz))
+    @parts.wall_normals.push(m.walls.normals)
+  }
+
+  # `positions` (packed f32 x, y, z) moved by (dx, 0, dz), packed, each
+  # counted for the radius
+  moved(positions, dx, dz) {
+    let p = String.unpack('f32', positions)
+    let pos = []
+    for v in range(p.size(), step: 3) {
+      let (x, y, z) = (p[v] + dx, p[v + 1], p[v + 2] + dz)
+      pos.push(x)
+      pos.push(y)
+      pos.push(z)
+      @r2 = Math.max(@r2, x * x + y * y + z * z)
+    }
+    String.pack('f32', pos)
+  }
+
+  done() {
+    {
+      positions: @parts.pos.join(''),
+      normals: @parts.normals.join(''),
+      uvs: @parts.uv.join(''),
+      indices: @parts.idx.join(''),
+      index_count: @count,
+      vertices: @vertices,
+      walls: {
+        vertices: @walls,
+        positions: @parts.walls.join(''),
+        normals: @parts.wall_normals.join(''),
+      },
+      r: Math.sqrt(@r2),
+    }
+  }
+}
+
+# --- a tile near the eye ------------------------------------------------------
+
+# The end of a patch's key (render/patches.cul, render/terrain.cul's) when it
+# is a tile near the eye, made apart: its key's when its tiles want tiers
+# `ts`. A near tier wears its own image (far 0), so only a tile alone is.
+let NEAR = 'n'
+fn near_mark(ts) {
+  ts.size() == 1 && TIERS[ts[0]].near ? NEAR : ''
+}
+
+# whether a patch's key `key` is a tile near the eye's (nil: none)
+fn near(key) {
+  key != nil && key.ends_with(NEAR)
+}
+
+# The images tile k near the eye wears, under world/data/
+# (render/road_field.cul's names): {ground, roads}, its ground without its
+# roads, streams and street trees, and {tag: name} of the distance images it
+# has; `names` all of them, the ground first.
+fn near_images(k) {
+  let tags = fields.TAGS.filter(|t| data.has(fields.image_name(k, t)))
+  let ground = fields.near_name(k)
+  {
+    ground,
+    roads: tags.map(|t| (t, fields.image_name(k, t))).to_object(),
+    names: [ground] + tags.map(|t| fields.image_name(k, t)),
+  }
+}
+
+# colours' rule for one normal (nx, ny, nz) in Scene's axes: |nx, ny, nz| ->
+# (r, g, b), for paint that lies on the ground (render/road_marks.cul's
+# strips) to take the light the ground under it takes.
+fn tint(light) {
+  let grey = light.greys('ground')
+  |nx, ny, nz| grey(light.shade(nx, -nz, ny))
+}
+
+# The colour bytes (u8 r, g, b, a a vertex) that bake the sun into a mesh
+# whose `normals` are packed f32 in Scene's axes (x east, y up, z south): the
+# share a face of that normal keeps under `light` (a grey in white light),
+# the same rule as a roof's (render/facade.cul's Light.face, as greys), so flat ground
+# and a flat roof take the same share.
+fn colours(normals, light) {
+  let n = String.unpack('f32', normals)
+  let lit = tint(light)
+  let out = []
+  for v in range(n.size(), step: 3) {
+    let (r, g, b) = lit(n[v], n[v + 1], n[v + 2])
+    out.push(r)
+    out.push(g)
+    out.push(b)
+    out.push(255)
+  }
+  String.pack('u8', out)
+}
+
+# The tiles under a runway and the flat ground round it (MARGIN,
+# world/markings.cul), by its points every STEP metres along and across and
+# its corners: they keep the finest mesh at every distance, since the coarse
+# ones round the flat airport off (world/data/README.md). A tile the grid
+# clips by less than STEP at a corner may be missed; the coarse mesh there
+# is a sliver of the flat ground.
+let STEP = 20.0
+
+# `n` + 1 points from `a` to `b`, a step of at most STEP apart
+fn across(a, b) {
+  let n = to_long(Math.ceil((b - a) / STEP))
+  range(n + 1).map(|i| a + (b - a) * i / to_float(n))
+}
+
+fn runway_tiles() {
+  let out = Set()
+  for r in markings.all() {
+    let half = r.width / 2.0 + markings.MARGIN
+    for u in across(-markings.MARGIN, r.len + markings.MARGIN) {
+      for v in across(-half, half) {
+        let (x, y) = r.to_world(u, v)
+        let k = area.tile_of(x, y)
+        out.add(k) if k != nil
+      }
+    }
+  }
+  out
+}
+
+export {TIERS, FAR_UNTIL, IMAGE_UNTIL, NEAR_UNTIL, NEAR, near_mark, near, near_images, pixel_m, patch_uv, Joiner, colours, tint, runway_tiles, SKIRT_M, slope_normal, radius}

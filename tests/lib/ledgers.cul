@@ -1,0 +1,169 @@
+# The parts of a bake's ledger (tools/lib/bakes.cul) that read nothing but
+# their arguments: what of a run is an input, how a TOML file is kept, which
+# stored ledger a checkout's code and inputs match, where two bakes' outputs
+# differ, and the order the ledgers put their tools in. Here so that a test
+# reads them (tests/dev/test_bakes.cul).
+
+import order from './order.cul'
+
+# The state a TOML file of text `text` is kept by: its values, so a comment
+# or the layout moves nothing.
+fn toml_state(text) {
+  "toml {Hash.sha256(JSON.stringify(TOML.parse(text)))}"
+}
+
+# The paths run record `record` (--record-io's) read or looked at that are
+# inputs: not what it wrote, nor a folder it wrote into (its listing is the
+# tool's doing), nor a module, nor the store's (`store`: a bake's own cache).
+fn looked_at(record, store) {
+  let wrote = record.wrote.to_set()
+  let into = record.wrote.map(|p| FS.dirname(p)).to_set()
+  let modules = record.modules.to_set()
+  [...record.read, ...record.probed]
+    .filter(|p| !wrote.contains(p) &&
+      !into.contains(p) &&
+      !modules.contains(p) &&
+      !p.starts_with("{store}/") &&
+      p != store)
+    .to_set()
+    .to_array()
+    .sorted()
+}
+
+# Those of looked_at's paths run record `record` found in a folder it listed
+# and did not read (a folder's README.md beside the files a tool lists to
+# pick some from): their content moved nothing, so they are kept by what they
+# are (`seen`), not by their bytes. A file only looked at by its own path
+# (whether it is there, its time) is kept by its bytes still: a tool may hand
+# it to a child process (duckdb), whose reads --record-io does not see.
+fn only_seen(record, store) {
+  let read = record.read.to_set()
+  let listed = record.probed.to_set()
+  looked_at(
+    record,
+    store,
+  ).filter(|p| !read.contains(p) && listed.contains(FS.dirname(p)))
+}
+
+# The state a path only looked at is kept by, from its state `state`
+# (tools/lib/bakes.cul's states): a file's is 'file', whatever is in it; a
+# folder's listing and an absent path's are as they are.
+fn seen(state) {
+  state == 'absent' || state.starts_with('dir ') ? state : 'file'
+}
+
+# Whether a path kept in state `kept` is as it was, its state `now` (nil when
+# there is none): one kept as 'file' (seen) is while it is a file.
+fn agrees(kept, now) {
+  now != nil && kept == (kept == 'file' ? seen(now) : now)
+}
+
+# Where ledger `l`'s code differs from `code` (code_of its tool now), each as
+# "code <module>".
+fn code_moved(l, code) {
+  differing(l.code, code).map(|m| "code {m}")
+}
+
+# The index of the first of `ledgers` made with arguments `args` of the code
+# and the inputs as they are, `code` ({tool: code_of(tool)}, none for a tool
+# that is gone) and `now` ({path: state}), or nil.
+fn first_made_of(ledgers, code, now, args) {
+  for (i, l) in ledgers.enumerate() {
+    continue unless l.args == args
+    continue unless code.has(l.tool) && code_moved(l, code[l.tool]).empty()
+    continue unless l
+      .inputs
+      .keys()
+      .all(|p| agrees(l.inputs[p], now.get(p, nil)))
+    return i
+  }
+  nil
+}
+
+# The paths whose state differs between outputs `was` and `now` ({path:
+# state}), sorted.
+fn differing(was, now) {
+  [...was.keys(), ...now.keys()]
+    .to_set()
+    .to_array()
+    .sorted()
+    .filter(|p| was.get(p, nil) != now.get(p, nil))
+}
+
+# What ledgers `ls` ({name: ledger}) say of their outputs and their order:
+# {written: {path: [the states it may be in: those the tools that rewrite it
+# left, or when none does, those its writers left]}, follow: {name: [the
+# tools it follows]}, early: {name: {path: [the states its first writers
+# left it in]}, of the files it reads as their first writers left them}}.
+#
+# A tool follows one that writes a file it reads, and one that writes a file
+# it rewrites. One that rewrites a file it reads it follows too (solids
+# reads the ground footings sets in the buildings' files), unless that one
+# follows it by the rest, near or far: then it goes before that one and
+# reads the file as its first writer left it, as a bake from nothing does
+# (one baked alone after the rewrite reads it as it stands; benches cuts the
+# pads from the buildings' outlines; mesh cuts the terrain by them, and
+# footings sets each building's ground on that terrain). So the order has no
+# cycle a rewrite makes, and a rewrite leaves such a tool as it was
+# (`inputs_moved`).
+fn graph(ls) {
+  let wrote = {}
+  let rewrote = {}
+  for n in ls.keys() {
+    let rewrites = ls[n].get('rewrites', []).to_set()
+    for p in ls[n].outputs.keys() {
+      let into = rewrites.contains(p) ? rewrote : wrote
+      into[p] = [...into.get(p, []), n]
+    }
+  }
+  let states = |tools, p| tools.map(|n| ls[n].outputs[p])
+  let written = {}
+  wrote.keys().for_each(|p| written[p] = states(wrote[p], p))
+  rewrote.keys().for_each(|p| written[p] = states(rewrote[p], p))
+  let firm = {}
+  for n in ls.keys() {
+    let l = ls[n]
+    firm[n] = [
+      ...l.inputs.keys().flat_map(|p| wrote.get(p, [])),
+      ...l
+        .get('rewrites', [])
+        .flat_map(|p| [...wrote.get(p, []), ...rewrote.get(p, [])]),
+    ].filter(|m| m != n)
+  }
+  let before = order.ancestors(firm)
+  let follow = {}
+  let early = {}
+  for n in ls.keys() {
+    let after = [...firm[n]]
+    let first = {}
+    for p in ls[n].inputs.keys() {
+      for m in rewrote.get(p, []).filter(|m| m != n) {
+        if before[m].contains(n) {
+          first[p] = states(wrote.get(p, []), p)
+        } else {
+          after.push(m)
+        }
+      }
+    }
+    follow[n] = after.to_set().to_array().sorted()
+    early[n] = first
+  }
+  {written, follow, early}
+}
+
+# The inputs of ledger `l` not as it read them, sorted, given their states
+# `now` ({path: state}) and graph's `early` of its tool: one read as its
+# first writer left it is as it was, too, while that writer's ledger leaves
+# it in the state `l` read (the rewrite moved it on from there). The
+# rewriting tool's state counts for nothing: it may stand on a first
+# writer's bytes since baked again.
+fn inputs_moved(l, now, early) {
+  l
+    .inputs
+    .keys()
+    .sorted()
+    .filter(|p| !agrees(l.inputs[p], now.get(p, nil)) &&
+      !early.get(p, []).contains(l.inputs[p]))
+}
+
+export {toml_state, looked_at, only_seen, seen, agrees, code_moved, first_made_of, differing, graph, inputs_moved}

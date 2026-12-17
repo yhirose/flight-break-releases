@@ -1,0 +1,80 @@
+# What each airport keeps flat on the terrain: each runway with
+# world/markings.cul's MARGIN of ground round it (the runway's grid,
+# render/runways.cul, is its pavement alone; the grass round it the ground
+# image's) and each piece of its taxiways and aprons (render/pavement.cul).
+# tools/heights.cul makes the ground flat under them; tools/ground.cul keeps
+# the towns it paints off them.
+
+import data from './data.cul'
+import markings from './markings.cul'
+import poly from './polygon.cul'
+import runways from './runways.cul'
+
+let PAVEMENT = data.pavement(data.load('pavement.bin'))
+# the side of the cells the flat rings' sides are filed by
+let SIDE_CELL = 100.0
+# The airports whose shores on their flat ground are built up, and why: there
+# the field's ground stands to the water as a wall (tools/mesh.cul). At the
+# others the land falls from the field to the water as a bank (world/
+# surfaces.cul BANK_SLOPE).
+let WALLED = {
+  # runways 4-22 and 13-31 run out into Flushing Bay on piers, and the
+  # field's edge on the bay is a sea wall
+  LGA: 'piers',
+  # built out into Jamaica Bay on fill, its edge on the bay and its basins
+  # armoured
+  JFK: 'sea walls',
+  # the tidal channels along its runways are dug, lined channels
+  EWR: 'sea walls',
+}
+
+# The rings of airport `name`, each [x0, y0, x1, y1, ...]: its runways with
+# `margin` metres of the ground round them (world/markings.cul), and its
+# taxiways and aprons. With MARGIN, what it keeps flat; with none, what it
+# paves, the ground its wheels roll on.
+fn flat_rings(name, margin) {
+  let grids = markings
+    .all()
+    .filter(|r| r.a.airport == name)
+    .map(|r| r.grid_corners(margin).flat_map(|(x, y)| [x, y]))
+  grids + PAVEMENT.get(name, []).map(|p| p.ring)
+}
+
+# An airport's flat rings, to measure from, and its paved ones.
+class Flat {
+  new(@name) {
+    @rings = flat_rings(name, markings.MARGIN)
+    @paved = flat_rings(name, 0.0)
+    @field = runways.field_elevation_m(name)
+    # whether its shores are a pier's or a sea wall's edge (WALLED)
+    @walled = WALLED.has(name)
+    @near = poly.Near(@rings, SIDE_CELL)
+    @near_paved = poly.Near(@paved, SIDE_CELL)
+  }
+
+  # How far (x, y) is from the rings (0 on one), or `reach` when it is no
+  # nearer than that.
+  dist(x, y, reach) {
+    @near.dist(x, y, reach)
+  }
+
+  # Whether (x, y) is on its paved rings, their edges too (within a
+  # millimetre).
+  on_paved(x, y) {
+    @near_paved.dist(x, y, 1.0) < 1.0e-3
+  }
+}
+
+# every airport built (world/runways.cul BUILT), in order of name
+let ALL = runways.BUILT.sorted().map(|n| Flat(n))
+
+# The airport whose flat ground (x, y) is on, its rings and `margin` round
+# them, or nil: tools/heights.cul makes the ground there the field's, with
+# the margin it works out (and notes in heights.meta.toml), and
+# tools/mesh.cul keeps it so to the shore where the airport is WALLED, to its
+# bank elsewhere.
+fn flat_at(x, y, margin) {
+  ALL.find(|a| a.dist(x, y, margin + 1.0) <= margin)
+}
+
+export {WALLED, ALL, flat_at}

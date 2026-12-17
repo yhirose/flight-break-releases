@@ -1,0 +1,59 @@
+# What tools/land.cul puts over landcover.bin. Its own classes are
+# world/data.cul's LAND_FLOOR (201) and LAND_MOWN (202).
+
+# The water on the land: a cell NLCD calls water (11) or no data (0) whose
+# centre is outside every water polygon. Its cells within `fringe` cells
+# (8-neighbours, ring by ring) of a land cell are the shore's edge, NLCD's
+# 30 m cells straddling it: each takes the class of the land cell nearest it,
+# but the edge of open land (`beach_from`: lawns, grassland, the barren) is
+# its beach, `beach` (barren: the sand, the foreshore).
+# What is left, a piece (8-neighbours) at a time: a thin one, no cell farther
+# than `pier_half` metres from its edge, with more than a share `along` of
+# its outline's sides on the land lies along it, more of the shore's edge
+# (the land grows over it the same way). A thin one that meets built land
+# (`built`, the developed and the barren, the shore's edge as the land it
+# grew from, not its beach), or reaches out of any land by a root no more
+# than a share `root` of its outline, is a pier, a wharf, a walkway of
+# approach lights: a concrete deck (LAND_FLOOR). Any other, an island of the
+# marshes or a pond the polygons miss, is `marsh`.
+[water_on_land]
+fringe = 1
+pier_half = 45.0
+along = 0.25
+root = 0.05
+built = [21, 22, 23, 24, 31]
+beach_from = [21, 31, 71]
+beach = 31
+marsh = 95
+
+# On an airport's grounds NLCD calls the grass between the runways and
+# taxiways developed land (it sees the paving around it): there the land is
+# the airport's mown grass (LAND_MOWN). The pavement and the buildings are
+# drawn, and hit, over it; the woods and the wetland stay what they are.
+# Developed land of medium and high intensity (23, 24) is the paving itself,
+# the grass beside it, and the terminals' forecourts, the car parks and the
+# cargo yards, which NLCD does not tell apart: it is mown inside a runway's
+# or a taxiway's object free area and where OpenStreetMap maps grass, and
+# stays the town's built-up land elsewhere.
+#
+# Inside a runway's Runway Object Free Area (world/runways.cul `rofa`,
+# world/data/rofa.toml), which an airport keeps clear by definition.
+[rofa]
+mown = [21, 22, 23, 24]
+
+# Inside an airport's outline, TIGER's area landmark of the class `mtfcc`
+# (Airport or Airfield) in a state of the area that holds a runway of
+# runways.toml (so not a field closed or made a park). The outlines kept are
+# written to world/data/grounds.toml.
+#
+# `built` (NLCD 23, 24) is mown only inside an area OpenStreetMap
+# (tools/lib/osm.cul) tags with a landuse of `grass_landuse`, or inside the
+# Taxiway Object Free Area (world/data/rofa.toml taxiway_ofa_ft, of the
+# airport's widest runway's design code) round a centre line it tags with
+# an aeroway of `taxiways`.
+[airports]
+mtfcc = 'K2457'
+mown = [21, 22, 31, 71, 81, 82]
+built = [23, 24]
+grass_landuse = ['grass', 'meadow']
+taxiways = ['taxiway']

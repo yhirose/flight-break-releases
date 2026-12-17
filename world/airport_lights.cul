@@ -1,0 +1,650 @@
+# Where the lights of the airports built stand (and the approach lighting
+# system and the PAPI as the FAA has them): the runways' edge, threshold, end,
+# centreline and touchdown zone lights, the approach lights with their
+# flashers, the REIL, the PAPI, the taxiways' and aprons' blue edge lights and
+# the aprons' floodlights. Which an end has is the FAA's (world/runways.cul's
+# `lights`, from NASR); how each is laid out is the FAA's standards, written
+# down in data/airport_lights.toml. Values only: render/airport_lights.cul draws
+# them, in the colours render/art/lights.toml gives each colour's name.
+#
+# A light is {colour, x, y, z, to} on the local plane, `colour` a name
+# ('white', 'yellow', 'red', 'green', 'blue', 'apron'), `to` nil for a
+# light alone, or for a row of lights close together (a barrette, a bar
+# across, a threshold's row) the (x, y, z) of the row's other end: a row
+# is drawn as one line, since dots a pixel or two apart
+# come and go against each other as the eye moves. `row` is nil, or the name
+# of the row along the runway the light (or the row across) stands in, one of
+# a few the same distance apart: one side's edge lights, the centreline, one
+# side's touchdown zone barrettes, one of an approach lighting system's rows
+# of bars. Far off, where they close to about a pixel apart,
+# render/airport_lights.cul draws such a row as one line too.
+#
+# Most runway lights show one colour from one way and another (or nothing)
+# from the other: the edge lights of the last stretch are yellow to the one
+# landing toward them and white to the one taking off from it, a threshold's
+# lights green toward the approach and red (the runway's end) toward the
+# runway, the approach lights and the PAPI seen from the approach only.
+# A runway's lights are fixtures, one for both ways, each with the colour
+# it shows toward each end's side; its two faces are the lights as seen
+# from each side (`face_of` picks one from the eye), each with its steady
+# lights, its sequenced flashers in the order they fire (`seq`) and the
+# strobes that fire together (`strobe`, the REIL).
+#
+#   let a = airport('JFK')     # {runways: [Runway], fixed: [light]}
+#   a.runways[0].face_of(eye, fwd, last)  # 0: as seen landing toward its first end, 1 the other
+#   papis('JFK')               # [Papi], all a time without lamps lays out
+#   papi.white(eye)            # how many of a PAPI's boxes show white (nil: out of its beam)
+#   beacons()                  # [Beacon], of the airports with one
+#   beacon.lens(eye, t)        # the lens it flashes to the eye at t seconds, or nil
+
+import data from './data.cul'
+import geo from './geo.cul'
+import poly from './polygon.cul'
+import runways from './runways.cul'
+import terrain from './terrain.cul'
+import units from '../sim/units.cul'
+
+let FT = units.FT
+let D2R = units.D2R
+let STD = TOML.parse(data.load('airport_lights.toml'))
+let PAVEMENT = data.pavement(data.load('pavement.bin'))
+
+fn light(colour, (x, y), z, row = nil) {
+  {colour, x, y, z, to: nil, row}
+}
+
+# The lights of a row across end `e` `d` metres along its centre line, at
+# `cs` metres right of the line, `z_at(c)` high: runs of lights no further
+# apart than the runway's `join` one line each, a light alone a dot. With a
+# `key`, the j-th run from the left stands in the row along the runway
+# "<key> <j>" (the same `cs` give the same runs wherever along it).
+fn row(colour, e, d, cs, z_at, key = nil) {
+  let join = STD.runway.join_ft * FT + 1.0e-6
+  let sorted = cs.sorted()
+  let out = []
+  mut i = 0
+  while i < sorted.size() {
+    mut j = i
+    while j + 1 < sorted.size() && sorted[j + 1] - sorted[j] <= join {
+      j += 1
+    }
+    let (a, b) = (sorted[i], sorted[j])
+    let z = Math.max(z_at(a), z_at(b))
+    let along = key == nil ? nil : "{key} {out.size()}"
+    let l = light(colour, e.point(d, a), z, along)
+    if j > i {
+      let (bx, by) = e.point(d, b)
+      out.push({...l, to: (bx, by, z)})
+    } else {
+      out.push(l)
+    }
+    i = j + 1
+  }
+  out
+}
+
+# --- the runway ----------------------------------------------------------------
+
+# A fixture: a light (or a row's line) and the colour it shows toward each
+# end's side of the runway, `show` [toward a's, toward b's], nil for
+# nothing: one fixture for both ways, so the lights do not move when the
+# eye turns from one way to the other.
+fn fixture(show, light) {
+  {...light, show}
+}
+
+# The fixtures of `lights` showing `colour` toward side `k` only
+fn one_way(k, lights) {
+  lights.map(|l| fixture(k == 0 ? [l.colour, nil] : [nil, l.colour], l))
+}
+
+# A runway: its two ends `a` and `b` (each the other's far end), its
+# fixtures, and each side's flashers (`seq` in the order they fire, `strobe`
+# fired together); `faces[k]` the lights as seen from side k, {steady, seq,
+# strobe}.
+class Runway {
+  # `field` the height (m) of the ground the runway lies on
+  new(@a, @b, @field, fixtures, seq, strobe) {
+    @faces = [
+      0, 1,
+    ].map(|k| {
+      steady: fixtures
+        .filter(|f| f.show[k] != nil)
+        .map(|f| {...f, colour: f.show[k]}),
+      seq: seq[k],
+      strobe: strobe[k],
+    })
+  }
+
+  # Which side the eye at (x, y, z) looking along `fwd` (nil: no way in
+  # particular) sees the lights from: 0 as one landing toward a's
+  # threshold sees them, 1 toward b's. On the runway (over it and low), the
+  # way it looks (what is seen is ahead, showing the side it faces); else
+  # the half of the runway it is beyond. `last` (the side shown, or nil)
+  # holds until the eye has turned or moved clearly past the middle, so it
+  # does not flicker between the two.
+  face_of((x, y, z), fwd, last) {
+    let (along, cross) = @a.frame(x, y)
+    let on = along >= 0.0 &&
+      along <= @a.len &&
+      Math.abs(cross) <= @a.width_m &&
+      z - @field < FACE_LOW_M
+    if on && fwd != nil {
+      let ahead = fwd[0] * @a.ux + fwd[1] * @a.uy
+      return last if last != nil && Math.abs(ahead) < FACE_TURN
+      return ahead > 0.0 ? 0 : 1
+    }
+    let past = along - @a.len / 2.0
+    return last if last != nil && Math.abs(past) < FACE_MARGIN_M
+    past < 0.0 ? 0 : 1
+  }
+}
+
+# how far the eye's way along a runway has to turn (the cosine) before the
+# lights show their other side, and how far past its middle the eye off it
+# has to be
+let FACE_TURN = 0.2
+let FACE_MARGIN_M = 50.0
+# how high over the runway the eye is still on it (taxiing, rolling, the
+# flare)
+let FACE_LOW_M = 30.0
+
+# The fixtures of the runway from end `a` to its far end `b`, at height `z`
+# (the field's): the edge and centreline lights, each end's threshold, end,
+# touchdown zone and approach lights; and each side's flashers.
+fn runway(a, b, z, others) {
+  let r = STD.runway
+  let fixtures = []
+  let flat = |_| z
+  # edge lights: white, yellow over the last stretch to one landing toward
+  # it (an instrument runway's caution zone: the lesser of 2,000 ft and half
+  # the runway); red toward the approach before a displaced threshold, the
+  # pavement there not for landing. None on a runway that crosses.
+  if a.lights.edge != '' || b.lights.edge != '' {
+    let caution = Math.min(r.caution_ft * FT, a.len / 2.0)
+    let colour = |e, d| d < e.displaced_m
+      ? 'red'
+      : d > e.len - caution ? 'yellow' : 'white'
+    let n = to_long(Math.ceil(a.len / (r.edge_spacing_ft * FT)))
+    for i in 1..n {
+      let d = a.len * i / to_float(n)
+      for c in [edge_line(a), -edge_line(a)] {
+        let (x, y) = a.point(d, c)
+        continue if others.any(|o| o.covers(x, y))
+        fixtures.push(fixture(
+          [colour(a, d), colour(b, a.len - d)],
+          light('', (x, y), z, c > 0.0 ? 'edge right' : 'edge left'),
+        ))
+      }
+    }
+  }
+  # centreline: from `first` past one physical end to as far short of the
+  # other, white, then red and white by turns, the last stretch red, to
+  # one rolling toward it; none toward one landing over a displaced
+  # threshold before it (the pavement there is for the takeoff the other
+  # way)
+  if a.lights.centreline || b.lights.centreline {
+    let step = r.centreline_spacing_ft * FT
+    let first = r.centreline_first_ft * FT
+    let n = to_long(Math.floor((a.len - 2.0 * first) / step))
+    let colour = |left, i| left < r.centreline_red_ft * FT
+      ? 'red'
+      : left < r.centreline_mixed_ft * FT
+        ? i % 2 == 0 ? 'red' : 'white'
+        : 'white'
+    for i in 0..n + 1 {
+      let d = first + step * i
+      let l = light(
+        '',
+        a.point(d, -r.centreline_offset_ft * FT),
+        z,
+        'centreline',
+      )
+      let to_a = d < a.displaced_m ? nil : colour(a.len - d, i)
+      let to_b = a.len - d < b.displaced_m ? nil : colour(d, n - i)
+      fixtures.push(fixture([to_a, to_b], l))
+    }
+  }
+  let seq = [[], []]
+  let strobe = [[], []]
+  for k, e in [a, b].enumerate() {
+    let l = e.lights
+    let half = e.width_m / 2.0
+    # the threshold: its row green toward the approach; where it is the
+    # runway's end (not displaced), the same fixtures within the edges red
+    # toward the runway. A displaced threshold's row (its wing bars, or an
+    # approach lighting system's row) is green only, and the runway's end
+    # has lights of its own, red toward the runway.
+    let toward = |colour| k == 0 ? [colour, nil] : [nil, colour]
+    let away = |colour| k == 0 ? [nil, colour] : [colour, nil]
+    let line = edge_line(e) + 0.01
+    fixtures.extend(row(
+      'green',
+      e,
+      e.displaced_m,
+      threshold_row(e),
+      flat,
+    ).map(|q| fixture(toward('green'), q)))
+    let reds = e.displaced_m > 0.0
+      ? end_row(e)
+      : threshold_row(e).filter(|c| Math.abs(c) <= line)
+    fixtures.extend(row(
+      'red',
+      e,
+      0.0,
+      reds,
+      flat,
+    ).map(|q| fixture(away('red'), q)))
+    # the touchdown zone: rows of white barrettes either side
+    if l.tdz {
+      let tz = STD.tdz
+      let step = tz.spacing_ft * FT
+      let reach = Math.min(tz.length_ft * FT, e.landing_m / 2.0)
+      let n = to_long(Math.floor((reach - tz.first_ft * FT) / step)) + 1
+      let cs = [
+        -1.0, 1.0,
+      ].flat_map(|side| iota(tz.lights).map(|j| side *
+        (tz.inner_ft + j * tz.light_ft) *
+        FT))
+      for i in 0..n {
+        let d = e.displaced_m + tz.first_ft * FT + step * i
+        fixtures.extend(one_way(k, row('white', e, d, cs, flat, 'tdz')))
+      }
+    }
+    # the approach lights, and their flashers
+    if l.approach != '' {
+      let ap = approach(e, l.approach, z)
+      fixtures.extend(one_way(k, ap.steady))
+      seq[k] = ap.seq
+    }
+    # the REIL: a strobe either side of the threshold
+    if l.reil {
+      let out = half + STD.reil.out_ft * FT
+      strobe[k] = [
+        out,
+        -out,
+      ].map(|c| light('white', e.point(e.displaced_m, c), z))
+    }
+  }
+  Runway(a, b, z - r.height_m, fixtures, seq, strobe)
+}
+
+# The offsets across (metres right of the centre line) of the lights of end
+# `e`'s threshold: an approach lighting system's row across and past the
+# edges; a displaced threshold's wing bars, outward from the line of the
+# edge lights; else a runway end's groups (end_row).
+fn threshold_row(e) {
+  let r = STD.runway
+  let spec = STD.approach.get(e.lights?.approach ?? '', nil)
+  if spec != nil {
+    let t = spec.threshold
+    let step = t.spacing_ft * FT
+    let n = to_long(Math.floor((e.width_m / 2.0 + t.beyond_ft * FT) / step))
+    return iota(2 * n + 1).map(|k| (k - n) * step)
+  }
+  return end_row(e) if e.displaced_m <= 0.0
+  let line = edge_line(e)
+  let step = r.threshold_spacing_ft * FT
+  [-1.0, 1.0].flat_map(|side| iota(r.wing).map(|k| side * (line + k * step)))
+}
+
+# The offsets across of a runway end's lights without an approach lighting
+# system: a group either side, the outermost on the line of the edge lights,
+# the others `spacing` apart toward the centre line
+fn end_row(e) {
+  let r = STD.runway
+  let line = edge_line(e)
+  let step = r.threshold_spacing_ft * FT
+  [
+    -1.0, 1.0,
+  ].flat_map(|side| iota(r.threshold_group).map(|k| side * (line - k * step)))
+}
+
+# How far out of the centre line the edge lights stand
+fn edge_line(e) {
+  e.width_m / 2.0 + STD.runway.edge_offset_ft * FT
+}
+
+# The approach lights of end `e`, of system `kind` (NASR's code: ALSF2,
+# ALSF1, MALSR, ...), laid out as data/airport_lights.toml's [approach.<kind>]
+# before the landing threshold: {steady, seq}, seq the flashers in the
+# order they fire, outermost first. A light stands no lower than the
+# runway's lights (`z`) nor than as high over the ground under it (the
+# systems run level from the threshold out, on stands over ground that
+# falls away). A kind the file
+# does not have (RLLS, a lead-in system whose way the data does not give)
+# draws nothing.
+fn approach(e, kind, z) {
+  let spec = STD.approach.get(kind, nil)
+  return {steady: [], seq: []} if spec == nil
+  let ground = terrain.shared()
+  let height = |d, c| {
+    let (x, y) = e.point(e.displaced_m - d, c)
+    Math.max(z, ground.height(x, y) + STD.runway.height_m)
+  }
+  let at = |d, c| (e.point(e.displaced_m - d, c), height(d, c))
+  let steady = []
+  for b, bar in spec.bars.enumerate() {
+    let n = to_long(Math.round((bar.to_ft - bar.from_ft) / bar.every_ft))
+    for i in 0..n + 1 {
+      let d = (bar.from_ft + bar.every_ft * i) * FT
+      let cs = bar.across_ft.map(|c| c * FT)
+      steady.extend(row(
+        bar.colour,
+        e,
+        e.displaced_m - d,
+        cs,
+        |c| height(d, c),
+        "approach {b}",
+      ))
+    }
+  }
+  let seq = []
+  if spec.has('flash') {
+    let f = spec.flash
+    let n = to_long(Math.round((f.to_ft - f.from_ft) / f.every_ft))
+    for i in 0..n + 1 {
+      let (p, h) = at((f.to_ft - f.every_ft * i) * FT, 0.0)
+      seq.push(light('white', p, h))
+    }
+  }
+  {steady, seq}
+}
+
+# --- the PAPI --------------------------------------------------------------------
+
+# A PAPI: its boxes, each {x, y, z, deg} (the angle over which it shows
+# white), the end `e` it serves and its beam's half width (degrees either
+# side of the approach).
+class Papi {
+  new(@e, @boxes, @beam_deg) {}
+
+  # How many boxes show white to the eye at (x, y, z) (a box shows white
+  # when the eye is above its angle, red below), or nil when the eye is out
+  # of the beam: behind the boxes, wider of the approach than its beam, or
+  # further than `reach` metres (how far it is seen by day or by night)
+  white((x, y, z), *, reach = Math.inf) {
+    let b0 = @boxes[0]
+    let (along, cross) = @e.frame(x, y)
+    let (a0, c0) = @e.frame(b0.x, b0.y)
+    let ahead = a0 - along
+    return nil if ahead <= 0.0 || ahead > reach
+    return nil if Math.abs(cross - c0) > ahead * Math.tan(@beam_deg * D2R)
+    mut n = 0
+    for b in @boxes {
+      let h = Math.sqrt((x - b.x) ** 2 + (y - b.y) ** 2)
+      n += 1 if Math.atan2(z - b.z, h) / D2R > b.deg
+    }
+    n
+  }
+}
+
+# The PAPI of end `e` at the field's height `z`, or nil: NASR's VGSI code
+# says how many boxes (P4, P2) and on which side as one lands (L, R); it
+# stands where the glide path it is set to (glide_deg) crosses the
+# threshold at the height it gives (tch_m), its boxes from the runway's edge
+# outward, the box nearest the runway set highest.
+fn papi(e, z) {
+  let l = e.lights
+  return nil if l == nil || l.glide_deg <= 0.0
+  let m = re'^P([24])([LR])$'.find(l.vgsi)
+  return nil if m == nil
+  let p = STD.papi
+  let count = to_long(m[1])
+  let side = m[2] == 'L' ? -1.0 : 1.0
+  let d = e.displaced_m +
+    l.tch_m / Math.tan((l.glide_deg + p.on_course_min / 60.0) * D2R)
+  let offsets = count == 4 ? p.four_min : p.two_min
+  let boxes = offsets.enumerate().map(fn ((i, off)) {
+    let c = side * (e.width_m / 2.0 + (p.edge_ft + p.spacing_ft * i) * FT)
+    let (x, y) = e.point(d, c)
+    {x, y, z: z + p.height_m, deg: l.glide_deg + off / 60.0}
+  }).collect()
+  Papi(e, boxes, p.beam_deg)
+}
+
+# --- the taxiways and aprons ------------------------------------------------------
+
+# Airport `name`'s pieces of taxiway and apron pavement (pavement.bin):
+# their `rings`, and as `pieces` each ring's sides by strips (poly.Strips,
+# with the box round it), filed by the squares of PAVED_CELL their boxes
+# reach: a point looks up only the pieces of its square, and of each only
+# the sides at its height.
+class Paved {
+  new(name) {
+    @rings = PAVEMENT.get(name, []).map(|p| p.ring)
+    @pieces = @rings.map(|r| poly.Strips(r, PAVED_STRIP))
+    @filed = {}
+    for piece in @pieces {
+      let (x0, x1, y0, y1) = piece.box
+      for j in square(y0)..=square(y1) {
+        for i in square(x0)..=square(x1) {
+          @filed.get_or_put(j * 1_000_000 + i, []).push(piece)
+        }
+      }
+    }
+  }
+
+  # Whether (x, y) is on a piece. Makes nothing.
+  holds(x, y) {
+    for piece in @filed.get(square(y) * 1_000_000 + square(x), []) {
+      let (x0, x1, y0, y1) = piece.box
+      return true if x >= x0 &&
+        x <= x1 &&
+        y >= y0 &&
+        y <= y1 &&
+        piece.inside(x, y)
+    }
+    false
+  }
+}
+
+# the side of the squares the pieces are filed by, and the height of the
+# strips each piece's sides are filed by (Paved)
+let PAVED_CELL = 200.0
+let PAVED_STRIP = 20.0
+
+# the square of PAVED_CELL a coordinate falls in, along its axis
+fn square(v) {
+  Math.floor(v / PAVED_CELL)
+}
+
+# The blue edge lights of the taxiways and aprons `paved` (Paved): along
+# each edge of its pavement, `offset` beyond it, one every `spacing` of the
+# ring (a ring's short edges round a curve are one run), but where that
+# falls on the pavement (an edge one piece shares with the next, whatever
+# its corners) or a runway of `ends` (where a taxiway meets one), at height
+# `z`.
+fn taxiway_edges(paved, ends, z) {
+  let tx = STD.taxiway
+  let straight = tx.spacing_ft * FT
+  let curve = tx.curve_ft * FT
+  let out = tx.offset_ft * FT
+  let runway = near_runway(ends, out)
+  let lights = []
+  for r in paved.rings {
+    let n = r.size() / 2
+    # how far along the ring the next light is
+    mut next = curve / 2.0
+    for i in 0..n {
+      let j = (i + 1) % n
+      let (ax, ay, bx, by) = (r[2 * i], r[2 * i + 1], r[2 * j], r[2 * j + 1])
+      let len = Math.sqrt((bx - ax) ** 2 + (by - ay) ** 2)
+      continue if len <= 0.0
+      # the ring is counter-clockwise: its outside is to the right
+      let (nx, ny) = ((by - ay) / len, -(bx - ax) / len)
+      # a straight edge's spacing, or a curve's (a short edge of a run)
+      let step = len >= straight ? straight : curve
+      mut d = Math.min(next, step)
+      while d < len {
+        let f = d / len
+        let (
+          lx,
+          ly,
+        ) = (ax + (bx - ax) * f + nx * out, ay + (by - ay) * f + ny * out)
+        if !paved.holds(lx, ly) && !runway(lx, ly) {
+          lights.push(light('blue', (lx, ly), z))
+        }
+        d += step
+      }
+      next = d - len
+    }
+  }
+  lights
+}
+
+# Whether (x, y) is within `out` of one of the runways `ends`
+# (RunwayEnd.covers), asked only of those whose rectangle's box (a metre
+# wider, for covers' own sums) holds it.
+fn near_runway(ends, out) {
+  let boxed = ends.map(fn (e) {
+    let half = e.width_m / 2.0 + out
+    let (x0, x1, y0, y1) = poly.extent(e.ring(half:))
+    (x0 - 1.0, x1 + 1.0, y0 - 1.0, y1 + 1.0, e, half)
+  })
+  |x, y| {
+    for (x0, x1, y0, y1, e, half) in boxed {
+      return true if x >= x0 &&
+        x <= x1 &&
+        y >= y0 &&
+        y <= y1 &&
+        e.covers(x, y, half:)
+    }
+    false
+  }
+}
+
+# The floodlights of the aprons `paved` (Paved), `height` over the field
+# (`z`): on the nodes of a square grid `clear` a side, every `every`th node
+# each way, where the node and its four neighbours are on the pavement (so
+# it reaches `clear` every way: wider than a taxiway) and the node is no
+# nearer a runway of `ends` than `clear` beyond its edge; in the order of
+# their nodes' text "i,j".
+fn apron_lamps(paved, ends, z) {
+  let ap = STD.apron
+  let g = ap.clear_ft * FT
+  let key = |i, j| j * 1_000_000 + i
+  # the grid's nodes on the pavement, a piece at a time over its own
+  # extent, and of them those the lamps may stand on
+  let on = Set()
+  let stands = []
+  for piece in paved.pieces {
+    let (x0, x1, y0, y1) = piece.box
+    for j in Math.ceil(y0 / g)..=Math.floor(y1 / g) {
+      for i in Math.ceil(x0 / g)..=Math.floor(x1 / g) {
+        continue unless piece.inside(i * g, j * g) && on.add(key(i, j))
+        stands.push((i, j)) if i % ap.every == 0 && j % ap.every == 0
+      }
+    }
+  }
+  let near = near_runway(ends, g)
+  let lights = []
+  for (i, j) in stands.sorted_by(|(i, j)| "{i},{j}") {
+    continue unless on.contains(key(i + 1, j)) &&
+      on.contains(key(i - 1, j)) &&
+      on.contains(key(i, j + 1)) &&
+      on.contains(key(i, j - 1))
+    let (x, y) = (i * g, j * g)
+    continue if near(x, y)
+    lights.push(light('apron', (x, y), z + ap.height_ft * FT))
+  }
+  lights
+}
+
+# --- an airport --------------------------------------------------------------------
+
+# Airport `name`'s lights: {runways: [Runway], fixed: [light]} (`fixed`
+# seen from anywhere: the taxiways' and aprons' lights), and its PAPIs
+# apart (`papis`: all a time with no lamps lays out). Laid out once an
+# airport and kept: the same data and standards give the same lights, and
+# a flight at another time of day takes them again.
+let LAID = {}
+let PAPIS = {}
+
+fn airport(name) {
+  LAID.get_or_put(name, || lay(name))
+}
+
+fn papis(name) {
+  PAPIS.get_or_put(name, || {
+    let field = runways.field_elevation_m(name)
+    ends_of(name).map(|e| papi(e, field)).filter(|p| p != nil)
+  })
+}
+
+fn ends_of(name) {
+  runways.ENDS.values().filter(|e| e.airport == name).collect()
+}
+
+fn lay(name) {
+  let field = runways.field_elevation_m(name)
+  let z = field + STD.runway.height_m
+  let ends = ends_of(name)
+  let pairs = runways.pairs(name).map(fn ((a, b)) {
+    runway(a, b, z, ends.filter(|e| e != a && e != b))
+  })
+  let paved = Paved(name)
+  {
+    runways: pairs,
+    fixed: taxiway_edges(paved, ends, z) + apron_lamps(paved, ends, field),
+  }
+}
+
+# --- the rotating beacon -------------------------------------------------------
+
+# A rotating beacon at (x, y, z) on the local plane: its lenses, one a
+# colour of `colours` in the order they pass, turn about it at `rate`
+# turns a second, the first pointing `phase` degrees clockwise of grid
+# north at 0 s and the others evenly after it. Each is a beam STD.beacon's
+# beam_deg across, seen only by an eye it points at, whatever its height.
+class Beacon {
+  new(@airport, @x, @y, @z, @colours, @rate, @phase) {}
+
+  # The lens the beacon shows the eye at (x, y, _) at `t` seconds, its
+  # index in `colours`: the one whose beam points at it, or nil (dark)
+  # between beams.
+  lens((x, y, _), t) {
+    let n = @colours.size()
+    let half = STD.beacon.beam_deg / 2.0
+    let toward = geo.bearing(@x, @y, x, y)
+    let turned = @phase + 360.0 * @rate * t
+    for k in 0..n {
+      return k if Math.abs(geo.diff_deg(turned + 360.0 * k / n, toward)) < half
+    }
+    nil
+  }
+}
+
+# The airports' own NASR fields (world/data/airports.toml), by name
+let AIRPORTS = TOML
+  .parse(data.load('airports.toml'))
+  .airport
+  .map(|a| (a.airport, a))
+  .to_object()
+
+# The beacons of the airports built that have one (NASR's lens colour),
+# where STD.beacon.at puts each: in runways.BUILT's order, the k-th turned
+# a golden share of a turn from the one before, so they do not turn as one.
+fn beacons() {
+  let b = STD.beacon
+  let out = []
+  for k, name in runways.BUILT.enumerate() {
+    let code = AIRPORTS[name].beacon
+    continue if code.empty()
+    let colours = b.colours.get(code, nil)
+    throw "{name}: no colours known for NASR's beacon lens code {code}" if colours ==
+      nil
+    let at = b.at.get(name, nil)
+    throw "{name}: NASR gives it a beacon, airport_lights.toml no place" if at ==
+      nil
+    let (x, y) = geo.to_xy(at.lat, at.lon)
+    let z = runways.field_elevation_m(name) + at.above_m
+    let rate = b.flashes_per_min / 60.0 / to_float(colours.size())
+    let phase = 360.0 * (k * GOLDEN % 1.0)
+    out.push(Beacon(name, x, y, z, colours, rate, phase))
+  }
+  out
+}
+let GOLDEN = (Math.sqrt(5.0) - 1.0) / 2.0
+
+export {Runway, Papi, Paved, Beacon, STD, airport, papis, beacons, runway, approach, papi, taxiway_edges, apron_lamps}

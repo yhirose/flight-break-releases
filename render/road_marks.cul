@@ -1,0 +1,988 @@
+# The lane markings of a tile near the eye: each line
+# render/ground_art.cul's road_marks gives a road, as a strip STRIP metres
+# wide along it, laid on the tile's own terrain mesh and wearing its line's
+# image (image()): the paint as wide as it is painted, TEXEL metres a pixel,
+# transparent round it, its dashes repeated along. Far off, the images'
+# mipmaps take a line to the share of white it covers, so it melts into the
+# asphalt as the paint's amount, as a runway's far marking does
+# (world/markings.cul widen), with nothing made again as the eye moves.
+#
+# A strip follows the mesh's own triangles (Ground drape): cut where a line
+# crosses one of their edges, each point at that triangle's height, so the
+# paint neither sinks under a crease of the ground nor floats over it, and
+# cut at the tile's border, where the mesh ends (a road's pieces reach past
+# its tile, roads.bin's margin), so a road's lines on two tiles meet. Its
+# dashes are placed by the distance along the whole road (roads.bin's
+# along), so they run on across the border. A road's lines stop short of the
+# roads that cross it at its ends (Builder trims): a block of an avenue ends
+# at the near edge of the cross street (its sidewalk's), not in the middle
+# of the crossing. Nor are they drawn where the ground's images paint another
+# road over the road (render/road_field.cul's painted_rank: a street with a
+# sidewalk over a road with none, a bridge's over both), or on a landmark's
+# deck: a line is drawn where its road is what the ground shows.
+#
+# Makes values only: render/road_paint.cul makes the textures,
+# render/terrain.cul the ground's meshes and render/landmark.cul (paint) a
+# deck's.
+#
+#   let b = Builder(k, Ground(mesh), data.road_reader(src, k), decks, tint)  # data.terrain_mesh(k)[0]
+#   while !b.step() {}                     # some STEP_WORK of work a step (WORK)
+#   b.chunks()                             # {line: [{positions, colours, uvs, indices, vertices}]}
+
+import area from '../world/area.cul'
+import poly from '../world/polygon.cul'
+import art from './ground_art.cul'
+import fields from './road_field.cul'
+
+let MARKS = art.ART.marks
+let TEXEL = MARKS.texel
+let STRIP = MARKS.strip
+let SOLID = MARKS.solid
+# the lines, in the order their meshes are made and drawn
+let LINES = MARKS.line.keys().sorted()
+
+# a segment longer than this is drawn in pieces this long, each looking up
+# only the triangles of the buckets it is in
+let STEP = 10.0
+# the buckets the triangles of a tile's mesh are filed in, metres a side
+let BUCKET = 10.0
+# a corner's offset grows by at most this many times the offset
+let MITER = 2.0
+# metres: a piece begins or ends its whole road within this (its length
+# summed over its points, which roads.bin keeps to the decimetre, and the
+# road's, kept whole, differ by some centimetres)
+let END_EPS = 0.25
+# a road crosses another where their directions there are further apart
+# than 30 degrees (the cosine of it)
+let CROSSING = Math.cos(30.0 * Math.pi / 180.0)
+# metres: a part of a line between two stretches with no line shorter than
+# this is not drawn
+let LEAST_M = 0.05
+# a mesh holds at most this many vertices (u16 indices)
+let VERTICES = 65535
+# the cells the roads' segments are filed in for trim, metres a side, and
+# how far from a road's end trim looks for the roads crossing it
+let SEG_CELL = 100.0
+let REACH = 30.0
+# What a step of Builder does, about half a millisecond of work: the places
+# in the buckets it files the mesh's triangles in, or the roads whose
+# segments it files, or the metres of lines it lays, or the roads whose lines
+# it cuts in pieces, PIECE_M metres a piece.
+let WORK = {cells: 6000, roads: 200, metres: 100.0, lays: 10}
+let STEP_WORK = 1.0
+let PIECE_M = 100.0
+
+# --- the images -------------------------------------------------------------------
+
+# metres line `name`'s image runs along before it repeats: a dash and its gap,
+# or SOLID
+fn period(name) {
+  let s = MARKS.line[name]
+  s.has('dash') ? s.dash + s.gap : SOLID
+}
+
+# the length of [a0, a1] inside [b0, b1]
+fn overlap(a0, a1, b0, b1) {
+  Math.max(0.0, Math.min(a1, b1) - Math.max(a0, b0))
+}
+
+# Line `name`'s image: {w, h, colour (r, g, b), alpha}, w pixels across the
+# strip (left to right) and h along it, `alpha` (0..255, row by row) the
+# share of each pixel its paint covers.
+fn image(name) {
+  let s = MARKS.line[name]
+  let w = to_long(Math.round(STRIP / TEXEL))
+  let h = to_long(Math.round(period(name) / TEXEL))
+  let space = s.get('space', 0.0)
+  let mids = range(s.lines)
+    .map(|i| (to_float(i) - to_float(s.lines - 1) / 2.0) * (s.width + space))
+    .collect()
+  let across = range(w).map(fn (x) {
+    let x0 = to_float(x) * TEXEL - STRIP / 2.0
+    let on = mids
+      .map(|m| overlap(x0, x0 + TEXEL, m - s.width / 2.0, m + s.width / 2.0))
+      .sum()
+    Math.min(1.0, on / TEXEL)
+  }).collect()
+  let along = range(h).map(fn (y) {
+    return 1.0 unless s.has('dash')
+    let y0 = to_float(y) * TEXEL
+    overlap(y0, y0 + TEXEL, 0.0, s.dash) / TEXEL
+  }).collect()
+  let alpha = range(h)
+    .flat_map(|y| range(w).map(|x| to_long(Math.round(255.0 *
+      across[x] *
+      along[y]))))
+    .collect()
+  {w, h, colour: art.colour(s.colour), alpha}
+}
+
+# --- the ground a tile's mesh draws --------------------------------------------
+
+# The triangles of a tile's terrain mesh (world/data.cul terrain_mesh, Scene
+# axes about the tile's centre), filed by the buckets they touch, for the
+# height and the normal the mesh draws at a point and the edges a line
+# crosses. Points are metres east and north of the tile's centre. The skirt
+# (upright, no area seen from above) is left out. Its triangles are filed a
+# few at a time (`file`), and it is read once all are.
+class Ground {
+  new(@mesh) {
+    # its positions, normals and indices, unpacked at the first filing
+    @p = nil
+    @n = nil
+    @idx = nil
+    # the mesh's triangles filed so far
+    @filed = 0
+    # per triangle: x, y, h of its three corners, then their vertices' indices
+    @xy = []
+    @h = []
+    @v = []
+    # the buckets, each a list through flat arrays (so the filing is a few
+    # arrays to make and let go, not a small one a bucket): a bucket's
+    # first entry (-1 none), and per entry its triangle and the bucket's
+    # next entry
+    @head = nil
+    @tri = []
+    @next = []
+    # by triangle: the last query that took it (near)
+    @seen = []
+    @query = 0
+    @side = to_long(Math.ceil(area.TILE / BUCKET)) + 2
+  }
+
+  # File the mesh's next triangles until they have taken `cells` buckets'
+  # places (all of them with none given); whether all are filed.
+  file(cells = nil) {
+    if @p == nil {
+      @p = String.unpack('f32', @mesh.positions)
+      @n = String.unpack('f32', @mesh.normals)
+      @idx = String.unpack('u16', @mesh.indices)
+      @head = repeat(@side * @side, -1)
+      return false if cells != nil
+    }
+    let p = @p
+    let count = @idx.size() / 3
+    let half = area.TILE / 2.0
+    mut took = 0
+    while @filed < count && (cells == nil || took < cells) {
+      let t = @filed
+      @filed += 1
+      let (a, b, c) = (@idx[3 * t], @idx[3 * t + 1], @idx[3 * t + 2])
+      let (
+        ax,
+        ay,
+        bx,
+        by,
+        cx,
+        cy,
+      ) = (
+        p[3 * a],
+        -p[3 * a + 2],
+        p[3 * b],
+        -p[3 * b + 2],
+        p[3 * c],
+        -p[3 * c + 2],
+      )
+      let area2 = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+      continue if Math.abs(area2) < 1e-6
+      let id = @v.size() / 3
+      @xy.extend([ax, ay, bx, by, cx, cy])
+      @h.extend([p[3 * a + 1], p[3 * b + 1], p[3 * c + 1]])
+      @v.extend([a, b, c])
+      @seen.push(0)
+      let (
+        x0,
+        x1,
+      ) = (Math.min(ax, Math.min(bx, cx)), Math.max(ax, Math.max(bx, cx)))
+      let (
+        y0,
+        y1,
+      ) = (Math.min(ay, Math.min(by, cy)), Math.max(ay, Math.max(by, cy)))
+      for j in self.cell(y0 + half)..=self.cell(y1 + half) {
+        for i in self.cell(x0 + half)..=self.cell(x1 + half) {
+          let b = j * @side + i
+          @next.push(@head[b])
+          @head[b] = @tri.size()
+          @tri.push(id)
+          took += 1
+        }
+      }
+    }
+    @filed >= count
+  }
+
+  cell(m) {
+    Math.clamp(to_long(Math.floor(m / BUCKET)) + 1, 0, @side - 1)
+  }
+
+  # the triangles of the buckets the box [x0, x1] x [y0, y1] touches
+  near(x0, y0, x1, y1) {
+    let half = area.TILE / 2.0
+    @query += 1
+    let out = []
+    for j in self.cell(y0 + half)..=self.cell(y1 + half) {
+      for i in self.cell(x0 + half)..=self.cell(x1 + half) {
+        mut e = @head[j * @side + i]
+        while e >= 0 {
+          let t = @tri[e]
+          e = @next[e]
+          continue if @seen[t] == @query
+          @seen[t] = @query
+          out.push(t)
+        }
+      }
+    }
+    out
+  }
+
+  # (u, v, w), the weights of triangle t's corners at (x, y): all of them
+  # 0 or more inside it (within `eps`), nil outside
+  weights(t, x, y, eps) {
+    let (
+      ax,
+      ay,
+      bx,
+      by,
+      cx,
+      cy,
+    ) = (
+      @xy[6 * t],
+      @xy[6 * t + 1],
+      @xy[6 * t + 2],
+      @xy[6 * t + 3],
+      @xy[6 * t + 4],
+      @xy[6 * t + 5],
+    )
+    let d = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy)
+    let u = ((by - cy) * (x - cx) + (cx - bx) * (y - cy)) / d
+    let v = ((cy - ay) * (x - cx) + (ax - cx) * (y - cy)) / d
+    let w = 1.0 - u - v
+    return nil if u < -eps || v < -eps || w < -eps
+    (u, v, w)
+  }
+
+  # {h, nx, ny, nz} at (x, y) on triangle t of weights (u, v, w): its height
+  # and the normal its corners' (Scene axes) blend to
+  at(t, (u, v, w)) {
+    let h = @h[3 * t] * u + @h[3 * t + 1] * v + @h[3 * t + 2] * w
+    let n = |k| @n[3 * @v[3 * t] + k] * u +
+      @n[3 * @v[3 * t + 1] + k] * v +
+      @n[3 * @v[3 * t + 2] + k] * w
+    {h, nx: n(0), ny: n(1), nz: n(2)}
+  }
+
+  # The height of the mesh at (x, y), nil off it (past the tile).
+  height(x, y) {
+    for t in self.near(x, y, x, y) {
+      let w = self.weights(t, x, y, 1e-6)
+      return self.at(t, w).h if w != nil
+    }
+    nil
+  }
+
+  # Convex polygon `ps` (flat [x, y, ...], counter-clockwise) laid on the
+  # mesh: cut by each triangle it lies on, `piece(pts)` for each piece, pts
+  # [{x, y, h, nx, ny, nz}] at that triangle's height (at()), wound as the
+  # mesh's own triangle is, so a piece faces as the ground under it does.
+  # The pieces cover the polygon (but past the tile) once each.
+  lay(ps, piece) {
+    let (x0, x1, y0, y1) = poly.extent(ps)
+    for t in self.near(x0, y0, x1, y1) {
+      let c = @xy.slice(6 * t, 6 * t + 6)
+      let ccw = (c[2] - c[0]) * (c[5] - c[1]) - (c[4] - c[0]) * (c[3] - c[1]) >
+        0.0
+      let corners = ccw ? c : [c[0], c[1], c[4], c[5], c[2], c[3]]
+      mut cut = ps
+      for e in 0..3 {
+        let f = (e + 1) % 3
+        let (px, py) = (corners[2 * e], corners[2 * e + 1])
+        cut = poly.clip_left(
+          cut,
+          px,
+          py,
+          corners[2 * f] - px,
+          corners[2 * f + 1] - py,
+        )
+        break if cut.size() < 6
+      }
+      let n = cut.size() / 2
+      continue if n < 3
+      let pts = range(n).map(|v| {
+        let (x, y) = (cut[2 * v], cut[2 * v + 1])
+        # on its triangle, but for the rounding of a cut along its edge
+        let w = self.weights(t, x, y, 1.0) ?? (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+        {x, y, ...self.at(t, w)}
+      }).collect()
+      pts.reverse() unless ccw
+      piece(pts)
+    }
+  }
+
+  # The segment from (ax, ay) to (bx, by) laid on the mesh: [{t, edge, h,
+  # nx, ny, nz}] at 0, 1 and where it crosses a triangle's edge between, `t`
+  # how far along, `edge` whether the point is on an edge (an end may be);
+  # nil in place of each run of it outside the mesh (past the tile).
+  drape(ax, ay, bx, by) {
+    let tris = self.near(
+      Math.min(ax, bx),
+      Math.min(ay, by),
+      Math.max(ax, bx),
+      Math.max(ay, by),
+    )
+    let (dx, dy) = (bx - ax, by - ay)
+    let cuts = [0.0, 1.0]
+    mut (on0, on1) = (false, false)
+    for t in tris {
+      for e in 0..3 {
+        let (px, py) = (@xy[6 * t + 2 * e], @xy[6 * t + 2 * e + 1])
+        let f = (e + 1) % 3
+        let (qx, qy) = (@xy[6 * t + 2 * f] - px, @xy[6 * t + 2 * f + 1] - py)
+        let den = dx * qy - dy * qx
+        continue if Math.abs(den) < 1e-12
+        let s = ((px - ax) * qy - (py - ay) * qx) / den
+        let r = ((px - ax) * dy - (py - ay) * dx) / den
+        continue if r < 0.0 || r > 1.0
+        cuts.push(s) if s > 1e-6 && s < 1.0 - 1e-6
+        on0 = true if Math.abs(s) <= 1e-6
+        on1 = true if Math.abs(s - 1.0) <= 1e-6
+      }
+    }
+    let ts = cuts.sorted()
+    # each piece between two cuts lies in one triangle: the one its middle
+    # is in gives its ends' heights
+    let out = []
+    mut last = nil
+    for i in 0..ts.size() - 1 {
+      let (t0, t1) = (ts[i], ts[i + 1])
+      continue if t1 - t0 < 1e-9
+      let m = (t0 + t1) / 2.0
+      let (mx, my) = (ax + dx * m, ay + dy * m)
+      let hit = tris.find(|t| self.weights(t, mx, my, 1e-9) != nil)
+      if hit == nil {
+        # a run off the mesh, also where the piece begins: whatever ran up
+        # to it ends there
+        out.push(nil) if out.empty() || out[out.size() - 1] != nil
+        last = nil
+        continue
+      }
+      let end = |tt| {
+        let w = self.weights(hit, ax + dx * tt, ay + dy * tt, 1.0) ??
+          (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+        let edge = cond {
+          tt == 0.0 => on0,
+          tt == 1.0 => on1,
+          _ => true,
+        }
+        {t: tt, edge, ...self.at(hit, w)}
+      }
+      out.push(end(t0)) if last != t0
+      out.push(end(t1))
+      last = t1
+    }
+    out
+  }
+}
+
+# --- what covers a line ----------------------------------------------------------
+
+# The f with c0 + f * c1 in [lo, hi], as (f0, f1); nil for none
+fn linear_span(c0, c1, lo, hi) {
+  if Math.abs(c1) < 1e-12 {
+    return c0 >= lo && c0 <= hi ? (-Math.inf, Math.inf) : nil
+  }
+  let (f0, f1) = ((lo - c0) / c1, (hi - c0) / c1)
+  (Math.min(f0, f1), Math.max(f0, f1))
+}
+
+# The f of the points (ax, ay) + f (dx, dy) within `rad` of (cx, cy), as
+# (f0, f1); nil for none
+fn disc_span(ax, ay, dx, dy, cx, cy, rad) {
+  let (ex, ey) = (ax - cx, ay - cy)
+  let a = dx * dx + dy * dy
+  let c = ex * ex + ey * ey - rad * rad
+  return c <= 0.0 ? (-Math.inf, Math.inf) : nil if a < 1e-12
+  let b = 2.0 * (ex * dx + ey * dy)
+  let d = b * b - 4.0 * a * c
+  return nil if d < 0.0
+  let root = Math.sqrt(d)
+  ((-b - root) / (2.0 * a), (-b + root) / (2.0 * a))
+}
+
+# The share (f0, f1) of segment a-b (the plane) within `rad` of segment p-q,
+# a road painted `rad` to each side of its middle (round at its ends), 0 <=
+# f0 < f1 <= 1; nil for none. The points within it are a convex set, so
+# the share is one span: the hull of those within the discs at its ends
+# and within the band between them.
+fn capsule_span(ax, ay, bx, by, px, py, qx, qy, rad) {
+  let (dx, dy) = (bx - ax, by - ay)
+  let spans = [
+    disc_span(ax, ay, dx, dy, px, py, rad),
+    disc_span(ax, ay, dx, dy, qx, qy, rad),
+  ]
+  let len = Math.sqrt((qx - px) ** 2 + (qy - py) ** 2)
+  if len > 1e-9 {
+    let (ux, uy) = ((qx - px) / len, (qy - py) / len)
+    let (ex, ey) = (ax - px, ay - py)
+    let along = linear_span(ex * ux + ey * uy, dx * ux + dy * uy, 0.0, len)
+    let across = linear_span(-ex * uy + ey * ux, -dx * uy + dy * ux, -rad, rad)
+    if along != nil && across != nil {
+      spans.push((Math.max(along[0], across[0]), Math.min(along[1], across[1])))
+    }
+  }
+  let held = spans.filter(|sp| sp != nil && sp[0] <= sp[1])
+  return nil if held.empty()
+  let f0 = Math.max(0.0, held.map(|sp| sp[0]).min())
+  let f1 = Math.min(1.0, held.map(|sp| sp[1]).max())
+  f0 < f1 ? (f0, f1) : nil
+}
+
+# The shares [(f0, f1)] of segment a-b (the plane) inside ring `ring` (a
+# flat [x, y, ...] polygon): cut where it crosses the ring's edges, each
+# piece in or out as its middle is.
+fn ring_spans(ax, ay, bx, by, ring) {
+  let (dx, dy) = (bx - ax, by - ay)
+  let cuts = [0.0, 1.0]
+  let n = ring.size() / 2
+  for i in 0..n {
+    let j = (i + 1) % n
+    let (px, py) = (ring[2 * i], ring[2 * i + 1])
+    let (qx, qy) = (ring[2 * j] - px, ring[2 * j + 1] - py)
+    let den = dx * qy - dy * qx
+    continue if Math.abs(den) < 1e-12
+    let f = ((px - ax) * qy - (py - ay) * qx) / den
+    let e = ((px - ax) * dy - (py - ay) * dx) / den
+    cuts.push(f) if f > 0.0 && f < 1.0 && e >= 0.0 && e <= 1.0
+  }
+  let ts = cuts.sorted()
+  let out = []
+  for i in 0..ts.size() - 1 {
+    let m = (ts[i] + ts[i + 1]) / 2.0
+    out.push((
+      ts[i],
+      ts[i + 1],
+    )) if poly.inside_ring(ring, ax + dx * m, ay + dy * m)
+  }
+  out
+}
+
+# The shares of [0, 1] that `covered` [(f0, f1)] leaves: [(g0, g1)] in
+# order. One between two covered stretches is kept only if at least `least`
+# long; one at either end, which runs on into the line of the next segment,
+# however short.
+fn uncovered(covered, least) {
+  let out = []
+  mut at = 0.0
+  for (f0, f1) in covered.sorted_by(|sp| sp[0]) {
+    let need = at == 0.0 ? 1e-9 : least
+    out.push((at, f0)) if f0 - at >= need
+    at = Math.max(at, f1)
+  }
+  out.push((at, 1.0)) if 1.0 - at >= 1e-9
+  out
+}
+
+# --- the strips ---------------------------------------------------------------
+
+# A road piece's middle line: {x, y, s}, s metres along the whole road
+fn middle(road) {
+  let p = road.pts
+  let out = []
+  mut s = road.along
+  for i in 0..p.size() / 2 {
+    if i > 0 {
+      s += Math.sqrt((p[2 * i] - p[2 * i - 2]) ** 2 +
+        (p[2 * i + 1] - p[2 * i - 1]) ** 2)
+    }
+    out.push({x: p[2 * i], y: p[2 * i + 1], s})
+  }
+  out
+}
+
+# The unit vector from a to b ({x, y}), nil for none
+fn unit(a, b) {
+  let (dx, dy) = (b.x - a.x, b.y - a.y)
+  let len = Math.sqrt(dx * dx + dy * dy)
+  len < 1e-9 ? nil : (dx / len, dy / len)
+}
+
+# The unit vector to the left of the segment from a to b ({x, y}), nil for
+# none (a and b one point)
+fn left(a, b) {
+  let u = unit(a, b)
+  u == nil ? nil : (-u[1], u[0])
+}
+
+# The strip of line `name` at point `p` ({x, y, s, sx, sy}): its left and
+# right edges (lx, ly, rx, ry) and how far along the line's image it is (v);
+# the left's u is 0, the right's 1. The ground's strips (Builder) and a
+# deck's (render/landmark.cul paint) wear the paint alike.
+fn across(name, p) {
+  let half = STRIP / 2.0
+  (
+    p.x + p.sx * half,
+    p.y + p.sy * half,
+    p.x - p.sx * half,
+    p.y - p.sy * half,
+    p.s / period(name),
+  )
+}
+
+# The mitre at a corner between segments whose left sides are `a` and `b`
+# (left's; nil at an end or for a segment of no length): the way a point
+# there moves a metre to the left of both, at most MITER metres.
+fn mitre(a, b) {
+  return b ?? (0.0, 0.0) if a == nil
+  return a if b == nil
+  let (mx, my) = (a[0] + b[0], a[1] + b[1])
+  let len = Math.sqrt(mx * mx + my * my)
+  return b if len < 1e-9
+  let (ux, uy) = (mx / len, my / len)
+  let k = Math.min(MITER, 1.0 / Math.max(ux * b[0] + uy * b[1], 1e-6))
+  (ux * k, uy * k)
+}
+
+# The line `off` metres to the left of middle line `ps` ({x, y, s, ...}),
+# each point moved along its corner's mitre, with its side: {x, y, s, sx, sy,
+# ...}, (sx, sy) what a strip about it reaches to the left a metre across;
+# what else a point holds (a deck's height) kept.
+fn offset(ps, off) {
+  let segs = range(ps.size() - 1).map(|i| left(ps[i], ps[i + 1])).collect()
+  ps.enumerate().map(fn ((i, p)) {
+    let (
+      nx,
+      ny,
+    ) = mitre(i > 0 ? segs[i - 1] : nil, i < segs.size() ? segs[i] : nil)
+    {...p, x: p.x + nx * off, y: p.y + ny * off, sx: nx, sy: ny}
+  }).collect()
+}
+
+# The lane markings of a bridge's deck (render/bridges.cul), laid as the
+# ground's roads' are (ground_art.lane_marks) along `path` [(x, y, z)], a line
+# on the deck's top in a landmark's frame and on down its approaches
+# (render/bridges.cul's painted): each roadway of `ways` [{y, width, lanes,
+# way}] `y` metres to the left of the path, `way` 1 going along it, -1 against
+# it, 0 both ways; the road's look `role`. [{line, run: [{x, y, z, s, sx,
+# sy}]}], `s` metres along the path, the strip's middle at (x, y, z) and its
+# side (sx, sy) as offset's.
+fn on_path(path, ways, role) {
+  let ps = []
+  mut s = 0.0
+  for i, (x, y, z) in path.enumerate() {
+    if i > 0 {
+      let (px, py, _) = path[i - 1]
+      s += Math.sqrt((x - px) ** 2 + (y - py) ** 2)
+    }
+    ps.push({x, y, z, s})
+  }
+  ways.flat_map(|w| art
+    .lane_marks(role, w.way, w.lanes, w.width)
+    .map(|m| {line: m.line, run: offset(ps, w.y + m.offset)}))
+}
+
+# The part of line `ps` ({x, y, s, sx, sy}) from s0 to s1 along, its ends
+# put where those fall (on its segments, the side of the segment)
+fn between(ps, s0, s1) {
+  let out = []
+  let mid = |a, b, s| {
+    let f = (s - a.s) / Math.max(b.s - a.s, 1e-9)
+    let side = left(a, b) ?? (a.sx, a.sy)
+    {
+      x: a.x + (b.x - a.x) * f,
+      y: a.y + (b.y - a.y) * f,
+      s,
+      sx: side[0],
+      sy: side[1],
+    }
+  }
+  for i, p in ps.enumerate() {
+    if i > 0 {
+      let a = ps[i - 1]
+      out.push(mid(a, p, s0)) if a.s < s0 && p.s > s0
+      out.push(mid(a, p, s1)) if a.s < s1 && p.s > s1
+    }
+    out.push(p) if p.s >= s0 && p.s <= s1
+  }
+  out
+}
+
+# The road pieces of a tile and the strips of their lines, laid on the
+# tile's mesh (Ground) a step at a time, each step some STEP_WORK of work (a
+# frame runs over its budget by one step at most: render/terrain.cul's
+# patches): the roads read, the mesh's triangles filed, then the roads'
+# segments, then the lines, PIECE_M metres of a line a piece. A line is drawn
+# only where its road's carriageway is what the ground's images show: not
+# where a road painted over it (fields.PAINTED) covers it, but for one that
+# runs on from its end, and not on a bridge built as a landmark, whose deck
+# draws its own. `ground` is the tile's mesh (a Ground, filed by whichever
+# of its users steps first); `reader` gives tile k's roads some at a time
+# (world/data.cul's road_reader: take(n), left); `decks` the plans of those
+# bridges that reach the tile, [{ring, box}] (the plane; box (x0, x1, y0,
+# y1)); `tint(nx, ny, nz)` the (r, g, b) the paint is lit with where the
+# ground's normal is that (Scene axes: render/ground.cul tint).
+class Builder {
+  new(@k, @ground, @reader, @decks, @tint) {
+    let (x0, y0) = area.tile_origin(@k)
+    @cx = x0 + area.TILE / 2.0
+    @cy = y0 + area.TILE / 2.0
+    # the roads read so far but the tunnels, and the marked ones among them,
+    # {r, i, marks} (i its place in @roads; marks road_marks's)
+    @roads = []
+    @marked = []
+    # the segments of every road of the tile, filed by the SEG_CELL squares
+    # their boxes touch, for the roads that cross a road's end: [ax, ay, bx,
+    # by, half] each. Those of the roads painted over others (all but the
+    # lowest of fields.PAINTED) by the squares they are painted over: [ax,
+    # ay, bx, by, half, rank, i], half the width they are painted
+    # (fields.painted_half). How many roads are filed.
+    @segs = {}
+    @over = {}
+    @filed = 0
+    # how many marked roads have their lines in @todo
+    @at = 0
+    # the pieces of the lines to lay: [{name, ps, length, rank, own}], rank
+    # their road's (fields.painted_rank), own the roads that run on from its
+    # ends; the next @next
+    @todo = []
+    @next = 0
+    # per line: the chunks made, the last open: {pos, col, uv, idx, n}
+    @made = LINES.map(|l| (l, [])).to_object()
+  }
+
+  # File the segments of road `r`, @roads[i] (@segs, and @over for one
+  # painted over others).
+  file(r, i) {
+    let half = fields.outer_half(r)
+    let rank = fields.painted_rank(r)
+    let painted = fields.painted_half(r.width)
+    let p = r.pts
+    for k in 0..p.size() / 2 - 1 {
+      let (
+        ax,
+        ay,
+        bx,
+        by,
+      ) = (p[2 * k], p[2 * k + 1], p[2 * k + 2], p[2 * k + 3])
+      let s = [ax, ay, bx, by, half]
+      for key in self.keys(ax, ay, bx, by, 0.0) {
+        @segs.get_or_put(key, []).push(s)
+      }
+      continue if rank == nil || rank == 0
+      let over = [ax, ay, bx, by, painted, rank, i]
+      for key in self.keys(ax, ay, bx, by, painted) {
+        @over.get_or_put(key, []).push(over)
+      }
+    }
+  }
+
+  # the column or row of the SEG_CELL squares, counted from the tile's
+  # centre, that `v` is in (`c` the centre's x or y)
+  cell(v, c) {
+    to_long(Math.floor((v - c) / SEG_CELL))
+  }
+
+  # the keys of the squares the box of a segment, grown by `grow`, touches
+  keys(ax, ay, bx, by, grow) {
+    let (
+      i0,
+      i1,
+    ) = (
+      self.cell(Math.min(ax, bx) - grow, @cx),
+      self.cell(Math.max(ax, bx) + grow, @cx),
+    )
+    let (
+      j0,
+      j1,
+    ) = (
+      self.cell(Math.min(ay, by) - grow, @cy),
+      self.cell(Math.max(ay, by) + grow, @cy),
+    )
+    let out = []
+    for j in j0..=j1 {
+      for i in i0..=i1 {
+        out.push(j * 1_000_000 + i)
+      }
+    }
+    out
+  }
+
+  # How far a road's lines stop short of its end at (x, y), the road running
+  # along (ux, uy) there: the half width (with its sidewalks) of the widest
+  # road crossing it (at more than 30 degrees to it, so not the next block
+  # of its own), whose middle passes within that of the end; 0 for none.
+  trim(x, y, (ux, uy)) {
+    mut most = 0.0
+    for s in self.keys(x, y, x, y, REACH).flat_map(|key| @segs.get(key, [])) {
+      let (dx, dy) = (s[2] - s[0], s[3] - s[1])
+      let len = Math.sqrt(dx * dx + dy * dy)
+      continue if len < 1e-9 || Math.abs(dx * ux + dy * uy) / len > CROSSING
+      if poly.seg_dist(x, y, s[0], s[1], s[2], s[3]) <= s[4] {
+        most = Math.max(most, s[4])
+      }
+    }
+    most
+  }
+
+  # The roads painted over road `r` that run on from one of its ends (their
+  # own end there): a set of their places in @roads, which cover none of its
+  # lines (the image paints their end round over it).
+  own(r) {
+    let p = r.pts
+    let n = p.size() / 2
+    let ends = [(p[0], p[1]), (p[2 * n - 2], p[2 * n - 1])]
+    let out = Set()
+    for (x, y) in ends {
+      for s in @over.get(self.keys(x, y, x, y, 0.0)[0], []) {
+        let q = @roads[s[6]].pts
+        let m = q.size() / 2
+        let meets = |qx, qy| Math.abs(qx - x) + Math.abs(qy - y) < 0.05
+        out.add(s[6]) if meets(q[0], q[1]) || meets(q[2 * m - 2], q[2 * m - 1])
+      }
+    }
+    out
+  }
+
+  # The shares of segment a-b (the plane) of a line of a road painted at
+  # `rank` that no line is drawn on: under a road painted over it (but those
+  # of `own`), and on a landmark's deck. [(f0, f1)]
+  covered(a, b, rank, own) {
+    let out = []
+    let (x0, x1) = (Math.min(a.x, b.x), Math.max(a.x, b.x))
+    let (y0, y1) = (Math.min(a.y, b.y), Math.max(a.y, b.y))
+    for d in @decks {
+      continue if d.box[0] > x1 ||
+        d.box[1] < x0 ||
+        d.box[2] > y1 ||
+        d.box[3] < y0
+      out.extend(ring_spans(a.x, a.y, b.x, b.y, d.ring))
+    }
+    for key in self.keys(a.x, a.y, b.x, b.y, 0.0) {
+      for s in @over.get(key, []) {
+        continue if s[5] <= rank || own.contains(s[6])
+        let sp = capsule_span(a.x, a.y, b.x, b.y, s[0], s[1], s[2], s[3], s[4])
+        out.push(sp) if sp != nil
+      }
+    }
+    out
+  }
+
+  # Do the next STEP_WORK of the work; whether all is done.
+  step() {
+    mut work = 0.0
+    while work < STEP_WORK {
+      if @reader.left > 0 {
+        for r in @reader.take(WORK.roads) {
+          continue if r.tunnel
+          let marks = art.road_marks(r)
+          @marked.push({r, i: @roads.size(), marks}) unless marks.empty()
+          @roads.push(r)
+        }
+        work += 1.0
+      } else if @marked.empty() ||
+          @at >= @marked.size() && @next >= @todo.size() {
+        # none marked, or all laid
+        self.done()
+        return true
+      } else if !@ground.file(WORK.cells) {
+        work += 1.0
+      } else if @filed < @roads.size() {
+        let end = Math.min(@filed + WORK.roads, @roads.size())
+        for i in @filed..end {
+          self.file(@roads[i], i)
+        }
+        @filed = end
+        work += 1.0
+      } else if @next < @todo.size() {
+        let t = @todo[@next]
+        @next += 1
+        self.strip(t.name, t.ps, t.rank, t.own)
+        work += t.length / WORK.metres
+      } else {
+        # what was laid is let go
+        @todo = []
+        @next = 0
+        self.lay(@marked[@at])
+        @at += 1
+        work += 1.0 / WORK.lays
+      }
+    }
+    false
+  }
+
+  # Let go of all but the strips made, once they are all made.
+  done() {
+    @ground = nil
+    @roads = []
+    @segs = {}
+    @over = {}
+    @marked = []
+    @todo = []
+  }
+
+  # Put marked road `m`'s lines ({r, i, marks}) in @todo, PIECE_M metres a
+  # piece.
+  lay(m) {
+    let r = m.r
+    let ps = middle(r)
+    return if ps.size() < 2
+    let n = ps.size()
+    let (first, last) = (ps[0], ps[n - 1])
+    mut s0 = first.s
+    mut s1 = last.s
+    if r.along < END_EPS {
+      let u = unit(first, ps[1])
+      s0 += u == nil ? 0.0 : self.trim(first.x, first.y, u)
+    }
+    if s1 > r.length - END_EPS {
+      let u = unit(ps[n - 2], last)
+      s1 -= u == nil ? 0.0 : self.trim(last.x, last.y, u)
+    }
+    return if s1 - s0 < 0.5
+    let rank = fields.painted_rank(r)
+    let own = self.own(r)
+    for mark in m.marks {
+      let line = offset(ps, mark.offset)
+      mut a = s0
+      while a < s1 {
+        let b = Math.min(a + PIECE_M, s1)
+        @todo.push({
+          name: mark.line,
+          ps: between(line, a, b),
+          length: b - a,
+          rank,
+          own,
+        })
+        a = b
+      }
+    }
+  }
+
+  # Lay a strip of line `name` along `ps` ({x, y, s, sx, sy}, the plane), a
+  # line of a road painted at `rank` (own: covered()'s): its runs end where
+  # the mesh does and where no line is drawn (covered()).
+  strip(name, ps, rank, own) {
+    mut run = []
+    for i in 0..ps.size() - 1 {
+      let (a, b) = (ps[i], ps[i + 1])
+      let len = Math.sqrt((b.x - a.x) ** 2 + (b.y - a.y) ** 2)
+      continue if len < 1e-6
+      let side = left(a, b)
+      let parts = uncovered(self.covered(a, b, rank, own), LEAST_M / len)
+      for (g0, g1) in parts {
+        # a part after a stretch with no line begins a run of its own
+        if g0 > 0.0 {
+          self.quads(name, run)
+          run = []
+        }
+        let n = Math.max(1, to_long(Math.ceil((g1 - g0) * len / STEP)))
+        for k in 0..n {
+          let f0 = g0 + (g1 - g0) * to_float(k) / to_float(n)
+          let f1 = g0 + (g1 - g0) * to_float(k + 1) / to_float(n)
+          let (
+            ax,
+            ay,
+          ) = (a.x + (b.x - a.x) * f0 - @cx, a.y + (b.y - a.y) * f0 - @cy)
+          let (
+            bx,
+            by,
+          ) = (a.x + (b.x - a.x) * f1 - @cx, a.y + (b.y - a.y) * f1 - @cy)
+          for q in @ground.drape(ax, ay, bx, by) {
+            if q == nil {
+              # off the mesh: the run ends
+              self.quads(name, run)
+              run = []
+              continue
+            }
+            # where two of the pieces meet, the line runs on in one triangle
+            # (unless an edge is there too): no point of its own
+            continue if !q.edge &&
+              (q.t < 1e-9 && k > 0 || q.t > 1.0 - 1e-9 && k < n - 1)
+            let f = f0 + (f1 - f0) * q.t
+            let (x, y) = (ax + (bx - ax) * q.t, ay + (by - ay) * q.t)
+            # a corner of the line takes its mitre; a point between, the
+            # segment's side
+            let (sx, sy) = cond {
+              f < 1e-9 => (a.sx, a.sy),
+              f > 1.0 - 1e-9 => (b.sx, b.sy),
+              _ => side,
+            }
+            let prev = run.empty() ? nil : run[run.size() - 1]
+            continue if prev != nil &&
+              Math.abs(prev.x - x) + Math.abs(prev.y - y) < 1e-6
+            run.push({
+              x,
+              y,
+              h: q.h,
+              s: a.s + (b.s - a.s) * f,
+              sx,
+              sy,
+              ground: q,
+            })
+          }
+        }
+        # a part that stops short of b ends its run there
+        if g1 < 1.0 {
+          self.quads(name, run)
+          run = []
+        }
+      }
+      if parts.empty() {
+        self.quads(name, run)
+        run = []
+      }
+    }
+    self.quads(name, run)
+  }
+
+  # The quads of a run of points ({x, y, h, s, sx, sy, ground}, ground the
+  # drape's point with its normal) into line `name`'s open chunk, a new one
+  # when it would hold too many vertices.
+  quads(name, run) {
+    return if run.size() < 2
+    let chunks = @made[name]
+    if chunks.empty() ||
+        chunks[chunks.size() - 1].n + 2 * run.size() > VERTICES {
+      chunks.push({pos: [], col: [], uv: [], idx: [], mut n: 0})
+    }
+    let c = chunks[chunks.size() - 1]
+    let base = c.n
+    for p in run {
+      let (lx, ly, rx, ry, v) = across(name, p)
+      # left, then right: Scene axes x east, y up, z south
+      c.pos.extend([lx, p.h, -ly, rx, p.h, -ry])
+      let (r, g, b) = @tint(p.ground.nx, p.ground.ny, p.ground.nz)
+      c.col.extend([r, g, b, 255, r, g, b, 255])
+      c.uv.extend([0.0, v, 1.0, v])
+    }
+    for i in 0..run.size() - 1 {
+      let (
+        l0,
+        r0,
+        l1,
+        r1,
+      ) = (base + 2 * i, base + 2 * i + 1, base + 2 * i + 2, base + 2 * i + 3)
+      # counter-clockwise seen from above
+      c.idx.extend([l0, r0, r1, l0, r1, l1])
+    }
+    c.n += 2 * run.size()
+  }
+
+  # The strips made: {line: [{positions, colours, uvs, indices, vertices}]},
+  # packed as Scene's Mesh.load takes them, every line of LINES.
+  chunks() {
+    @made
+      .keys()
+      .map(|l| (
+        l,
+        @made[l].map(|c| {
+          positions: String.pack('f32', c.pos),
+          colours: String.pack('u8', c.col),
+          uvs: String.pack('f32', c.uv),
+          indices: String.pack('u16', c.idx),
+          vertices: c.n,
+        }),
+      ))
+      .to_object()
+  }
+}
+
+export {LINES, TEXEL, STRIP, period, image, across, Ground, Builder, offset, middle, on_path, capsule_span, ring_spans, uncovered}

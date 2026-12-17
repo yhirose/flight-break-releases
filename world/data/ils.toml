@@ -1,0 +1,355 @@
+nasr = "26_Nov_2026"
+
+[[ils]]
+airport = "EWR"
+runway = "11"
+id = "GPR"
+kind = "ILS/DME"
+freq_mhz = 109.15
+bearing_mag = 106.97
+magvar = -13.0
+lat = 40.70258172
+lon = -74.16805858
+elevation_ft = 7.1
+
+[ils.gs]
+lat = 40.70300872
+lon = -74.17639752
+elevation_ft = 9.3
+angle_deg = 3.0
+
+[[ils]]
+airport = "EWR"
+runway = "22L"
+id = "LSQ"
+kind = "ILS/DME"
+freq_mhz = 108.7
+bearing_mag = 218.83
+magvar = -13.0
+lat = 40.67471372
+lon = -74.17607041
+elevation_ft = 9.1
+
+[ils.gs]
+lat = 40.695471
+lon = -74.16159172
+elevation_ft = 7.3
+angle_deg = 3.0
+
+[[ils]]
+airport = "EWR"
+runway = "22R"
+id = "JNN"
+kind = "ILS/DME"
+freq_mhz = 110.75
+bearing_mag = 218.83
+magvar = -13.0
+lat = 40.67288266
+lon = -74.181037
+elevation_ft = 9.2
+
+[ils.gs]
+lat = 40.6965483
+lon = -74.1649703
+elevation_ft = 7.7
+angle_deg = 3.1
+
+[[ils]]
+airport = "EWR"
+runway = "4L"
+id = "EWR"
+kind = "ILS/DME"
+freq_mhz = 110.75
+bearing_mag = 38.81
+magvar = -13.0
+lat = 40.70505683
+lon = -74.16058463
+elevation_ft = 8.4
+
+[ils.gs]
+lat = 40.68393644
+lon = -74.17298916
+elevation_ft = 7.3
+angle_deg = 3.1
+
+[[ils]]
+airport = "EWR"
+runway = "4R"
+id = "EZA"
+kind = "ILS/DME"
+freq_mhz = 108.7
+bearing_mag = 38.82
+magvar = -13.0
+lat = 40.70442383
+lon = -74.15717894
+elevation_ft = 8.4
+
+[ils.gs]
+lat = 40.68266461
+lon = -74.16941508
+elevation_ft = 6.4
+angle_deg = 2.95
+
+[[ils]]
+airport = "JFK"
+runway = "04L"
+id = "HIQ"
+kind = "ILS/DME"
+freq_mhz = 110.9
+bearing_mag = 43.75
+magvar = -13.0
+lat = 40.65193502
+lon = -73.7622068
+elevation_ft = 10.9
+
+[ils.gs]
+lat = 40.62530302
+lon = -73.78191402
+elevation_ft = 9.9
+angle_deg = 3.0
+
+[[ils]]
+airport = "JFK"
+runway = "04R"
+id = "JFK"
+kind = "ILS/DME"
+freq_mhz = 109.5
+bearing_mag = 43.76
+magvar = -13.0
+lat = 40.64766405
+lon = -73.75296447
+elevation_ft = 11.3
+
+[ils.gs]
+lat = 40.62836138
+lon = -73.76973094
+elevation_ft = 12.6
+angle_deg = 3.0
+
+[[ils]]
+airport = "JFK"
+runway = "13L"
+id = "TLK"
+kind = "ILS/DME"
+freq_mhz = 111.5
+bearing_mag = 133.76
+magvar = -13.0
+lat = 40.64185802
+lon = -73.75516075
+elevation_ft = 13.4
+
+[ils.gs]
+lat = 40.654097
+lon = -73.78468333
+elevation_ft = 10.0
+angle_deg = 3.0
+
+[[ils]]
+airport = "JFK"
+runway = "22L"
+id = "IWY"
+kind = "ILS/DME"
+freq_mhz = 110.9
+bearing_mag = 223.77
+magvar = -13.0
+lat = 40.62430375
+lon = -73.77122413
+elevation_ft = 9.4
+
+[ils.gs]
+lat = 40.64248169
+lon = -73.75555008
+elevation_ft = 13.0
+angle_deg = 3.0
+
+[[ils]]
+airport = "JFK"
+runway = "22R"
+id = "JOC"
+kind = "ILS/DME"
+freq_mhz = 109.5
+bearing_mag = 221.24
+magvar = -13.0
+lat = 40.6290215
+lon = -73.77864077
+elevation_ft = 8.3
+
+[ils.gs]
+lat = 40.6392455
+lon = -73.7705353
+elevation_ft = 8.7
+angle_deg = 3.0
+
+[[ils]]
+airport = "JFK"
+runway = "31L"
+id = "MOH"
+kind = "ILS"
+freq_mhz = 111.35
+bearing_mag = 313.76
+magvar = -13.0
+lat = 40.6499045
+lon = -73.82013575
+elevation_ft = 12.4
+
+[ils.gs]
+lat = 40.63329788
+lon = -73.78594675
+elevation_ft = 8.6
+angle_deg = 3.0
+
+[[ils]]
+airport = "JFK"
+runway = "31R"
+id = "RTH"
+kind = "ILS/DME"
+freq_mhz = 111.5
+bearing_mag = 313.77
+magvar = -13.0
+lat = 40.65855183
+lon = -73.79197705
+elevation_ft = 11.5
+
+[ils.gs]
+lat = 40.64731377
+lon = -73.7641728
+elevation_ft = 9.6
+angle_deg = 3.0
+
+[[ils]]
+airport = "LGA"
+runway = "04"
+id = "LGA"
+kind = "ILS/DME"
+freq_mhz = 110.5
+bearing_mag = 44.13
+magvar = -12.0
+lat = 40.78774013
+lon = -73.86876791
+elevation_ft = 11.9
+
+[ils.gs]
+lat = 40.77209083
+lon = -73.88276791
+elevation_ft = 10.6
+angle_deg = 3.14
+
+[[ils]]
+airport = "LGA"
+runway = "13"
+id = "GDI"
+kind = "ILS/DME"
+freq_mhz = 108.5
+bearing_mag = 134.0
+magvar = -12.0
+lat = 40.77149694
+lon = -73.85590897
+elevation_ft = 11.5
+
+[ils.gs]
+lat = 40.78139275
+lon = -73.87523588
+elevation_ft = 10.1
+angle_deg = 3.1
+
+[[ils]]
+airport = "LGA"
+runway = "22"
+id = "URD"
+kind = "ILS/DME"
+freq_mhz = 110.5
+bearing_mag = 224.0
+magvar = -12.0
+lat = 40.76831327
+lon = -73.88482288
+elevation_ft = 20.6
+
+[ils.gs]
+lat = 40.78270813
+lon = -73.87186105
+elevation_ft = 9.2
+angle_deg = 3.0
+
+[[ils]]
+airport = "LGA"
+runway = "31"
+id = "PZV"
+kind = "LOC/DME"
+freq_mhz = 108.5
+bearing_mag = 316.0
+magvar = -12.0
+lat = 40.77932086
+lon = -73.87042197
+elevation_ft = 12.3
+
+[[ils]]
+airport = "SWF"
+runway = "09"
+id = "SWF"
+kind = "ILS"
+freq_mhz = 110.1
+bearing_mag = 92.0
+magvar = -14.0
+lat = 41.50761063
+lon = -74.0867485
+elevation_ft = 465.1
+
+[ils.gs]
+lat = 41.50371166
+lon = -74.11922597
+elevation_ft = 470.1
+angle_deg = 3.0
+
+[[ils]]
+airport = "SWF"
+runway = "27"
+id = "JKH"
+kind = "ILS/DME"
+freq_mhz = 109.95
+bearing_mag = 272.0
+magvar = -14.0
+lat = 41.50028055
+lon = -74.13416111
+elevation_ft = 491.0
+
+[ils.gs]
+lat = 41.50466388
+lon = -74.09906944
+elevation_ft = 462.0
+angle_deg = 3.0
+
+[[ils]]
+airport = "TEB"
+runway = "19"
+id = "TJL"
+kind = "ILS/DME"
+freq_mhz = 110.15
+bearing_mag = 195.21
+magvar = -12.0
+lat = 40.83707472
+lon = -74.06048933
+elevation_ft = 18.0
+
+[ils.gs]
+lat = 40.85282483
+lon = -74.05837416
+elevation_ft = 4.5
+angle_deg = 3.0
+
+[[ils]]
+airport = "TEB"
+runway = "6"
+id = "TEB"
+kind = "ILS/DME"
+freq_mhz = 111.75
+bearing_mag = 60.16
+magvar = -12.0
+lat = 40.858281
+lon = -74.05329791
+elevation_ft = 6.2
+
+[ils.gs]
+lat = 40.84939733
+lon = -74.06848452
+elevation_ft = 4.4
+angle_deg = 3.0

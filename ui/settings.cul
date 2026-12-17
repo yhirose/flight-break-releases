@@ -1,0 +1,365 @@
+# The flight's settings: the rows the player sets before a
+# flight, each a value of a list, what a flight is made from them, and the last
+# ones kept in the player's data folder, so the title's quick flight flies them
+# again. Makes values only: ui/flow.cul
+# walks them and ui/title_screen.cul draws them.
+#
+#   let s = load()                    # the last settings, or the defaults
+#   shown(s)                          # the rows to show: [{id, values}]
+#   s = step(s, 'airport', 1)         # the next airport (-1 the one before)
+#   let f = flight_of(s, seed)        # {setup, tier, approach_guide, clouds,
+#                                     # stats, time, look, seed}
+#   let air = air_at(s, '40.701,-74.023', 1500.0, 20.0)
+#   flight_of(s, seed, air)           # the same, in the air there
+#   save(s)
+#   keep_language('ja')               # the title's language, the rest of
+#                                     # the file as it was
+#
+# Free flight: the
+# airport chosen is where the flight starts, on its runway in use, out on
+# its final or on its short final (landing), and its destination;
+# a start in the air may have none (NONE). The time of day
+# offers the times the scenery draws (render/daytime.cul's DRAWN) and one drawn
+# from the flight's seed; the film looks are render/film.cul's, the tiers
+# input/assists.cul's.
+
+import flight from '../pilots/flight.cul'
+import runways from '../world/runways.cul'
+import places from '../world/places.cul'
+import geo from '../world/geo.cul'
+import area from '../world/area.cul'
+import app from '../world/app.cul'
+import units from '../sim/units.cul'
+import windm from '../sim/wind.cul'
+import assists from '../input/assists.cul'
+import cloudscape from '../render/cloudscape.cul'
+import daytime from '../render/daytime.cul'
+import film from '../render/film.cul'
+import profile from '../render/profile.cul'
+import textm from './text.cul'
+
+# the airports a flight starts at: the ones one lands at that the game has
+# built (world/runways.cul's BUILT), in the order the settings list them
+let AIRPORTS = [
+  'JFK',
+  'LGA',
+  'EWR',
+  'TEB',
+  '4N1',
+  'SWF',
+  'N89',
+].filter(|a| runways.BUILT.contains(a))
+# the airport row's value for no destination, offered to a start in the air
+let NONE = 'none'
+# the winds that are not set by hand: the knots and the gusts over them each
+# draws between, from any direction
+let WINDS = {
+  auto: {kt: (0, 16), gust: (0, 0)},
+  light: {kt: (3, 9), gust: (0, 0)},
+  strong: {kt: (15, 22), gust: (6, 12)},
+}
+
+# The runways of `airport` the runway row offers: its ends, by their ids
+# ('JFK 31L'), after the one the wind makes in use
+fn runways_of(airport) {
+  # by number, then side ('JFK 04L', 'JFK 04R', 'JFK 13L'; TEB 1, 6, 19, 24, not
+  # as text)
+  let key = fn (id) {
+    let m = re'^.* ([0-9]+)([LCR]?)$'.match(id)
+    (to_long(m[1]), m[2])
+  }
+  [
+    'in_use',
+    ...runways.RUNWAYS.values().filter(|r| r.airport == airport).map(|r| r.ident).collect().sorted_by(key),
+  ]
+}
+
+let set_by_hand = |s| s.wind == 'set'
+let in_air = |s| s.start == 'air'
+let bound = |s| s.airport != NONE
+
+# Each row, its values in the order the player steps through them (a list,
+# or what the other rows make them); `when`, shown only for such settings.
+# The start in the air's place is one of world/places.cul's or the one last
+# picked on the map ('map', at map_x, map_y: plane metres, kept beside the
+# rows, apart from the places' own)
+let ROWS = [
+  {id: 'aircraft', values: ['trainer', 'jet', 'amphibian']},
+  {id: 'airport', values: |s| in_air(s) ? [NONE, ...AIRPORTS] : AIRPORTS},
+  {id: 'runway', values: |s| runways_of(s.airport), when: bound},
+  {id: 'start', values: ['runway', 'final', 'landing', 'air']},
+  {id: 'place', values: [...places.PLACES.map(|p| p.id), 'map'], when: in_air},
+  {
+    id: 'altitude',
+    values: range(500, 10001, step: 500).collect(),
+    when: in_air,
+  },
+  {id: 'heading', values: range(360, step: 10).collect(), when: in_air},
+  {id: 'wind', values: [...WINDS.keys(), 'set']},
+  {id: 'wind_from', values: range(360, step: 10).collect(), when: set_by_hand},
+  {id: 'wind_kt', values: range(31, step: 2).collect(), when: set_by_hand},
+  {id: 'gust_kt', values: [0, 5, 10, 15], when: set_by_hand},
+  {id: 'aloft', values: windm.ALOFT},
+  {id: 'clouds', values: ['auto', ...cloudscape.KINDS.map(|k| k.name)]},
+  {id: 'time', values: [...daytime.DRAWN, 'random']},
+  {id: 'look', values: film.NAMES},
+  {id: 'tier', values: assists.TIERS.keys()},
+  # the frames a second and the memory held, on the flight's screen
+  {id: 'stats', values: ['off', 'on']},
+  # the scenery's level of detail (render/profile.cul): a
+  # change is drawn by the game started again (ui/flow.cul's restart)
+  {id: 'detail', values: profile.LEVELS},
+  # the screen: the machine's, a change drawn the
+  # same way; shown where it offers more than one
+  {
+    id: 'screen',
+    # (the table's order, the standard first, whichever is the machine's own)
+    values: profile.SCREENS.map(|s| s.name).filter(|n| profile.MACHINE.screens.contains(n)),
+    when: |_| profile.MACHINE.screens.size() > 1,
+  },
+]
+
+let FIRST = places.PLACES[0]
+let DEFAULTS = {
+  aircraft: 'trainer',
+  airport: 'JFK',
+  runway: 'in_use',
+  start: 'runway',
+  place: FIRST.id,
+  altitude: to_long(Math.round(FIRST.alt / units.FT)),
+  heading: to_long(FIRST.heading),
+  wind: 'auto',
+  wind_from: 240,
+  wind_kt: 10,
+  gust_kt: 0,
+  aloft: 'none',
+  clouds: 'auto',
+  time: daytime.DEFAULT,
+  look: film.DEFAULT,
+  tier: 'blend',
+  stats: 'off',
+  # what the process draws (render/profile.cul's DRAWN): the machine's own
+  # (render/art/profiles.toml) where nothing is kept, or what the variables
+  # say (a tool's, the standard's screen), so that leaving the settings as
+  # they were does not start the game again
+  detail: profile.DRAWN.detail,
+  screen: profile.DRAWN.screen,
+  map_x: FIRST.x,
+  map_y: FIRST.y,
+  approach_guide: false,
+  # the language the game is in (the title's row, not one of these): a
+  # table's code (ui/text.cul), English where one is none
+  language: 'en',
+}
+
+fn row(id) {
+  ROWS.find(|r| r.id == id) ?? (throw "settings: no row {id}")
+}
+
+# Row `r`'s values for settings `s` (normal for the rows above it; the start,
+# which the airport's row reads from below it, as set)
+fn values_of(r, s) {
+  r.values is Array ? r.values : r.values(s)
+}
+
+# `s` with every row a value of its list: what is missing or no longer
+# offered (an old file's, a runway of another airport) the default's; and a
+# place picked on the map within the area (world/area.cul's contains, the
+# map's cursor's too), else the first place's
+fn normal(s) {
+  mut out = {}
+  for r in ROWS {
+    let v = s.get(r.id, nil)
+    # (a start not offered is not in the air, so the rows read it from `s`
+    # as they would its default)
+    let vs = values_of(r, {...s, ...out})
+    out[r.id] = vs.contains(v) ? v : DEFAULTS[r.id]
+  }
+  let num = |v| v is Float || v is Long
+  let (x, y) = (s.get('map_x', nil), s.get('map_y', nil))
+  let picked = num(x) && num(y) && area.contains(to_float(x), to_float(y))
+  out['map_x'] = picked ? to_float(x) : DEFAULTS.map_x
+  out['map_y'] = picked ? to_float(y) : DEFAULTS.map_y
+  out['approach_guide'] = s.get('approach_guide', nil) == true
+  let lang = s.get('language', nil)
+  out['language'] = lang is String ? lang : DEFAULTS.language
+  out
+}
+
+# What settings `s` choose that the game draws as it starts, as
+# render/profile.cul takes it (its level_in's and screen_in's; the files
+# that draw take them as they load, so a change starts the game again,
+# ui/flow.cul): {detail, screen}, as profile.DRAWN says of the process
+fn drawn_of(s) {
+  let n = normal(s)
+  {
+    detail: profile.level_in(n, profile.MACHINE),
+    screen: profile.screen_in(n, profile.MACHINE),
+  }
+}
+
+# Where the start in the air is over: the place's, or the map's pick
+fn position(s) {
+  let n = normal(s)
+  let p = places.of(n.place)
+  p == nil ? (n.map_x, n.map_y) : (p.x, p.y)
+}
+
+# The rows to show for `s`: the start in the air's only for it, the wind's
+# own only when it is set by hand, no runway with no destination
+fn shown(s) {
+  ROWS.filter(|r| !r.has('when') || r.when(s))
+}
+
+# `s` with row `id` `by` values on (1) or back (-1), round from the last to
+# the first; a place chosen brings its height and heading
+fn step(s, id, by) {
+  # stepped from the normal settings: their value is one of the row's
+  let n = normal(s)
+  let vs = values_of(row(id), n)
+  let next = vs[Math.wrap(vs.index_of(n[id]) + by, vs.size())]
+  let p = id == 'place' ? places.of(next) : nil
+  let changed = p == nil
+    ? [(id, next)].to_object()
+    : {
+      place: next,
+      altitude: to_long(Math.round(p.alt / units.FT)),
+      heading: to_long(p.heading),
+    }
+  normal({...n, ...changed})
+}
+
+# `s` with the start in the air at plane point (x, y), picked on the map
+fn pick(s, x, y) {
+  normal({...normal(s), place: 'map', map_x: x, map_y: y})
+}
+
+# The start in the air a launch argument sets:
+# `text` "lat,lon" (degrees, WGS 84, as a map app copies them), `alt_ft`
+# feet above sea level up to the altitude row's highest and `heading`
+# degrees from true north (as world/places.cul's), each nil for `s`'s own,
+# neither put to its row's step. {x, y, alt, heading} as flight_of's `air`;
+# what is malformed or off the area thrown as a message to show
+fn air_at(s, text, alt_ft = nil, heading = nil) {
+  let n = normal(s)
+  let ll = geo.parse_latlon(text)
+  throw "--at {text}: not lat,lon in degrees" if ll == nil
+  let (x, y) = geo.to_xy(ll[0], ll[1])
+  throw "--at {text}: outside the area" unless area.contains(x, y)
+  let top = row('altitude').values.max()
+  let ft = alt_ft ?? n.altitude
+  throw "--alt {ft}: not 0 to {top} ft" unless (0.0..=to_float(top)).contains(ft)
+  let hdg = heading ?? n.heading
+  throw "--heading {hdg}: not 0 to 360 degrees" unless (0.0..=360.0).contains(hdg)
+  {x, y, alt: to_float(ft) * units.FT, heading: geo.wrap_deg(to_float(hdg))}
+}
+
+# A whole number from lo to hi, the same for the same seed and salt
+fn draw(seed, salt, (lo, hi)) {
+  lo + textm.pick(seed, salt, hi - lo + 1)
+}
+
+# The wind's settings (sim/wind.cul's Wind) for `s` and `seed`: set by hand,
+# or drawn from the seed within the kind chosen
+fn wind_of(s, seed) {
+  let (from, kt, gust) = if s.wind == 'set' {
+    (
+      s.wind_from,
+      s.wind_kt,
+      s.gust_kt > 0 && s.wind_kt > 0 ? s.wind_kt + s.gust_kt : 0,
+    )
+  } else {
+    let w = WINDS[s.wind]
+    let kt = draw(seed, 1, w.kt)
+    let over = draw(seed, 3, w.gust)
+    (draw(seed, 2, (0, 35)) * 10, kt, over > 0 ? kt + over : 0)
+  }
+  {
+    wind_from: to_float(from),
+    wind_kt: to_float(kt),
+    gust_kt: to_float(gust),
+    aloft: s.aloft,
+    seed,
+    steady: false,
+  }
+}
+
+# The flight `s` sets, with `seed` its wind's and sky's: {setup (as
+# pilots/flight.cul's setup: from and to the runway chosen, or the airport's
+# end in use, nil with none; in the air, at the place chosen, its height and
+# heading), tier, approach_guide (switched in flight, not a row: ui/flow.cul
+# keeps it), stats (the frames a second and the memory shown),
+# clouds, time (a name of render/daytime.cul's DRAWN: 'random' drawn
+# from the seed), look (a name of render/film.cul's NAMES), seed}; `air`
+# (air_at's) a start in the air there instead of the settings' start
+fn flight_of(s, seed, air = nil) {
+  let n = normal(s)
+  let wind = wind_of(n, seed)
+  let id = cond {
+    n.airport == NONE => nil,
+    n.runway ==
+      'in_use' => runways.in_use(n.airport, wind.wind_from, wind.wind_kt).ident,
+    _ => n.runway,
+  }
+  let (x, y) = position(n)
+  let start = air == nil ? n.start : 'air'
+  let over = air ??
+    (n.start == 'air'
+      ? {x, y, alt: n.altitude * units.FT, heading: to_float(n.heading)}
+      : nil)
+  {
+    setup: flight.setup(id, id, wind:, aircraft: n.aircraft, start:, air: over),
+    tier: n.tier,
+    approach_guide: n.approach_guide,
+    stats: n.stats == 'on',
+    clouds: n.clouds,
+    time: daytime.chosen(n.time, seed),
+    look: n.look,
+    seed,
+    # the place of world/data/places.toml started over (nil: a start not in the
+    # air, or at a point picked on the map or given)
+    place: start == 'air' && air == nil && places.of(n.place) != nil
+      ? n.place
+      : nil,
+  }
+}
+
+# --- kept between runs -------------------------------------------------------
+
+# where the last settings are kept: beside the controls' assignments
+# (input/bindings.cul's user_dir)
+fn user_path() {
+  app.data('flight.toml')
+}
+
+# The settings kept at `path`, or the defaults where there are none or they
+# cannot be read
+fn load(path = user_path()) {
+  return DEFAULTS unless FS.exists(path)
+  try {
+    normal(TOML.parse(FS.read(path)))
+  } catch e {
+    IO.eprintln("settings: {path} unread ({e}); the defaults")
+    DEFAULTS
+  }
+}
+
+# Keep `s` at `path` for the next flight; where it cannot be written, said
+# and left (the flight goes on, as a file that cannot be read is the
+# defaults)
+fn save(s, path = user_path()) {
+  try {
+    FS.mkdir(FS.dirname(path))
+    FS.write(path, TOML.stringify(normal(s)))
+  } catch e {
+    IO.eprintln("settings: {path} unwritten ({e})")
+  }
+}
+
+# Keep language `code` at `path`, the settings kept there otherwise as they
+# were: the title's row sets it, the flight's settings unsaved till flown
+fn keep_language(code, path = user_path()) {
+  save({...load(path), language: code}, path)
+}
+
+export {AIRPORTS, NONE, ROWS, DEFAULTS, runways_of, values_of, normal, position, drawn_of, shown, step, pick, air_at, wind_of, flight_of, user_path, load, save, keep_language}

@@ -1,0 +1,633 @@
+# The terrain of every 2 km tile as meshes, one per distance: what the game
+# hands to Scene's Mesh.load at start-up instead of building vertices one by
+# one. Written to world/data/terrain/<tile>.bin (gzip), sampled from
+# world/terrain.cul's grids (heights.bin), so what is seen is what the wheels
+# touch; and the finest mesh's cells a line cuts, and those whose ground
+# touched would differ from the ground drawn, to world/data/cut_cells.bin,
+# which world/terrain.cul reads for the ground there.
+#
+#   culebra --jit tools/mesh.cul
+#
+# A tile has one mesh per stride in STRIDES: stride 1 is every node of the
+# 100 m grid, 2 every other (200 m), 4 every fourth (400 m). A mesh is the
+# nodes at that stride, two flat triangles a cell, and a skirt: a wall hanging
+# render/ground.cul's SKIRT_M down from the tile's border, so where a coarse
+# tile meets a finer one the gap shows ground and not sky.
+#
+# A cell the shore of a body of surfaces.bin (the sea, a lake) or a steep
+# road's bench (benches.bin, world/benches.cul) crosses or touches is cut
+# along it instead (world/cut.cul cut_tile, all of a cell's lines in one
+# cut): the water's side is flat at its surface to the very shore, which the
+# ground image draws, and the land's side climbs from the shore to the
+# nodes; a road lies level across on its bench, its banks going to the
+# ground. Its points beyond the nodes follow the grid's vertices in the mesh,
+# and the skirt hangs from every point of the border, the cut cells' too.
+# The coarser meshes cut along shores simplified within SHORE_TOL_M, and
+# along no bench (a road is a pixel or less there), but their nodes on a
+# bench's ground are at its height, as the finest mesh's are. A wall the cut
+# stands where its faces meet at two heights (a pier's edge, a sea wall, a
+# dam, a bench's retaining wall) is kept apart from the mesh: concrete, not
+# the ground image, which would stretch down it in stripes.
+#
+# Vertices are in Scene's axes (x east, y up, z south), relative to the tile's
+# centre at height 0: the node that shows the tile sits there and the mesh is
+# never far from its own origin. Texture coordinates put the ground image
+# (world/data/ground/<tile>.png) over the tile, north up. Normals are smooth,
+# from the heights, so two tiles agree on their shared border; on the water and
+# its shore they are up, and at a bench's points and the nodes on its ground
+# (set at its height) they are their triangles'.
+# Layout: world/data/README.md; world/data.cul `terrain_mesh` and `cut_cells`
+# read them.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import ground from '../render/ground.cul'
+import airports from '../world/airports.cul'
+import poly from '../world/polygon.cul'
+import surfaces_mod from '../world/surfaces.cul'
+import cut_mod from '../world/cut.cul'
+import shore_mod from '../world/shore.cul'
+import benches_mod from '../world/benches.cul'
+import terrain_mod from '../world/terrain.cul'
+import clip from './lib/clip.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import tiled from './lib/tiled.cul'
+
+let STRIDES = [1, 2, 4]
+# metres the shores of each stride's mesh may stray from the water polygons'
+# (Douglas-Peucker, tools/lib/clip.cul): a quarter of a frame's pixel where
+# render/ground.cul begins to draw it, 8 and 16 km off (a pixel there is 13
+# and 26 m, and the scenery is drawn 4 times finer). The finest keeps every
+# vertex: cut_cells.bin, the ground touched, is cut from it.
+let SHORE_TOL_M = [0.0, 3.0, 6.0]
+# the units the shores are cut in, a metre's worth: the water polygons'
+# decimetres (and the benches'), so their vertices are whole numbers
+let DM = 10.0
+
+let grids = data.terrain(data.load('heights.bin'))
+# the grids alone: the cut cells are made here
+let terrain = terrain_mod.Terrain(grids)
+let surfaces = surfaces_mod.load()
+let BENCHES = data.load('benches.bin')
+let STEP = grids[0].step
+let insets = grids.slice(1, grids.size())
+
+# The field's elevation where (x, y) (plane metres) is on an airport's flat
+# ground, or nil: within the margin round its runways' grids, taxiways and
+# aprons (world/airports.cul) that tools/heights.cul makes flat, as it
+# notes. A cell drawn flat at it is the ground touched.
+let FLAT_M = TOML.parse(data.load('heights.meta.toml')).flat_margin_m
+fn field_at(x, y) {
+  airports.flat_at(x, y, FLAT_M)?.field
+}
+
+# The land's height where an airport sets it (world/cut.cul cut_tile
+# `land_at`), or nil: its field's elevation on its flat ground. At an
+# airport whose shores are piers and sea walls (world/airports.cul WALLED)
+# that is so to the very shore, a wall over the water; at the others so on
+# its paved ground (`paved_lines` cuts the cells along its edge), and off it
+# not where the bank (world/surfaces.cul BANK_SLOPE) brings the land below
+# the field, so the land falls from it to the water as a bank, held there as
+# every shore's is (world/shore.cul holds). The bank is measured from `tol`
+# metres nearer than the water's shore, as far as a mesh's shores may stray
+# from it (SHORE_TOL_M): a shore's point of the mesh is on the bank.
+fn set_land_at(x, y, tol) {
+  let a = airports.flat_at(x, y, FLAT_M)
+  return nil if a == nil
+  return a.field if a.walled || a.on_paved(x, y)
+  surfaces.bank(x, y, a.field, tol:) == a.field ? a.field : nil
+}
+
+# metres a 30 m grid's height (f32 in heights.bin) may be off a field's
+# elevation (f64) and be at it: under 2e-6 at the airports' few tens of metres
+let EPS = 1.0e-5
+
+# Whether the 30 m grid `g` covers some of the cell from (x0, y0).
+fn overlaps(g, x0, y0) {
+  g.x0 < x0 + STEP && g.x1 > x0 && g.y0 < y0 + STEP && g.y1 > y0
+}
+
+# Whether a 30 m grid's ground in the cell from (x0, y0) is anywhere off the
+# height `z` it is drawn flat at: at a corner of a cell of the grid that
+# reaches into it (a node right outside it too), between which the grid is
+# bilinear.
+fn fine_off(x0, y0, z) {
+  for g in insets.filter(|g| overlaps(g, x0, y0)) {
+    let (
+      i0,
+      i1,
+    ) = (
+      Math.floor((x0 - g.x0) / g.step),
+      Math.ceil((x0 + STEP - g.x0) / g.step),
+    )
+    let (
+      j0,
+      j1,
+    ) = (
+      Math.floor((y0 - g.y0) / g.step),
+      Math.ceil((y0 + STEP - g.y0) / g.step),
+    )
+    for j in to_long(j0)..=to_long(j1) {
+      for i in to_long(i0)..=to_long(i1) {
+        let (x, y) = (g.x0 + to_float(i) * g.step, g.y0 + to_float(j) * g.step)
+        return true if Math.abs(terrain.grid_height(x, y) - z) > EPS
+      }
+    }
+  }
+  false
+}
+let CELLS = to_long(area.TILE / STEP)  # grid cells along a tile's side
+let UP = [0.0, 1.0, 0.0]
+
+# The Scene-axes unit normal of the triangle (a, b, c), each [x, y, z]: the
+# side it is counter-clockwise from, which Scene draws
+fn face_normal(a, b, c) {
+  let (ux, uy, uz) = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+  let (vx, vy, vz) = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
+  let (nx, ny, nz) = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+  let len = Math.sqrt(nx * nx + ny * ny + nz * nz)
+  [nx / len, ny / len, nz / len]
+}
+
+# Scene-axes unit normal at plane point (x, y), from the heights `s` nodes away
+fn normal(x, y, s) {
+  let d = to_float(s) * STEP
+  let sx = (terrain.height(x - d, y) - terrain.height(x + d, y)) / (2.0 * d)
+  let sy = (terrain.height(x, y - d) - terrain.height(x, y + d)) / (2.0 * d)
+  ground.slope_normal(sx, sy)
+}
+
+# The normals of the vertices `free` (a bench's points, whose height is
+# their face's, and the grid's nodes a bench's ground sets at its height,
+# whose slope is no longer the grids'), from the ground's triangles
+# `indices` (the walls' are apart): the mean of their triangles' normals by
+# area, so a bench's top is lit as it lies and a bank as it leans.
+fn lit(indices, free, positions, normals) {
+  return if free.empty()
+  let sum = {}
+  for t in range(indices.size(), step: 3) {
+    let ids = indices.slice(t, t + 3)
+    continue if !ids.any(|q| free.contains(q))
+    let (a, b, c) = (ids[0], ids[1], ids[2])
+    let at = |q, i| positions[3 * q + i]
+    let (
+      ux,
+      uy,
+      uz,
+    ) = (at(b, 0) - at(a, 0), at(b, 1) - at(a, 1), at(b, 2) - at(a, 2))
+    let (
+      vx,
+      vy,
+      vz,
+    ) = (at(c, 0) - at(a, 0), at(c, 1) - at(a, 1), at(c, 2) - at(a, 2))
+    let n = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx]
+    for q in ids.filter(|q| free.contains(q)) {
+      let s = sum.get_or_put(q, || [0.0, 0.0, 0.0])
+      for i in 0..3 {
+        s[i] += n[i]
+      }
+    }
+  }
+  for q, s in sum {
+    let len = Math.sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2])
+    continue if len == 0.0
+    for i in 0..3 {
+      normals[3 * q + i] = s[i] / len
+    }
+  }
+}
+
+# each tile's bodies' rings simplified within each tolerance, once: a tile's
+# are its neighbours' `beyond` too
+let simplified = {}
+
+# The bodies' pieces in tile `t`, their rings in DM from tile k's south-west
+# corner: the decimetres water.bin and surfaces.bin keep them in.
+fn pieces(t, k, tol) {
+  let own = simplified.get_or_put(
+    "{t},{tol}",
+    || surfaces
+      .pieces(t)
+      .map(|p| {
+        body: p.body,
+        level: p.level,
+        rings: p
+          .rings
+          .map(|r| tol > 0.0 ? clip.simplify_ring(r, tol) : r)
+          .filter(|r| !r.empty()),
+      })
+      .filter(|p| !p.rings.empty()),
+  )
+  let near = own.map(|p| {
+    body: p.body,
+    level: p.level,
+    rings: p.rings.map(|r| clip.rel_dm(k, r).map(|v| to_float(v))),
+  })
+  # the seams between the pieces of one body (a county line across water) are
+  # no shore (world/polygon.cul seams_by)
+  let shared = poly.seams_by(near)
+  range(near.size())
+    .map(|i| {
+      body: near[i].body,
+      level: near[i].level,
+      rings: near[i].rings,
+      shared: shared[i],
+    })
+    .collect()
+}
+
+# The shore's points of the tiles round tile k within `reach` (DM) of it, in
+# DM from its south-west corner: [(x, y, level)].
+fn beyond(k, reach, tol) {
+  let side = area.TILE * DM
+  area
+    .around(k)
+    .filter(|t| t != k)
+    .flat_map(|t| pieces(
+      t,
+      k,
+      tol,
+    ).flat_map(|p| p.rings.flat_map(|r| range(r.size() / 2)
+      .map(|i| (r[2 * i], r[2 * i + 1], p.level))
+      .filter(|(
+        x,
+        y,
+        _,
+      )| x > -reach && y > -reach && x < side + reach && y < side + reach)
+      .collect())))
+}
+
+# The paved rings (world/airports.cul `paved`) of the airports whose land
+# falls to the water as a bank (not WALLED), each with its box (poly.extent),
+# in plane metres.
+let BANKED_PAVED = airports
+  .ALL
+  .filter(|a| !a.walled)
+  .flat_map(|a| a.paved.map(|r| (r, poly.extent(r))))
+
+# The edges of the paved ground (world/airports.cul `paved`) of the
+# airports whose land falls to the water as a bank (not WALLED), in the
+# finest mesh's cells of tile k a shore of `own` (its bodies' pieces) runs
+# through, as world/cut.cul cut_tile's lines, in DM from the tile's
+# south-west corner: the paved ground stays at the field's elevation to its
+# edge, and the bank falls from there, not across it.
+fn paved_lines(k, own) {
+  let (ox, oy) = area.tile_origin(k)
+  let c = STEP * DM
+  # the rings near the tile, in DM from its corner, each with its box
+  let rings = BANKED_PAVED.filter(fn ((_, (x0, x1, y0, y1))) {
+    x1 >= ox && y1 >= oy && x0 <= ox + area.TILE && y0 <= oy + area.TILE
+  }).map(fn ((r, (x0, x1, y0, y1))) {
+    (
+      poly.moved(r, -ox, -oy).map(|v| v * DM),
+      ((x0 - ox) * DM, (x1 - ox) * DM, (y0 - oy) * DM, (y1 - oy) * DM),
+    )
+  })
+  return [] if rings.empty()
+  # the cells a shore runs through, each a box round a shore's edge
+  let cells = Set()
+  let at = |v| Math.clamp(to_long(Math.floor(v / c)), 0, CELLS - 1)
+  for p in own {
+    for r in p.rings {
+      let n = r.size() / 2
+      for i in 0..n {
+        let j = (i + 1) % n
+        for cj in at(Math.min(r[2 * i + 1], r[2 * j + 1]))..=at(Math.max(r[2 * i + 1], r[2 * j + 1])) {
+          for ci in at(Math.min(r[2 * i], r[2 * j]))..=at(Math.max(r[2 * i], r[2 * j])) {
+            cells.add(cj * CELLS + ci)
+          }
+        }
+      }
+    }
+  }
+  let lines = []
+  for key in cells {
+    let (x0, y0) = (to_float(key % CELLS) * c, to_float(key / CELLS) * c)
+    for (r, (rx0, rx1, ry0, ry1)) in rings {
+      continue if rx1 < x0 || ry1 < y0 || rx0 > x0 + c || ry0 > y0 + c
+      for piece in benches_mod.clipped(poly.moved(r, -x0, -y0), c) {
+        let pts = poly.moved(piece.pts, x0, y0)
+        lines.push({pts, closed: piece.closed, level: nil})
+      }
+    }
+  }
+  lines
+}
+
+# Each tile's benches (world/benches.cul TileBenches, in DM), the last
+# tile's kept: its three meshes ask.
+let benched = {mut k: -1, mut of: nil}
+fn benches_of(k) {
+  if benched.k != k {
+    benched.of = benches_mod.of_tile(BENCHES, k, area.TILE, STEP)
+    benched.k = k
+  }
+  benched.of
+}
+
+# One mesh of tile k at `stride`: {stride, positions, normals, uvs, indices,
+# vertices, index_count, walls, cut}, `walls` as world/data.cul terrain_mesh
+# reads it, `cut` the cells world/cut.cul cut_tile cut
+fn mesh(k, stride) {
+  let (ox, oy) = area.tile_origin(k)
+  let tol = SHORE_TOL_M[STRIDES.index_of(stride)]
+  # the bodies of this stride, their shores strayed `tol`
+  let own = pieces(k, k, tol)
+  # The surface of the body (x, y) (plane metres) is in, or nil: the finest
+  # mesh asks the water polygons as they are, tile k's first (a point on its
+  # border may be a body of the tile beside it); the coarse ones their own.
+  let level_at = fn (x, y) {
+    return surfaces.level_at(x, y, k) if tol == 0.0
+    let (u, v) = ((x - ox) * DM, (y - oy) * DM)
+    own.find(|p| data.inside(p.rings, u, v))?.level
+  }
+  # the benches, which the finest mesh cuts along and every mesh's nodes
+  # on their ground follow
+  let roads = benches_of(k)
+  let (cx, cy) = (ox + area.TILE / 2.0, oy + area.TILE / 2.0)
+  let m = CELLS / stride
+  let side = m + 1
+  let positions = []
+  let normals = []
+  let uvs = []
+  # the grid's vertices at the corners of cell (i, j): south-west,
+  # south-east, north-east, north-west, the order world/cut.cul cuts in
+  let corners_of = |i, j| [
+    j * side + i,
+    j * side + i + 1,
+    (j + 1) * side + i + 1,
+    (j + 1) * side + i,
+  ]
+  let vertex = fn (x, y, z, n) {
+    positions.extend([x - cx, z, cy - y])
+    normals.extend(n)
+    uvs.extend([(x - ox) / area.TILE, (oy + area.TILE - y) / area.TILE])
+  }
+  # vertex (u, v), v counted from the south: in the water its surface, else the
+  # ground (heights.bin's nodes are both, but inside an airport's 30 m grid
+  # the ground is between its nodes)
+  let wet = []
+  let node_h = []
+  # the field of the airport whose flat ground a dry node is on, or nil
+  let node_field = []
+  # the vertices lit by their triangles (`lit`): the nodes a bench's ground
+  # sets off the grids' height, and the cut cells' points whose height is
+  # their face's
+  let free = Set()
+  for v in 0..side {
+    for u in 0..side {
+      let (
+        x,
+        y,
+      ) = (ox + to_float(u * stride) * STEP, oy + to_float(v * stride) * STEP)
+      let level = level_at(x, y)
+      wet.push(level != nil)
+      node_h.push(terrain.height(x, y))
+      # on an airport's flat ground the land is the field's, as
+      # tools/heights.cul makes its nodes, though an airport's 30 m grid
+      # blends a node of the water beside it into the ground between; on a
+      # bench's ground, the bench's, as the finest mesh cuts it
+      let flat = level == nil ? field_at(x, y) : nil
+      node_field.push(flat)
+      let (
+        bu,
+        bv,
+      ) = (to_float(u * stride) * STEP * DM, to_float(v * stride) * STEP * DM)
+      let on_bench = level == nil && flat == nil
+        ? roads.ground(bu, bv, node_h[-1])
+        : node_h[-1]
+      free.add(positions.size() / 3) if on_bench != node_h[-1]
+      vertex(
+        x,
+        y,
+        level ?? flat ?? on_bench,
+        level != nil || flat != nil ? UP : normal(x, y, stride),
+      )
+    }
+  }
+  let c = to_float(stride) * STEP * DM
+  let fine = stride == 1
+  let land_at = |x, y| set_land_at(ox + x / DM, oy + y / DM, tol)
+  # A cell no line cuts whose ground touched is not the ground drawn goes
+  # into cut_cells.bin too, as drawn (its corners at `z`): one with a node
+  # drawn off the grids' height (at the surface of a body in an airport's
+  # 30 m grid, whose nodes the mesh does not sample; on a tile's border where
+  # two bodies meet at different surfaces, the tile's own; on an airport's
+  # flat ground, the field where a 30 m grid blends in the water beside it),
+  # one all water in a 30 m grid, whose cells blend in the bank beside it,
+  # and one drawn flat at an airport's field whose 30 m grid is off it inside
+  # (`fine_off`).
+  let keep = fn (u, v, z) {
+    let (x0, y0) = (ox + to_float(u) * STEP, oy + to_float(v) * STEP)
+    let corners = corners_of(u, v)
+    let drawn_off = range(4).any(|q| Math.abs(z[q] - node_h[corners[q]]) >
+      1.0e-6)
+    let in_fine = insets.any(|g| overlaps(g, x0, y0))
+    let all_wet = corners.all(|q| wet[q])
+    # every corner dry on one airport's flat ground, so drawn at its field
+    let field = node_field[corners[0]]
+    let flat = field != nil &&
+      corners.all(|q| node_field[q] == field) &&
+      fine_off(x0, y0, field)
+    drawn_off || in_fine && all_wet || flat ? {water: all_wet} : nil
+  }
+  let cut = cut_mod.cut_tile(
+    m,
+    c,
+    |i, j| positions[3 * (j * side + i) + 1],
+    shore_mod.lines(own) + (fine ? roads.lines + paved_lines(k, own) : []),
+    level_at: |x, y| level_at(ox + x / DM, oy + y / DM),
+    land_at:,
+    ground: |x, y| terrain.grid_height(ox + x / DM, oy + y / DM),
+    roads: fine ? roads : nil,
+    hold: shore_mod.holds(
+      m,
+      c,
+      surfaces_mod.BANK_SLOPE / DM,
+      beyond(k, c, tol),
+      land_at,
+    ),
+    keep: fine ? keep : nil,
+  )
+  # the cut cells' points: a corner is the grid's vertex there (at the
+  # water's surface when the shore runs through it), any other point a vertex
+  # of its own at each of its heights, once for every cell it is in
+  let extra = {}
+  let placed = {}
+  for key, cell in cut {
+    let corners = corners_of(key % m, key / m)
+    placed[key] = range(cell.xy.size() / 2).map(fn (p) {
+      if p < 4 {
+        positions[3 * corners[p] + 1] = cell.z[p]
+        return corners[p]
+      }
+      let (x, y) = (cell.xy[2 * p], cell.xy[2 * p + 1])
+      # a point at two heights, a wall's top and foot, is two vertices
+      let id = "{x},{y},{cell.z[p]}"
+      if !extra.has(id) {
+        extra[id] = positions.size() / 3
+        vertex(ox + x / DM, oy + y / DM, cell.z[p], UP)
+      }
+      free.add(extra[id]) if cell.free[p]
+      extra[id]
+    }).collect()
+  }
+  let indices = []
+  # the walls' triangles (world/cut.cul walled), drawn concrete apart from
+  # the ground image: each a vertex a corner with its face's normal, the
+  # side it faces lit as a wall is
+  let walls = {positions: [], normals: []}
+  let corner = |q| [0, 1, 2].map(|a| positions[3 * q + a])
+  for v in 0..m {
+    for u in 0..m {
+      let key = v * m + u
+      if cut.has(key) {
+        let cell = cut[key]
+        for t in 0..cell.wall.size() {
+          let ids = cell.tris.slice(3 * t, 3 * t + 3).map(|p| placed[key][p])
+          if !cell.wall[t] {
+            indices.extend(ids)
+            continue
+          }
+          let ps = ids.map(corner)
+          let n = face_normal(ps[0], ps[1], ps[2])
+          for p in ps {
+            walls.positions.extend(p)
+            walls.normals.extend(n)
+          }
+        }
+        continue
+      }
+      let (a, b, c, d) = corners_of(u, v)
+      indices.extend([a, b, c, a, c, d])  # counter-clockwise from above
+    }
+  }
+  lit(indices, free, positions, normals)
+  # the skirt: one lowered copy of each border vertex, joined to it by two
+  # triangles a side, going round counter-clockwise so the wall faces out
+  let grid = positions.size() / 3
+  let at = |s| (positions[3 * s] + cx, cy - positions[3 * s + 2])
+  let (x1, y1) = (ox + area.TILE, oy + area.TILE)
+  let border = range(grid).filter(fn (s) {
+    let (x, y) = at(s)
+    s < side * side
+      ? s % side == 0 || s % side == m || s / side == 0 || s / side == m
+      : Math.abs(x - ox) < 1.0e-6 ||
+        Math.abs(x - x1) < 1.0e-6 ||
+        Math.abs(y - oy) < 1.0e-6 ||
+        Math.abs(y - y1) < 1.0e-6
+  }).collect()
+  # round the border counter-clockwise from the south-west corner: the
+  # distance walked to each vertex
+  let walked = fn (s) {
+    let (x, y) = at(s)
+    let (u, w) = (x - ox, y - oy)
+    let t = area.TILE
+    cond {
+      w < 1.0e-6 && u < t - 1.0e-6 => u,
+      u > t - 1.0e-6 && w < t - 1.0e-6 => t + w,
+      w > t - 1.0e-6 && u > 1.0e-6 => 3.0 * t - u,
+      _ => 4.0 * t - w,
+    }
+  }
+  let ring = border.sorted_by(walked)
+  let first = positions.size() / 3
+  for s in ring {
+    positions.extend([
+      positions[3 * s],
+      positions[3 * s + 1] - ground.SKIRT_M,
+      positions[3 * s + 2],
+    ])
+    normals.extend([normals[3 * s], normals[3 * s + 1], normals[3 * s + 2]])
+    uvs.extend([uvs[2 * s], uvs[2 * s + 1]])
+  }
+  for t in 0..ring.size() {
+    let n = (t + 1) % ring.size()
+    indices.extend([first + t, first + n, ring[n], first + t, ring[n], ring[t]])
+  }
+  let vertices = positions.size() / 3
+  throw "tile {k} at stride {stride}: {vertices} vertices, a mesh's indices are u16" if vertices >
+    65536
+  {
+    stride,
+    positions: String.pack('f32', positions),
+    normals: String.pack('f32', normals),
+    uvs: String.pack('f32', uvs),
+    indices: String.pack('u16', indices),
+    vertices,
+    index_count: indices.size(),
+    walls: {
+      vertices: walls.positions.size() / 3,
+      positions: String.pack('f32', walls.positions),
+      normals: String.pack('f32', walls.normals),
+    },
+    cut,
+  }
+}
+
+# The cut cells of the finest mesh as cut_cells.bin records: the cell, its
+# points in metres from the tile's corner, their heights and its triangles.
+fn cut_records(cut) {
+  cut.iter().map(fn ((key, cell)) {
+    let n = cell.xy.size() / 2
+    String.pack('u16', [key, n, cell.tris.size() / 3]) +
+      String.pack('f32', cell.xy.map(|v| v / DM)) +
+      String.pack('f32', cell.z) +
+      String.pack('u16', cell.tris)
+  }).collect()
+}
+
+let t0 = Time.monotonic()
+let out = tiled.tile_dir("{common.DATA}/terrain", 'bin')
+let cells = tiled.empty()
+mut raw = 0
+mut zipped = 0
+mut cut_cells = 0
+for k in area.TILES {
+  let meshes = STRIDES.map(|s| mesh(k, s))
+  let bytes = String.pack('u32', [meshes.size()]) +
+    meshes
+      .map(|m| String.pack(
+        'u32',
+        [m.stride, m.vertices, m.index_count, m.walls.vertices],
+      ))
+      .join('') +
+    meshes
+      .map(|m| m.positions +
+        m.normals +
+        m.uvs +
+        m.indices +
+        m.walls.positions +
+        m.walls.normals)
+      .join('')
+  let z = Compress.gzip(bytes)
+  FS.write("{out}/{k:04}.bin", z)
+  raw += bytes.size()
+  zipped += z.size()
+  cells[k] = cut_records(meshes[0].cut)
+  cut_cells += cells[k].size()
+}
+let packed = tiled.pack(cells)
+FS.write("{common.DATA}/cut_cells.bin", packed)
+# what the cut cells rise, as world/terrain.cul reads them, for its `rise`
+let (
+  rise,
+  wall,
+) = cut_mod.rises(area.TILES.flat_map(|k| data.cut_cells(packed, k)))
+notes.write(
+  'terrain_mesh',
+  {
+    source: 'heights.bin, surfaces.bin and benches.bin',
+    strides: STRIDES,
+    shore_tol_m: SHORE_TOL_M,
+    skirt_m: ground.SKIRT_M,
+    raw_bytes: raw,
+    gzip_bytes: zipped,
+    cut_cells,
+    cut_rise: rise,
+    cut_wall_m: wall,
+    cut_bytes: FS.stat("{common.DATA}/cut_cells.bin").size,
+  },
+)
+println("{area.TILES.size()} tiles, {raw} bytes, {zipped} gzipped, {cut_cells} cut cells, {Time.monotonic() - t0:.1f} s")

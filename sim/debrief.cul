@@ -1,0 +1,877 @@
+# The debrief of a landing: what went well and what to fix,
+# picked by fixed rules from what the flight left behind, with no wording in it.
+#
+#   report = landing(judge, ac, gust_spread_kt:)    after the landing or the flight's end
+#
+# What the airborne part of the flight leaves (`Approach`) is kept by the
+# Judge, which sees every step; the touchdowns are the Judge's own.
+#
+# A fix, and each effect it is told with, says where in the flight it
+# happened: `at`, {from, to}, the ticks of the step it was read on (one
+# step: `from` == `to`) or of the first and the last step of a stretch (the
+# climb of a balloon, the wheels up in a bounce). The debrief's figure marks
+# them there (render/landing_plot.cul).
+#
+# A finding is {id, ...numbers}: the numbers are whole units (kt, ft, fpm,
+# m) for the text to print. The sentences are the language tables in
+# ui/i18n/ (rules, not an LLM), keyed by the ids in
+# CATALOG; tests/flights/test_debrief.cul checks that the table has every
+# id and every number its sentences use.
+#
+# Causes and effects are told as one story: a finding that has a cause
+# among the others (the approach too fast, then the long landing) is not a
+# finding of its own but an `effect` of that cause, and the pair counts as
+# one. The fixes come most important first, three at most.
+#
+# What the bot flew (Coffee Break) is not judged: a point
+# or a fix read on a stretch the bot flew any of is left out, and what
+# happened then is only named (`coffee`).
+#
+# The numbers are the skilled pilot's landing as the bot is held to, so the
+# bot's normal landing has nothing to fix (tests/flights/test_landing.cul).
+# With gusts expected (`gust_spread_kt`, sim/wind.cul's) they are the
+# turbulent-air landing's, as the bot flies it: the speeds and the nose
+# wheel's line are sim/landing_target.cul's, which the bot and
+# tests/lib/landing.cul's grade read too.
+
+import fdm from './fdm.cul'
+import units from './units.cul'
+import snapshot from './snapshot.cul'
+import landing_target from './landing_target.cul'
+
+let FT = units.FT
+let KT = units.KT
+let FPM = units.FPM
+
+# How far off its approach speed the aircraft may cross 50 ft: the stable
+# approach criteria allow 10 kt over
+let FAST_KT = 10.0
+# The flare is read from where the sink rate fell to half of what it was at
+# 100 ft, as the time the aircraft had left at the sink it had then (the
+# height over that sink: the flare's time constant, so a steeper path or a
+# faster approach does not read as an early flare). The bot's skilled
+# landings do so 1.2 to 1.5 s out, though it begins the round out 10 to 20
+# ft up as the Airplane Flying Handbook has it. More than FLARE_HIGH_S is
+# early; none, or under FLARE_LOW_S, is late.
+let FLARE_HIGH_S = 2.2
+let FLARE_LOW_S = 0.6
+# Sink at the touchdown: gentle up to this, hard above the other
+let GENTLE_FPM = 150.0
+let HARD_FPM = 300.0
+# Where the mains touch against the aim (m)
+let LONG_M = 200.0
+let SHORT_M = 150.0
+let ON_AIM_M = 100.0
+# Along the runway at the touchdown: at most this much crab (degrees) and
+# drift (m/s), and this far from the centreline (m)
+let CRAB_DEG = 3.0
+let DRIFT_MPS = 1.0
+let CENTRE_M = 10.0
+# Climbing this fast (m/s) after the flare began is a balloon
+let BALLOON_MPS = 0.5
+# With gusts expected a balloon is climbing so near the ground (ft: the top
+# of the handbook's round out height, 10 to 20 ft) instead
+let ROUND_OUT_M = 20.0 * FT
+# Bouncing this high (m)
+let BOUNCE_M = 0.1
+# A wing this close to the stall near the ground
+let STALL_NEAR = 0.15
+# The 500 ft gate of a stable approach: the speed within this over the
+# approach speed (kt: the crossing of 50 ft has its own, FAST_KT), and the
+# sink rate (fpm)
+let GATE_FAST_KT = 15.0
+let GATE_SINK_FPM = 1000.0
+
+# Every finding the debrief can give: kind, how important a fix is, the
+# numbers its sentences may use, and for a cause the effects it takes in.
+let CATALOG = {
+  # --- good
+  stable_approach: {kind: 'good', fields: ['ias_kt', 'sink_fpm']},
+  gentle_touchdown: {kind: 'good', fields: ['sink_fpm']},
+  on_aim: {kind: 'good', fields: ['off_ft']},
+  mains_first: {kind: 'good', fields: []},
+  aligned: {kind: 'good', fields: []},
+  on_centreline: {kind: 'good', fields: ['cross_ft']},
+  landed: {kind: 'good', fields: ['runway']},
+  off_field: {kind: 'good', fields: []},
+  off_field_paved: {kind: 'good', fields: []},
+  off_field_water: {kind: 'good', fields: []},
+  flew_approach: {kind: 'good', fields: []},
+  went_around: {kind: 'good', fields: ['height_ft']},
+  went_around_runway: {kind: 'good', fields: []},
+  # --- fix
+  crashed: {kind: 'fix', priority: 100, fields: []},
+  left_area: {kind: 'fix', priority: 100, fields: []},
+  go_around_power_late: {kind: 'fix', priority: 64, fields: ['late_s']},
+  go_around_stall: {kind: 'fix', priority: 63, fields: []},
+  go_around_slow: {kind: 'fix', priority: 58, fields: ['ias_kt', 'target_kt']},
+  go_around_flaps_early: {kind: 'fix', priority: 57, fields: []},
+  go_around_gear_early: {kind: 'fix', priority: 57, fields: []},
+  go_around_flaps_all: {kind: 'fix', priority: 52, fields: []},
+  hit_obstacle: {kind: 'fix', priority: 100, fields: []},
+  hit_building: {kind: 'fix', priority: 100, fields: []},
+  hit_bridge: {kind: 'fix', priority: 100, fields: []},
+  in_water: {kind: 'fix', priority: 100, fields: []},
+  gear_down_on_water: {kind: 'fix', priority: 100, fields: []},
+  gear_up_on_land: {kind: 'fix', priority: 100, fields: []},
+  off_runway: {kind: 'fix', priority: 90, fields: []},
+  hard_touchdown: {kind: 'fix', priority: 80, fields: ['sink_fpm']},
+  bounce: {kind: 'fix', priority: 75, fields: ['height_ft']},
+  nose_first: {kind: 'fix', priority: 70, fields: ['pitch_deg']},
+  scrape: {kind: 'fix', priority: 65, fields: ['part']},
+  stall_near_ground: {kind: 'fix', priority: 62, fields: []},
+  drift: {kind: 'fix', priority: 60, fields: ['crab_deg', 'drift_kt']},
+  final_fast: {
+    kind: 'fix',
+    priority: 55,
+    fields: ['ias_kt', 'over_kt', 'height_ft'],
+    # flown onto the runway fast, the wing needs little angle of attack and
+    # the nose wheel touches with the mains (the Airplane Flying Handbook's
+    # wheelbarrowing)
+    effects: ['fast_touchdown', 'long', 'bounce', 'nose_first', 'scrape'],
+  },
+  flare_late: {
+    kind: 'fix',
+    priority: 53,
+    fields: ['flare_ft'],
+    effects: [
+      'hard_touchdown',
+      'bounce',
+      'nose_first',
+      'scrape',
+      'fast_touchdown',
+      'balloon',
+    ],
+  },
+  flare_high: {
+    kind: 'fix',
+    priority: 50,
+    fields: ['flare_ft'],
+    effects: [
+      'balloon',
+      'hard_touchdown',
+      'bounce',
+      'nose_first',
+      'long',
+      'scrape',
+    ],
+  },
+  off_centreline: {kind: 'fix', priority: 45, fields: ['cross_ft']},
+  fast_touchdown: {kind: 'fix', priority: 42, fields: ['td_kt']},
+  long: {kind: 'fix', priority: 40, fields: ['along_ft']},
+  short: {kind: 'fix', priority: 35, fields: ['along_ft']},
+  balloon: {kind: 'fix', priority: 30, fields: ['climb_fpm']},
+  unstable_approach: {kind: 'fix', priority: 25, fields: ['sink_fpm']},
+}
+
+# A go-around is a valley in the altitude: a
+# climb of GA_CLIMB_M above the lowest altitude since the highest, that
+# lowest point on the ground or within GA_ARMED_M over it. It closes the
+# attempt, and the go-around began at that lowest point. The altitude, not
+# the height: over a valley before a lake on a ridge the height over the
+# ground grows on the way down. A new highest begins the way down again,
+# so a climb that goes on (a takeoff, a climb out of a cruise that low
+# ground came up under, the go-around's own climb) is never one, nor is a
+# balloon or a bounce, which rise a few feet; a valley higher over the
+# ground (a cruise's dip) is let go.
+let GA_ARMED_M = 500.0 * FT
+let GA_CLIMB_M = 100.0 * FT
+# The go-around as the ACS has it (PA.IV.N; power, attitude, configuration,
+# the Airplane Flying Handbook's order): the throttle at FULL within
+# POWER_S of the lowest point; the climb, read from GA_SPEED_FROM_M above
+# that point, no slower than SLOW_KT under the go-around's climb speed, and
+# setting off no stall warning from that point on (one sounding there
+# already is the approach's); the flaps, while not yet climbing faster than
+# CLIMBING_MPS, touched only after full power and then only the first stage
+# (the C172S POH's balked landing), and a stage at a time (no two stages
+# within STAGES_S); the gear raised only once climbing. What was done in the POWER_S
+# before the lowest point counts as the go-around's too.
+let FULL = 0.95
+let POWER_S = 2.0
+let GA_SPEED_FROM_M = 50.0 * FT
+let SLOW_KT = 5.0
+let CLIMBING_MPS = 0.3
+let STAGES_S = 2.0
+
+# What the airborne part of a landing attempt leaves: what it was at 500 and
+# 100 ft going down, at 50 ft, and when the flare began (the sink rate fell
+# to half of what it was at 100 ft), each with the tick it was read on, the
+# stretches a balloon and a bounce took, and, when the attempt ended in a
+# go-around, how that was flown (`ga`). Everything is a number or nil; a
+# flight that began below a height has no reading there. Above 500 ft only
+# the heights, the highest and lowest altitudes and the controls' last state
+# are kept, so the cruise costs the step next to nothing.
+#
+# A climb since the lowest point (a balloon's, a bounce's), and the stall
+# then, are held apart (the `p_` fields) until the aircraft comes back down
+# below that point or onto the ground, which tells it was one; a go-around
+# leaves it untold, as its climb was the go-around's. `settled()` is the
+# attempt as it stands, what is held apart told as what it is so far.
+class Approach {
+  new() {
+    @start_tick = nil  # the first step this attempt saw
+    @prev_agl = nil
+    @gate_500 = nil  # {ias, sink (m/s), tick} going down through 500 ft
+    @ias_50 = nil    # m/s at 50 ft
+    @tick_50 = nil
+    @sink_100 = nil  # m/s at 100 ft
+    @flare_ft = nil  # height the sink rate fell to half
+    @flare_s = nil   # and the seconds it had left at the sink of 100 ft
+    @flare_tick = nil
+    @max_climb = 0.0      # m/s, after the flare began
+    @max_climb_low = 0.0  # m/s, in the round out's height, flare or not
+    # the first and last ticks each of those climbs was a balloon's
+    # (BALLOON_MPS)
+    @climb_from = nil
+    @climb_to = nil
+    @climb_low_from = nil
+    @climb_low_to = nil
+    @max_stall = 0.0   # in the air below 100 ft, but in a go-around
+    @stall_tick = nil  # where it was highest
+    @bounce_m = 0.0    # the highest a wheel was after the first touchdown
+    # the first and last ticks a wheel was a bounce's height (BOUNCE_M) up
+    @bounce_from = nil
+    @bounce_to = nil
+    @touched = false
+    self.forget_held()  # the same since the lowest point, held apart
+    # the go-around: the highest altitude, the lowest since (m above sea
+    # level), and what the controls did on the way up from it
+    @top_alt = nil
+    @low_alt = nil
+    @low_agl = 0.0
+    @low_tick = nil
+    @low_on = false    # that point on the ground (a touch and go)
+    @full_since = nil  # the tick the throttle went full and stayed so
+    @ga_min_ias = nil  # m/s, from GA_SPEED_FROM_M above the lowest point
+    @ga_min_tick = nil
+    @ga_stall_tick = nil  # a stall warning set off since the lowest point
+    @ga_warn_off = false  # the warning silent there since
+    # the last tick a flap stage went up while not climbing, before full
+    # power or past the first after it (C172S POH, balked landing: the
+    # flaps to 20 degrees at once with full power, the rest once climbing),
+    # and the stages taken up while not climbing since full power
+    @flaps_up_tick = nil
+    @early_stages = 0
+    @gear_prev = nil
+    @gear_up_tick = nil  # the same for the gear
+    @stage_prev = nil
+    @stage_tick = nil   # the last stage taken up
+    @stages_tick = nil  # the last time two went up within STAGES_S
+    # how the go-around that closed the attempt was flown, nil while open:
+    # {low_tick, low_ft (nil from the ground), end_tick, power_s (s from the lowest point to full
+    # power, nil when it never came, 0 with the controls not known), min_ias
+    # and min_tick (the slowest of the climb, m/s), stall_tick, and the
+    # ticks of the flaps and the gear raised before climbing and of two
+    # stages at once, each nil when not}
+    @ga = nil
+  }
+
+  save() {
+    snapshot.save_fields(self)
+  }
+
+  restore(v) {
+    snapshot.restore_fields(self, v)
+  }
+
+  # going down through `ft` between the last step and this (a flight that
+  # starts below it never does)
+  crossed(o, ft) {
+    @prev_agl != nil && @prev_agl > ft * FT && o.agl <= ft * FT
+  }
+
+  get went_around() {
+    @ga != nil
+  }
+
+  # The climb held apart was a balloon's or a bounce's: told with the rest
+  keep_held() {
+    @max_climb = Math.max(@max_climb, @p_climb)
+    if @p_climb_from != nil {
+      @climb_from = @climb_from ?? @p_climb_from
+      @climb_to = @p_climb_to
+    }
+    @max_climb_low = Math.max(@max_climb_low, @p_climb_low)
+    if @p_climb_low_from != nil {
+      @climb_low_from = @climb_low_from ?? @p_climb_low_from
+      @climb_low_to = @p_climb_low_to
+    }
+    @bounce_m = Math.max(@bounce_m, @p_bounce)
+    if @p_bounce_from != nil {
+      @bounce_from = @bounce_from ?? @p_bounce_from
+      @bounce_to = @p_bounce_to
+    }
+    if @p_stall > @max_stall {
+      @max_stall = @p_stall
+      @stall_tick = @p_stall_tick
+    }
+    self.forget_held()
+  }
+
+  # The climb held apart was the go-around's: none of it is told
+  forget_held() {
+    @p_climb = 0.0
+    @p_climb_from = nil
+    @p_climb_to = nil
+    @p_climb_low = 0.0
+    @p_climb_low_from = nil
+    @p_climb_low_to = nil
+    @p_bounce = 0.0
+    @p_bounce_from = nil
+    @p_bounce_to = nil
+    @p_stall = 0.0
+    @p_stall_tick = nil
+  }
+
+  # The attempt as it stands, what is held apart told as what it is so far
+  # (a flight that ended in it, not in a go-around)
+  settled() {
+    let a = Approach().restore(self.save())
+    a.keep_held() unless a.went_around
+    a
+  }
+
+  # One step: its Obs `o` and the Controls `c` it was flown with (nil when
+  # they are not known: the go-around's throttle and flap stages then go
+  # unread)
+  step(o, c) {
+    return if @ga != nil
+    @start_tick = @start_tick ?? o.tick
+    let on = fdm.supported(o)
+    if o.touchdown {
+      @touched = true
+    }
+    self.go_around(o, c, on)
+    return if @ga != nil
+    if @touched {
+      if !on {
+        @p_bounce = Math.max(@p_bounce, o.wheel_h)
+        if o.wheel_h > BOUNCE_M {
+          @p_bounce_from = @p_bounce_from ?? o.tick
+          @p_bounce_to = o.tick
+        }
+      }
+    } else if !on && o.agl <= 520.0 * FT {
+      if self.crossed(o, 500.0) {
+        @gate_500 = {ias: o.ias, sink: -o.vs, tick: o.tick}
+      }
+      @sink_100 = -o.vs if self.crossed(o, 100.0)
+      if self.crossed(o, 50.0) {
+        @ias_50 = o.ias
+        @tick_50 = o.tick
+      }
+      if @sink_100 != nil {
+        if o.stall > @p_stall {
+          @p_stall = o.stall
+          @p_stall_tick = o.tick
+        }
+        if o.agl <= ROUND_OUT_M {
+          @p_climb_low = Math.max(@p_climb_low, o.vs)
+          if o.vs > BALLOON_MPS {
+            @p_climb_low_from = @p_climb_low_from ?? o.tick
+            @p_climb_low_to = o.tick
+          }
+        }
+        if @flare_ft == nil {
+          if -o.vs < 0.5 * @sink_100 {
+            @flare_ft = o.agl / FT
+            @flare_s = o.agl / @sink_100
+            @flare_tick = o.tick
+          }
+        } else {
+          @p_climb = Math.max(@p_climb, o.vs)
+          if o.vs > BALLOON_MPS {
+            @p_climb_from = @p_climb_from ?? o.tick
+            @p_climb_to = o.tick
+          }
+        }
+      }
+    }
+    @prev_agl = o.agl
+  }
+
+  # The lowest point is here: the climb held apart before it was a
+  # balloon's or a bounce's, and the go-around's readings begin again
+  lowest(o, on) {
+    self.keep_held()
+    @low_alt = o.alt
+    @low_agl = o.agl
+    @low_on = on
+    @low_tick = o.tick
+    @ga_min_ias = nil
+    @ga_min_tick = nil
+    @ga_stall_tick = nil
+    @ga_warn_off = !fdm.stall_warning(o)
+  }
+
+  # The go-around's part of a step: the highest and lowest points (below which
+  # the climb held apart was a balloon's or a bounce's), what the controls
+  # did, and the climb that closes the attempt
+  go_around(o, c, on) {
+    # the controls, whatever the height
+    let climbing = o.vs > CLIMBING_MPS
+    if c != nil {
+      if c.throttle < FULL {
+        @full_since = nil
+      } else if @full_since == nil {
+        @full_since = o.tick
+        @early_stages = 0
+      }
+      if @stage_prev != nil && c.flaps < @stage_prev {
+        let fast = @stage_prev - c.flaps >= 2 ||
+          @stage_tick != nil && o.tick - @stage_tick < fdm.ticks(STAGES_S)
+        @stages_tick = o.tick if fast
+        @stage_tick = o.tick
+        # before climbing: before full power, or a stage past the first
+        if !climbing {
+          @early_stages += @stage_prev - c.flaps
+          @flaps_up_tick = o.tick if @full_since == nil || @early_stages >= 2
+        }
+      }
+      @stage_prev = c.flaps
+    }
+    @gear_up_tick = o.tick if @gear_prev != nil &&
+      o.gear < @gear_prev - 0.001 &&
+      !climbing
+    @gear_prev = o.gear
+    # a new lowest point, or a new highest (the way down begins again from
+    # it): what climbed since the last was no go-around's
+    if @top_alt == nil || o.alt > @top_alt || o.alt < @low_alt || on {
+      @top_alt = Math.max(@top_alt ?? o.alt, o.alt)
+      self.lowest(o, on)
+      return
+    }
+    if o.alt >= @low_alt + GA_SPEED_FROM_M &&
+        (@ga_min_ias == nil || o.ias < @ga_min_ias) {
+      @ga_min_ias = o.ias
+      @ga_min_tick = o.tick
+    }
+    if fdm.stall_warning(o) {
+      @ga_stall_tick = @ga_stall_tick ?? o.tick if @ga_warn_off
+    } else {
+      @ga_warn_off = true
+    }
+    return if o.alt < @low_alt + GA_CLIMB_M
+    # a valley high over the ground, a cruise's dip: the way down begins
+    # again from here
+    if !@low_on && @low_agl > GA_ARMED_M {
+      @top_alt = o.alt
+      self.lowest(o, on)
+      return
+    }
+    # gone around, from the lowest point: what is held apart was the
+    # go-around's climb, and is never told (`settled` leaves it)
+    let since = |tick| tick != nil && tick >= @low_tick - fdm.ticks(POWER_S)
+      ? tick
+      : nil
+    @ga = {
+      low_tick: @low_tick,
+      low_ft: @low_on ? nil : @low_agl / FT,
+      end_tick: o.tick,
+      power_s: cond {
+        c == nil => 0.0,
+        @full_since == nil => nil,
+        _ => Math.max(0, @full_since - @low_tick) * fdm.DT,
+      },
+      min_ias: @ga_min_ias,
+      min_tick: @ga_min_tick,
+      stall_tick: @ga_stall_tick,
+      flaps_tick: since(@flaps_up_tick),
+      gear_tick: since(@gear_up_tick),
+      stages_tick: since(@stages_tick),
+    }
+  }
+}
+
+# Where a finding happened: the ticks of its first and last step
+fn at(from, to = from) {
+  {from, to}
+}
+
+# A finding `id`, with only the numbers its id has (CATALOG's `fields`)
+fn finding(id, **numbers) {
+  for k in numbers.keys() {
+    throw "debrief: {id} has no number {k}" if !CATALOG[id].fields.contains(k)
+  }
+  {id: id, ...numbers}
+}
+
+fn round(x) {
+  to_long(Math.round(x))
+}
+
+# Whether the wheels came more than BOUNCE_M off the runway after the
+# first touchdown, from what the approach kept
+fn bounced(approach) {
+  approach.bounce_m > BOUNCE_M
+}
+
+# Whether the bot flew any step from tick `from` to `to` (sim/judge.cul)
+fn bot_flew(judge, from, to) {
+  judge.bot_from != nil && to >= judge.bot_from ||
+    judge.bot_spans.any(|s| from <= s.to && to >= s.from)
+}
+
+# What happened while the bot flew, by id (ui/i18n/'s `coffee`)
+fn coffee_of(judge) {
+  let flew = |tick| bot_flew(judge, tick, tick)
+  mut out = []
+  out.push('go_around') if judge.attempts.any(|b| bot_flew(
+    judge,
+    b.ga.low_tick,
+    b.ga.end_tick,
+  ))
+  out.push('touchdown') if judge.touchdowns.any(|t| flew(t.tick))
+  out.push('crash') if judge.result?.kind == 'crashed' &&
+    flew(judge.result.tick)
+  out
+}
+
+# The findings of how the flight ended: {good: [...], fix: [...],
+# touchdown, coffee}, the fixes most important first and at most three, the
+# touchdown the landing was judged by (nil with none) and what happened
+# while the bot flew. `judge` has seen the
+# whole flight; `ac` is the aircraft's table, `gust_spread_kt` the gusts
+# expected (kt over the mean wind).
+#
+# Each attempt at a landing is read alike: the
+# last (the one the flight ended in) as a landing, what went well and what
+# to fix; each one before it ended in a go-around, which is a good point,
+# and what led to it is told as that attempt's (`attempt`, 1 the first),
+# with how the go-around was flown. The fixes of every attempt are counted
+# and ordered together.
+fn landing(judge, ac, *, gust_spread_kt = 0.0) {
+  let target = landing_target.landing_target(ac, gust_spread_kt)
+  # an attempt's touchdown: the first from its start to its end
+  let first_td = |from, to| judge.touchdowns.find(|t| within(t.tick, from, to))
+  # read where the hands flew all of it
+  let hands = |place| !bot_flew(judge, place.from, place.to)
+  let judged = |fixes| fixes.iter().filter(|(_, f)| hands(f.at)).to_object()
+  let a = judge.approach.settled()
+  let td = first_td(a.start_tick, nil)
+  let (last_good, found) = read(a, td, ended(judge, a.start_tick, nil), target)
+  mut stories = tell(judged(found))
+  for k, b in judge.attempts.enumerate() {
+    let (
+      _,
+      before,
+    ) = read(
+      b,
+      first_td(b.start_tick, b.ga.low_tick),
+      ended(judge, b.start_tick, b.ga.end_tick),
+      target,
+    )
+    stories += tell(judged({
+      ...before,
+      ...flown(b.ga, target),
+    })).map(|f| {...f, attempt: k + 1})
+  }
+  # the first go-around the hands flew, from the air or from the ground (a
+  # touch and go)
+  let ga = judge
+    .attempts
+    .map(|b| b.ga)
+    .find(|g| hands(at(g.low_tick, g.end_tick)))
+  let kept = last_good.filter(|(place, _)| hands(place)).map(|(_, f)| f)
+  mut good = cond {
+    ga == nil => kept,
+    ga.low_ft == nil => [finding('went_around_runway')] + kept,
+    _ => [finding('went_around', height_ft: round(ga.low_ft))] + kept,
+  }
+  # a good point always where the bot flew nothing, but for an end that is
+  # a fault (a crash, out of the area), which praises only what went well
+  #
+  let bot = judge.bot_from != nil || !judge.bot_spans.empty()
+  let fault = (judge.result?.cause ?? '') != ''
+  good.push(finding('flew_approach')) if good.empty() && !bot && !fault
+  stories.sort_by(|f| (-CATALOG[f.id].priority, f.get('attempt', 0), f.id))
+  # of a flight the hands never flew, nothing but what the bot did
+  let fix = bot && !judge.hands_flew ? [] : stories.slice(0, 3)
+  good = [] if bot && !judge.hands_flew
+  {good, fix, touchdown: td, coffee: coffee_of(judge)}
+}
+
+# `tick` from `from` to `to`, either nil for no bound
+fn within(tick, from, to) {
+  (from == nil || tick >= from) && (to == nil || tick <= to)
+}
+
+# How the attempt from tick `from` to `to` (nil: the last, on to the
+# flight's end) ended, as `read` takes it, from the Judge's record of the
+# whole flight by the ticks: the verdict, the roll's runway and its farthest
+# off the centreline the last attempt's (the Judge begins those again on a
+# go-around), the scrapes begun in it, and the runway rolled off in it. A
+# part scraped in two attempts is told in the first only, a runway left in
+# two in the later only (the Judge keeps the first scrape, the last leaving).
+fn ended(judge, from, to) {
+  let last = to == nil
+  let left = judge.left_tick != nil && within(judge.left_tick, from, to)
+  {
+    verdict: last ? judge.result : nil,
+    runway: cond {
+      !last => left ? 'left' : 'never',
+      judge.runway == 'left' && !left => 'never',
+      _ => judge.runway,
+    },
+    left_tick: left ? judge.left_tick : nil,
+    scrapes: judge
+      .scrapes
+      .iter()
+      .filter(|(_, k)| within(k.tick, from, to))
+      .to_object(),
+    max_cross: last ? judge.max_cross : 0.0,
+    max_cross_tick: last ? judge.max_cross_tick : nil,
+  }
+}
+
+# The fixes of how a go-around (`ga`, Approach's) was flown, as the ACS has
+# it (PA.IV.N): the power, the climb's speed, the flaps and the gear; by
+# id, as `read` has them
+fn flown(ga, target) {
+  mut found = {}
+  let fix = |id, place, **numbers| found[id] = {
+    ...finding(id, **numbers),
+    at: place,
+  }
+  # never full power: as late as the climb that closed the attempt
+  let late = ga.power_s ?? (ga.end_tick - ga.low_tick) * fdm.DT
+  if late > POWER_S {
+    fix(
+      'go_around_power_late',
+      at(ga.low_tick, ga.end_tick),
+      late_s: round(late),
+    )
+  }
+  if ga.stall_tick != nil {
+    fix('go_around_stall', at(ga.stall_tick))
+  } else if ga.min_ias != nil &&
+      ga.min_ias / KT < target.approach_kt - SLOW_KT {
+    fix(
+      'go_around_slow',
+      at(ga.min_tick),
+      ias_kt: round(ga.min_ias / KT),
+      target_kt: round(target.approach_kt),
+    )
+  }
+  if ga.flaps_tick != nil {
+    fix('go_around_flaps_early', at(ga.flaps_tick))
+  } else if ga.stages_tick != nil {
+    fix('go_around_flaps_all', at(ga.stages_tick))
+  }
+  if ga.gear_tick != nil {
+    fix('go_around_gear_early', at(ga.gear_tick))
+  }
+  found
+}
+
+# One attempt's findings: (good, found), `good` as (where it was read,
+# finding) and `found` the fixes by id. `a` is
+# its Approach, `td` its touchdown (or nil), `end` how it ended (the
+# verdict, the roll's runway, the scrapes and the farthest off the
+# centreline, as the Judge keeps them), `target` the aircraft's landing
+# (sim/landing_target.cul).
+fn read(a, td, end, target) {
+  let verdict = end.verdict
+  let approach_kt = target.approach_kt
+  let gusty = target.gusty
+
+  mut good = []
+  mut found = {}
+  # a good point, and where it was read
+  let praise = |place, id, **numbers| good.push((place, finding(id, **numbers)))
+  # a fix, and where it happened (`at`)
+  let fix = |id, place, **numbers| found[id] = {
+    ...finding(id, **numbers),
+    at: place,
+  }
+
+  # how it ended: a crash told by what it hit, or a
+  # flight out of the area, by the judge's cause, and that alone; else a
+  # roll off a runway since the last touchdown, wherever it stopped
+  if (verdict?.cause ?? '') != '' {
+    fix(verdict.cause, at(verdict.tick))
+  } else if end.runway == 'left' {
+    fix('off_runway', at(end.left_tick))
+  }
+  if !end.scrapes.empty() {
+    let part = end.scrapes.keys()[0]
+    fix('scrape', at(end.scrapes[part].tick), part:)
+  }
+
+  # approach: the 500 ft gate (stable, or too fast, or sinking too fast), and
+  # the speed at 50 ft where the gate's was fine or not read (the flight
+  # began lower)
+  let g = a.gate_500
+  let gate_kt = g == nil ? 0.0 : g.ias / KT
+  let (fast_kt, fast_ft, fast_tick) = cond {
+    g != nil && gate_kt > approach_kt + GATE_FAST_KT => (gate_kt, 500, g.tick),
+    a.ias_50 != nil &&
+      a.ias_50 / KT > approach_kt + FAST_KT => (a.ias_50 / KT, 50, a.tick_50),
+    _ => (nil, 0, nil),
+  }
+  if g != nil {
+    if g.sink * FPM > GATE_SINK_FPM {
+      fix('unstable_approach', at(g.tick), sink_fpm: round(g.sink * FPM))
+    } else if fast_kt == nil {
+      praise(
+        at(g.tick),
+        'stable_approach',
+        ias_kt: round(gate_kt),
+        sink_fpm: round(g.sink * FPM),
+      )
+    }
+  }
+  if fast_kt != nil {
+    fix(
+      'final_fast',
+      at(fast_tick),
+      ias_kt: round(fast_kt),
+      over_kt: round(fast_kt - approach_kt),
+      height_ft: fast_ft,
+    )
+  }
+  # the flare, when it is told by where the sink fell to half: in a landing
+  # held off to the stall. One flown onto the runway with no float (the
+  # handbook's turbulent air landing, or an aircraft whose table lands it
+  # so, the jet: `flare` in pilots/bot.cul) does not halve its sink until
+  # the last feet, and with gusts a gust's lift or lull above them moves
+  # where it first does, so neither says when the round out began (nor, in
+  # gusts, where the climb after it is): what it comes to is told below, the
+  # balloon, the hard touchdown, the bounce, the long landing.
+  if target.holds_off && a.flare_s != nil && a.flare_s > FLARE_HIGH_S {
+    fix('flare_high', at(a.flare_tick), flare_ft: round(a.flare_ft))
+  } else if target.holds_off &&
+      td != nil &&
+      a.sink_100 != nil &&
+      (a.flare_s == nil || a.flare_s < FLARE_LOW_S) {
+    # where the sink halved, or, when it never did, the touchdown
+    fix(
+      'flare_late',
+      at(a.flare_tick ?? td.tick),
+      flare_ft: a.flare_ft == nil ? 0 : round(a.flare_ft),
+    )
+  }
+  let (
+    climb,
+    climb_at,
+  ) = gusty
+    ? (a.max_climb_low, at(a.climb_low_from, a.climb_low_to))
+    : (a.max_climb, at(a.climb_from, a.climb_to))
+  if climb > BALLOON_MPS {
+    fix('balloon', climb_at, climb_fpm: round(climb * FPM))
+  }
+  fix('stall_near_ground', at(a.stall_tick)) if a.max_stall > STALL_NEAR
+
+  # the touchdown
+  if td != nil {
+    let on = at(td.tick)
+    let sink = td.sink * FPM
+    let kt = td.ias / KT
+    if sink > HARD_FPM {
+      fix('hard_touchdown', on, sink_fpm: round(sink))
+    } else if sink <= GENTLE_FPM {
+      praise(on, 'gentle_touchdown', sink_fpm: round(sink))
+    }
+    if kt > target.fast_kt {
+      fix('fast_touchdown', on, td_kt: round(kt))
+    }
+    # which wheels touched first; on the hull afloat no wheel did
+    if !td.water {
+      if landing_target.mains_first(target, td.nose_h) {
+        praise(on, 'mains_first')
+      } else {
+        fix('nose_first', on, pitch_deg: round(td.pitch))
+      }
+    }
+    # where it came down needs a runway to measure from: against its aim
+    # point, where its approach path meets it
+    if td.runway != '' {
+      let off = td.along - td.aim
+      if off > LONG_M {
+        # the float: from where the flare began to the touchdown
+        fix(
+          'long',
+          at(a.flare_tick ?? td.tick, td.tick),
+          along_ft: round(td.along / FT),
+        )
+      } else if off < -SHORT_M {
+        fix('short', on, along_ft: round(td.along / FT))
+      } else if Math.abs(off) <= ON_AIM_M {
+        praise(on, 'on_aim', off_ft: round(Math.abs(off) / FT))
+      }
+      if Math.abs(td.crab) > CRAB_DEG || Math.abs(td.drift) > DRIFT_MPS {
+        fix(
+          'drift',
+          on,
+          crab_deg: round(Math.abs(td.crab)),
+          drift_kt: round(Math.abs(td.drift) / KT),
+        )
+      } else {
+        praise(on, 'aligned')
+      }
+      # at the touchdown, or where the roll after it was farthest off
+      let rolled = end.max_cross > Math.abs(td.cross)
+      let cross = rolled ? end.max_cross : Math.abs(td.cross)
+      if cross > CENTRE_M {
+        fix(
+          'off_centreline',
+          rolled ? at(end.max_cross_tick) : on,
+          cross_ft: round(cross / FT),
+        )
+      } else {
+        praise(
+          at(td.tick, verdict?.tick ?? end.max_cross_tick ?? td.tick),
+          'on_centreline',
+          cross_ft: round(cross / FT),
+        )
+      }
+    }
+  }
+  if bounced(a) {
+    fix(
+      'bounce',
+      at(a.bounce_from, a.bounce_to),
+      height_ft: round(a.bounce_m / FT),
+    )
+  }
+  # the stop is read over the roll from the touchdown
+  let stop = at(td?.tick ?? verdict?.tick, verdict?.tick)
+  if verdict?.kind == 'landed' {
+    praise(stop, 'landed', runway: verdict.runway)
+  } else if verdict?.kind == 'off_field' && end.runway == 'never' {
+    # never on a runway from the touchdown to the stop: a landing off the
+    # field, told by the ground it stopped on
+    praise(stop, match verdict.ground {
+      'paved' => 'off_field_paved',
+      'water' => 'off_field_water',
+      _ => 'off_field',
+    })
+  }
+  (good, found)
+}
+
+# The fixes of one attempt as stories, most important first: each cause
+# takes in the effects found with it.
+fn tell(found) {
+  let ids = found.keys()
+  ids.sort_by(|id| (-CATALOG[id].priority, id))
+  mut taken = {}
+  mut out = []
+  for id in ids {
+    let effects = CATALOG[id].get('effects', [])
+    continue if effects.empty() || taken.has(id)
+    let mine = effects.filter(|e| found.has(e) && !taken.has(e))
+    for e in mine {
+      taken[e] = true
+    }
+    out.push({...found[id], effects: mine.map(|e| found[e])})
+  }
+  for id in ids {
+    continue if taken.has(id) || !CATALOG[id].get('effects', []).empty()
+    out.push({...found[id], effects: []})
+  }
+  out.sort_by(|f| (-CATALOG[f.id].priority, f.id))
+  out
+}
+
+export {CATALOG, HARD_FPM, BOUNCE_M, bounced, CENTRE_M, CRAB_DEG, DRIFT_MPS, STALL_NEAR, Approach, landing}

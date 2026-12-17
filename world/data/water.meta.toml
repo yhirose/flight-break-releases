@@ -1,0 +1,14 @@
+source = "US Census Bureau TIGER/Line Area Hydrography and Linear Hydrography"
+url = "https://www2.census.gov/geo/tiger/TIGER2025/"
+tiger_year = 2025
+counties = ["36005", "36047", "36061", "36081", "36085", "09190", "34003", "34013", "34017", "34023", "34025", "34027", "34031", "34037", "34039", "36027", "36059", "36071", "36079", "36087", "36105", "36111", "36119"]
+polygons = 7855
+records = 6944
+rings = 7344
+vertices = 259958
+streams = 7924
+stream_pieces = 11623
+sea_tiles = 27
+islands_source = "USGS GNIS domestic names (feature class Island) and the land NLCD has round them"
+islands = ["Hoffman Island", "Hog Island", "Swinburne Island", "Pollepel Island"]
+area = "f42bee69a16d"

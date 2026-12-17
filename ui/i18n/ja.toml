@@ -1,0 +1,703 @@
+# The game's text, Japanese: the same keys as en.toml (see its head for what
+# each part is).
+
+[language]
+name = "日本語"
+join = ""
+list = "、"
+pair = "："
+plural = "other"
+menus = "ibm-plex-sans-jp/IBMPlexSansJP-Bold.ttf"
+flight = {font = "fusion-pixel/fusion-pixel-10px-proportional-ja.ttf", dots = 10}
+
+[good.stable_approach]
+text = ["500ftで進入が安定していました（{ias_kt}kt、毎分{sink_fpm}ftで降下）。"]
+
+[good.gentle_touchdown]
+text = ["柔らかく接地しました（毎分{sink_fpm}ftで降下）。"]
+
+[good.on_aim]
+text = ["目標点から{off_ft}ft以内に接地しました。"]
+
+[good.mains_first]
+text = ["機首を上げたまま、主輪から接地しました。"]
+
+[good.aligned]
+text = ["接地のとき、機首は滑走路にまっすぐ向き、横滑りもありませんでした。"]
+
+[good.on_centreline]
+text = ["中心線から{cross_ft}ft以内に収まりました。"]
+
+[good.landed]
+text = ["{runway}の滑走路の上で止まりました。"]
+
+[good.off_field]
+text = ["空港の外の開けた土地に降り、機体は無事に止まりました。"]
+
+[good.off_field_paved]
+text = ["滑走路でない舗装面に降り、機体は無事に止まりました。"]
+
+[good.off_field_water]
+text = ["着水し、艇体で浮いて止まりました。機体は無事です。"]
+
+[good.flew_approach]
+text = ["進入を最後まで飛びました。"]
+
+[good.went_around]
+text = [
+  "{height_ft}ftから着陸を無理に続けず、ゴーアラウンドしました。良い判断です。",
+  "{height_ft}ftからのゴーアラウンドは正しい判断でした。",
+]
+
+[good.went_around_runway]
+text = [
+  "着陸を無理に続けず、滑走路からゴーアラウンドしました。良い判断です。",
+  "滑走路から再び離陸したのは正しい判断でした。",
+]
+
+[fix.go_around_power_late]
+text = ["ゴーアラウンドで、出力が全開になったのは始めてから{late_s}秒後でした。"]
+try = ["まず出力です。ゴーアラウンドを決めたらすぐスロットルを全開にし、次に姿勢、そのあとフラップ。"]
+
+[fix.go_around_stall]
+text = ["ゴーアラウンドの上昇がとても遅く、失速の警告が鳴りました。"]
+try = ["機首を上昇の姿勢まで下げ、速度がついてから上昇します。"]
+
+[fix.go_around_slow]
+text = ["ゴーアラウンドの上昇が{ias_kt}ktで、上昇の速度の{target_kt}ktより遅くなりました。"]
+try = ["出力は全開のまま、{target_kt}ktで上昇する姿勢を保ちます。それより機首を上げません。"]
+
+[fix.go_around_flaps_early]
+text = ["上昇に移る前に、フラップが出力の全開より先に、または2段以上上がりました。"]
+try = ["まず出力を全開に、次にフラップを1段。残りは上昇に移ってから上げます。"]
+
+[fix.go_around_gear_early]
+text = ["上昇に移る前にギアが上がりました。"]
+try = ["上昇しているのを計器で確かめてからギアを上げます。"]
+
+[fix.go_around_flaps_all]
+text = ["ゴーアラウンドで、フラップを一度に何段も上げました。"]
+try = ["フラップは1段ずつ、間で速度がつくのを待って上げます。"]
+
+[fix.crashed]
+text = ["機体が大破しました。"]
+try = ["進入をもっとゆっくり飛び、接地の前に降下率を減らします。"]
+
+[fix.hit_obstacle]
+text = ["機体が林か家に突っ込み、大破しました。"]
+try = ["止まれる長さの開けた土地を選び、その手前の端に、安全な範囲でできるだけ遅く接地して、すぐにブレーキをかけます。"]
+
+[fix.hit_building]
+text = ["機体が建物にぶつかり、大破しました。"]
+try = ["周りの屋根より上を飛び、前方の同じ高さに建物があれば早めに向きを変えます。"]
+
+[fix.hit_bridge]
+text = ["機体が橋にぶつかり、大破しました。"]
+try = ["橋の塔、ケーブル、橋桁に近づかないようにします。早めに十分上まで上昇するか、向きを変えます。"]
+
+[fix.in_water]
+text = ["車輪が水面に触れ、機体が大破しました。"]
+try = ["滑走路か開けた土地に降ります。水面には降りません。"]
+
+[fix.gear_down_on_water]
+text = ["ギアを下ろしたまま着水し、車輪が水をとらえて機体が前につんのめりました。"]
+try = ["水面に降りる前にギアを上げ、最終進入で上がっているのを確かめます。"]
+
+[fix.gear_up_on_land]
+text = ["ギアを上げたまま陸に降り、胴体着陸になりました。"]
+try = ["滑走路や陸に降りる前にギアを下ろし、最終進入で下りているのを確かめます。"]
+
+[fix.left_area]
+text = ["飛べる範囲を出て、端のもやの向こうまで飛んでしまいました。"]
+try = ["もやが濃くなってHUDが知らせたら、すぐに引き返します。"]
+
+[fix.off_runway]
+text = ["滑走路の外へ出てしまいました。"]
+try = ["接地のあとも機首を中心線に合わせ、ラダーで向きを保ちます。"]
+
+[fix.hard_touchdown]
+text = ["強く接地しました。毎分{sink_fpm}ftの降下でした。"]
+try = ["フレアを少し早めに始め、降下率を減らし続けます。"]
+
+[fix.bounce]
+text = ["機体が{height_ft}ft跳ね上がりました。"]
+try = ["接地のあとも操縦桿を引く力を緩めず、機首を落とさないようにします。"]
+
+[fix.nose_first]
+text = ["前輪が主輪と同時に接地しました（機首{pitch_deg}度）。"]
+try = ["フレアで機首を上げ、主輪から接地させます。"]
+
+[fix.scrape]
+text = ["{part}が地面を擦りました。"]
+try = ["接地のとき、翼を水平に保ち、機首を上げすぎないようにします。"]
+
+[fix.stall_near_ground]
+text = ["滑走路の上の低い高さで、失速しかけました。"]
+try = ["速度を保ち、ぐいと引くのではなく、そっと機首を上げます。"]
+
+[fix.drift]
+text = ["横に滑りながら接地しました。機首が{crab_deg}度ずれ、滑走路を横切る向きに{drift_kt}ktで動いていました。"]
+try = ["フレアしながらラダーで機首を滑走路の向きに合わせ、風上の翼を下げたまま保ちます。"]
+
+[fix.final_fast]
+text = ["{height_ft}ftで{over_kt}kt速すぎました（{ias_kt}kt）。"]
+try = ["最終進入でスロットルを早めに絞り、進入の速度を保ちます。"]
+
+[fix.flare_late]
+text = ["フレアを始めたのが遅く、{flare_ft}ftになってからでした。"]
+try = ["約15ftで機首を上げ始め、滑走路に着く前に降下率を減らします。"]
+
+[fix.flare_high]
+text = ["フレアを始めたのが早く、まだ{flare_ft}ftありました。"]
+try = ["約15ftまで待ってから、少しずつ機首を上げます。"]
+
+[fix.off_centreline]
+text = ["中心線から{cross_ft}ftずれていました。"]
+try = ["最終進入で中心線に合わせ、早めに直します。"]
+
+[fix.fast_touchdown]
+text = ["{td_kt}ktの速すぎる速度で接地しました。"]
+try = ["フレアでスロットルを絞り、速度を落とします。"]
+
+[fix.long]
+text = ["滑走路に{along_ft}ft入ってから接地しました。"]
+try = ["進入の速度を保ち、目標点の近くで接地します。"]
+
+[fix.short]
+text = ["目標点の手前、滑走路の端から{along_ft}ftで接地しました。"]
+try = ["出力を使って、目標点までの降下の線を保ちます。"]
+
+[fix.balloon]
+text = ["フレアのあと、毎分{climb_fpm}ftで浮き上がりました。"]
+try = ["機首はそっと上げ、降下が止まったら上げるのをやめます。"]
+
+[fix.unstable_approach]
+text = ["500ftで毎分{sink_fpm}ftの降下で、安定した進入ではありませんでした。"]
+try = ["500ftまでに進入の速度と3度の一定の降下にそろえ、できなければゴーアラウンドします。"]
+
+[effect.fast_touchdown]
+text = ["{td_kt}ktの速すぎる速度で接地しました。"]
+
+[effect.long]
+text = ["浮いたまま進み、滑走路に{along_ft}ft入ってから接地しました。"]
+
+[effect.bounce]
+text = ["{height_ft}ft跳ねました。"]
+
+[effect.scrape]
+text = ["{part}が地面を擦りました。"]
+
+[effect.hard_touchdown]
+text = ["毎分{sink_fpm}ftで強く接地しました。"]
+
+[effect.nose_first]
+text = ["前輪が主輪と同時に接地しました（機首{pitch_deg}度）。"]
+
+[effect.balloon]
+text = ["毎分{climb_fpm}ftで浮き上がりました。"]
+
+[tier.latte]
+name = "ラテ"
+line = "まろやかでやさしい。トリム、揺れ、失速は機体が見てくれます。"
+
+[tier.blend]
+name = "ブレンド"
+line = "いつもの一杯。トリムを合わせたら、あとは手で飛ばします。"
+
+[tier.espresso]
+name = "エスプレッソ"
+line = "濃くて強い。本物そのまま、手助けなし。"
+
+[tier.custom]
+name = "カスタム"
+line = "あなた好みの配合。"
+
+[assist]
+on = "入"
+off = "切"
+coordinate = "ラダーの自動調整"
+auto_trim = "自動トリム"
+phugoid = "フゴイドの抑制"
+stall_guard = "失速の防止"
+readout = "高さの読み上げ"
+turbulence = "乱気流"
+turbulence_calm = "穏やかに"
+turbulence_as_is = "そのまま"
+
+[wind]
+calm = "無風"
+
+[end]
+landed = "{runway}に着陸"
+other_airport = "{runway}に着陸（予定と別の空港）"
+off_field = "空港の外に着陸"
+crashed = "墜落"
+left_area = "飛べる範囲の外へ"
+flight = "{aircraft}、風{wind}"
+
+[coffee]
+go_around = "ゴーアラウンドは、コーヒーブレイクの間でした。"
+touchdown = "接地は、コーヒーブレイクの間でした。"
+crash = "墜落は、コーヒーブレイクの間でした。"
+
+[debrief]
+good = "良かったこと"
+fix = "直すこと"
+attempt_1 = "1回目の進入："
+attempt_n = "{n}回目の進入："
+again = "もう一度飛ぶ"
+replay = "着陸を見る"
+settings = "設定を変える"
+title = "タイトルへ"
+
+[replay]
+plan = "上から、左右±{span}"
+side = "横から、{span}まで"
+pause = "止める"
+play = "再生"
+back = "振り返りへ"
+
+[menu]
+hint = "{move}で選ぶ、{ok}で決める"
+step = "{move}で選ぶ、{step}で変える、{ok}で決める"
+settings = "{move}で選ぶ、{step}で変える、{ok}で決める、{back}で戻る"
+replay = "{move}で選ぶ、{step}で動かす、{ok}で決める、{back}で戻る"
+map = "{cross}かスティックで動かす、{ok}でここから始める、{back}で戻る"
+map_search = "{cross}かスティックで動かす、{ok}でここから始める、{search}で探す、{back}で戻る"
+search = "地名、住所、または緯度,経度を入力。上下で選ぶ、Enterで移る、Escで閉じる"
+keys = "{help}か{back}で飛行に戻る"
+keys_tabs = "{step}で切り替え、{help}か{back}で飛行に戻る"
+keys_back = "{back}で飛行に戻る"
+keys_tabs_back = "{step}で切り替え、{back}で飛行に戻る"
+
+[menu.names.gamepad]
+up = "十字キー"
+down = "十字キー"
+left = "十字キー"
+right = "十字キー"
+
+[menu.names.keyboard]
+escape = "Esc"
+up = "矢印"
+down = "矢印"
+left = "矢印"
+right = "矢印"
+
+[title]
+name = "Flight Break"
+quick = "すぐ飛ぶ"
+settings = "飛行の設定"
+quit = "終了"
+
+[settings]
+title = "飛行の設定"
+map_title = "始める場所"
+fly = "飛ぶ"
+back = "戻る"
+
+[settings.rows]
+aircraft = "機体"
+airport = "空港"
+runway = "滑走路"
+start = "開始位置"
+place = "場所"
+altitude = "高度"
+heading = "進路"
+wind = "風"
+wind_from = "風向"
+wind_kt = "風速"
+gust_kt = "突風"
+aloft = "上空の乱気流"
+clouds = "雲"
+time = "時刻"
+look = "フィルム調"
+tier = "アシスト"
+stats = "FPSとメモリ"
+detail = "景色の細かさ"
+screen = "画面"
+
+[settings.airport]
+none = "なし"
+
+[settings.runway]
+in_use = "使用中（風で決める）"
+
+[settings.start]
+runway = "滑走路の上"
+final = "最終進入の途中"
+landing = "最終進入の終盤、フラップ全開"
+air = "上空"
+
+[settings.place]
+battery = "バッテリーからハドソン川へ"
+verrazzano = "ヴェラザノ橋"
+gwb = "ジョージ・ワシントン橋"
+central_park = "セントラル・パーク"
+jamaica_bay = "ジャマイカ湾"
+tappan_zee = "タッパン・ジー橋"
+bear_mountain = "ベア・マウンテン橋"
+map = "地図で選んだ場所"
+
+[settings.wind]
+auto = "おまかせ"
+light = "弱い"
+strong = "強い"
+set = "手で指定"
+
+[settings.aloft]
+none = "なし"
+light = "弱"
+moderate = "中"
+severe = "強"
+
+[settings.clouds]
+auto = "おまかせ"
+clear = "快晴"
+few = "わた雲が少し"
+scattered = "わた雲"
+cirrus = "すじ雲"
+altocumulus = "ひつじ雲"
+
+[settings.time]
+day = "昼間"
+evening = "夕方"
+twilight = "薄暮"
+night = "夜間"
+random = "ランダム"
+
+[settings.stats]
+off = "切"
+on = "入"
+
+[settings.detail]
+low = "低"
+medium = "中"
+high = "高"
+
+[settings.screen]
+standard = "標準（960 x 540）"
+fine = "高精細（1920 x 1080）"
+
+[settings.look]
+none = "なし"
+sepia = "セピア"
+vintage = "ヴィンテージ"
+
+[loading]
+air = "{start}、{alt}ft、進路{heading}"
+latlon = "{lat}, {lon}"
+flight = "{aircraft}、{time}、風{wind}"
+wait = "読み込み中…"
+
+[pause]
+title = "ポーズ"
+resume = "続ける"
+restart = "やり直す"
+settings = "設定"
+quit = "タイトルへ"
+assists = "アシスト"
+approach_guide = "進入の案内"
+
+[feel]
+elevator = "エレベーター"
+aileron = "エルロン"
+rudder = "ラダー"
+trim = "トリム"
+throttle = "スロットル"
+tap = "{what}のキー、1回押す：{v}"
+move = "{what}のキー、押し続け：毎秒{v}"
+most = "{what}のキー、最大：{v}"
+back = "{what}を離したときの戻り：毎秒{v}"
+readout_s = "速度と高度の遅れ：{v}秒"
+ball_s = "横滑り計の遅れ：{v}秒"
+axis = "{device} {axis}：{field}"
+
+[notice]
+screenshot = "{file}を保存しました\n{dir}"
+screenshot_failed = "スクリーンショットを保存できません\n{dir}"
+mouse = "マウスで操縦中\nクリックで離す"
+ap_stall = "オートパイロット切：失速の警告"
+ap_touchdown = "オートパイロット切：接地"
+ap_stick = "オートパイロット切：操縦桿の操作"
+ap_trim = "オートパイロット切：トリムの操作"
+ap_cut = "オートパイロット切"
+ap_autothrottle = "オートスロットル切：スロットルの操作"
+ap_ground = "オートパイロットは空中でだけ入ります"
+ap_no_destination = "NAV：目的地がありません"
+ap_apr_no_destination = "APR：目的地がありません"
+ap_apr_no_ils = "APR：目的地の滑走路にILSがありません"
+
+[warn]
+turn_back = "引き返せ"
+
+[keys]
+title = "キー"
+others = "Shiftとほかのキー："
+others_device = "絵に無いもの："
+
+[keys.tabs]
+keyboard = "キーボード"
+gamepad = "ゲームパッド"
+joystick = "ジョイスティック"
+
+[keys.pad]
+lt = "LT"
+rt = "RT"
+lb = "LB"
+rb = "RB"
+lx = "左S 左右"
+ly = "左S 上下"
+l3 = "L3"
+rx = "右S 左右"
+ry = "右S 上下"
+r3 = "R3"
+up = "上"
+down = "下"
+left = "左"
+right = "右"
+a = "A"
+b = "B"
+x = "X"
+y = "Y"
+select = "Back"
+guide = "Guide"
+start = "Start"
+
+[keys.joy]
+button = "ボタン{n}"
+axis = "軸{n}"
+hat = "ハット{dir}"
+
+[keys.caps]
+escape = "Esc"
+
+[keys.chords]
+"shift+/" = "?"
+
+[keys.names]
+pitch = "ピッチ"
+roll = "ロール"
+rudder = "ラダー"
+throttle = "スロットル"
+throttle_rate = "出力"
+trim_rate = "トリム"
+roll_trim_rate = "エルロントリム"
+pitch_down = "機首下げ"
+pitch_up = "機首上げ"
+roll_left = "左ロール"
+roll_right = "右ロール"
+trim_down = "トリム下"
+trim_up = "トリム上"
+roll_trim_left = "トリム左"
+roll_trim_right = "トリム右"
+rudder_left = "ラダー左"
+rudder_right = "ラダー右"
+rudder_left_keep = "ラダー左保持"
+rudder_right_keep = "ラダー右保持"
+throttle_up = "出力増"
+throttle_down = "出力減"
+throttle_full = "全開"
+throttle_idle = "アイドル"
+brake = "ブレーキ"
+parking = "パーキングブレーキ"
+flaps_up = "フラップ上"
+flaps_down = "フラップ下"
+gear = "ギア"
+ap_off = "AP切"
+hdg = "HDG"
+alt = "ALT"
+vs = "VS"
+flc = "FLC"
+speed = "速度"
+nav = "NAV"
+apr = "APR"
+coffee = "コーヒーブレイク"
+set_minus = "設定 -"
+set_plus = "設定 +"
+set_minus_10 = "設定 -10"
+set_plus_10 = "設定 +10"
+camera_left = "左を見る"
+camera_right = "右を見る"
+camera_reset = "前を見る"
+view = "視点"
+zoom_out = "縮小"
+zoom_in = "拡大"
+help = "キー"
+map = "地図"
+map_up = "地図を北か機首の向きに"
+approach_guide = "案内"
+tune = "操作感"
+rewind = "やり直す"
+time_slower = "時間を遅く"
+time_faster = "時間を速く"
+pause = "ポーズ"
+screenshot = "写真"
+
+[aircraft]
+trainer = "練習機"
+jet = "小型ジェット"
+amphibian = "水陸両用機"
+
+[part]
+nose = "機首"
+tail = "尾部"
+"left main" = "左の主脚"
+"right main" = "右の主脚"
+"left wingtip" = "左の翼端"
+"right wingtip" = "右の翼端"
+"belly front" = "胴体の前側"
+"belly rear" = "胴体の後ろ側"
+"left sponson" = "左のスポンソン"
+"right sponson" = "右のスポンソン"
+bow = "船首"
+step = "ステップ"
+stern = "船尾"
+prop = "プロペラ"
+
+[device]
+keyboard = "キーボード"
+mouse = "マウス"
+gamepad = "ゲームパッド"
+joystick = "ジョイスティック"
+
+[assign]
+title = "操作の割り当て"
+none = "なし"
+fixed = "{inputs}（固定）"
+shared_mark = "!"
+reset_all = "{device}の操作をすべて既定に戻す"
+reset_title = "既定に戻す"
+change = "変更：新しい入力を押す"
+clear = "割り当てを外す"
+reset = "既定に戻す"
+back = "戻る"
+reverse = "反転：{v}"
+half = "片側の軸：{v}"
+on = "入"
+off = "切"
+dead_zone = "デッドゾーン：{v}"
+curve = "カーブ：{v}"
+scale = "最大：{v}"
+max_rate = "最大の速さ：{v}"
+at_once = "即時"
+per_s = "毎秒{v}"
+listen_keyboard = "{action}のキーを押す（Shift、Ctrl、Alt、Cmdと一緒でもよい）"
+listen_gamepad = "{action}のボタンを押すか、スティックかトリガーを動かす"
+listen_joystick = "{action}のボタンかハットを押すか、軸を動かす"
+shared = "{action}は{others}と同じ入力です"
+found = "{device}：{input} -> {actions}"
+found_none = "{device}：{input}（割り当てなし）"
+new_joystick = "{name}は初めてです：設定で操作を割り当ててください"
+hint_rows = "{move}で選ぶ、{ok}で変える、{back}で戻る"
+hint_tabs = "{move}で選ぶ、{step}でほかの装置、{ok}で変える、{back}で戻る"
+hint_row = "{move}で選ぶ、{step}で変える、{ok}で決める、{back}で戻る"
+hint_listen = "{pause}で取り消す"
+joy_button = "ボタン{n}"
+joy_axis = "軸{n}"
+joy_hat = "ハット{dir}"
+
+[assign.names]
+menu_up = "メニュー上"
+menu_down = "メニュー下"
+menu_left = "メニュー左"
+menu_right = "メニュー右"
+menu_ok = "メニュー決定"
+menu_back = "メニュー戻る"
+menu_search = "メニュー検索"
+menu_fullscreen = "メニュー全画面"
+
+[assign.axis]
+detail = "{name}（{parts}）"
+reversed = "反転"
+half = "片側"
+whole = "両側"
+dead_zone = "デッドゾーン {v}"
+curve = "カーブ {v}"
+scale = "最大 {v}"
+max_rate = "最大 毎秒{v}"
+
+[assign.mouse]
+wheel = "ホイール"
+
+[assign.pad]
+a = "A"
+b = "B"
+x = "X"
+y = "Y"
+up = "十字キー上"
+down = "十字キー下"
+left = "十字キー左"
+right = "十字キー右"
+lb = "LB"
+rb = "RB"
+lt = "LT"
+rt = "RT"
+select = "Back"
+guide = "Guide"
+start = "Start"
+l3 = "L3"
+r3 = "R3"
+lx = "左スティックX"
+ly = "左スティックY"
+rx = "右スティックX"
+ry = "右スティックY"
+
+[assign.hat]
+up = "上"
+right = "右"
+down = "下"
+left = "左"
+
+[callout.start]
+text = ["どうぞ！", "操縦をお渡しします。", "あとはお任せ。楽しんで！"]
+
+[callout.liftoff]
+text = ["上昇よし！", "飛びました！", "離陸！"]
+
+[callout.height_50]
+text = ["フィフティ。"]
+
+[callout.height_30]
+text = ["サーティ。"]
+
+[callout.height_10]
+text = ["テン。"]
+
+[callout.go_around]
+text = ["いい判断！", "いい判断です。", "それが正解です。"]
+
+[callout.crash]
+text = ["もう一度やってみましょう。", "気にせず、もう一回。", "大丈夫、もう一度行きましょう。"]
+
+[callout.stopped.stable_approach]
+text = ["安定してました！", "最終進入、ぶれなし！"]
+
+[callout.stopped.gentle_touchdown]
+text = ["ふんわり！", "バターみたいに滑らか！", "見事な接地！"]
+
+[callout.stopped.on_aim]
+text = ["狙いどおり！", "ぴったり！"]
+
+[callout.stopped.mains_first]
+text = ["いいフレア！", "主輪から。きれい！"]
+
+[callout.stopped.aligned]
+text = ["まっすぐ入りました！", "矢のようにまっすぐ！"]
+
+[callout.stopped.on_centreline]
+text = ["中心線どんぴしゃ！", "ど真ん中！"]
+
+[callout.stopped.landed]
+text = ["おかえりなさい！", "ナイスランディング！"]
+
+[callout.stopped.off_field]
+text = ["見事な不時着！", "いい場所に降りました！"]
+
+[callout.stopped.off_field_paved]
+text = ["無事に降りました！", "うまく切り抜けました！"]
+
+[callout.stopped.off_field_water]
+text = ["見事な着水！", "水面でも滑らか！"]
+
+[callout.stopped.flew_approach]
+text = ["いい進入でした！", "よく飛びました！"]

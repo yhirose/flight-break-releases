@@ -1,0 +1,111 @@
+# The lit windows afar on a tile's real outlines (render/window_lights.cul),
+# made on a thread of their own: the tile's buildings read (world/data.cul),
+# the walls with dots of those shown (window_dots.outline_walls), and their
+# dots at each level's share (window_dots.walls_dots), sent back as bytes.
+# Reading a tile is most of the work (Midtown's has thousands of buildings,
+# most of them too low for dots), and none of it is the frame's: the frame
+# only takes the dots and draws them.
+#
+#   let w = Worker(skip, keeps)   # the thread, made when first asked
+#   w.send(k)               # tile k's dots; at most DEPTH not yet taken
+#   w.take()                # nil, or an answer {k, levels}
+#   w.wait()                # an answer, waited for
+#   w.close()
+#
+#   Here(buildings, skip, keeps)  # the same, made at once as sent (the tests)
+#
+# An answer's `levels` are by `keeps` (the shares of the levels the caller
+# draws), each the dots window_dots.walls_dots makes at that share, [x, y, z,
+# light, ...], packed as f64: the same numbers, in the same order, as made on
+# the frame's thread.
+
+import data from '../world/data.cul'
+import city from './city.cul'
+import ds from './dot_squares.cul'
+import listed from './listed.cul'
+import wd from './window_dots.cul'
+import pool from './pool.cul'
+
+# requests sent and not yet taken, at most: a square of dots
+# (render/dot_squares.cul) is made a tile at a time, and waits for the one it
+# is at
+let DEPTH = 1
+# the buildings read at once
+let READ = 256
+# the bytes of a dot: x, y, z, its light and its wall's facing, f64 each
+let DOT_BYTES = 8 * ds.DOT
+
+# Tile k's dots at each share of `keeps`, of `buildings` (world/data.cul's
+# load_buildings) those `skip` holds (the landmarks') left out
+fn make(buildings, k, skip, keeps) {
+  let r = listed.reader(buildings.reader(k))
+  let walls = []
+  while r.left > 0 {
+    walls.extend(wd.outline_walls(city.shown(r.read(READ), skip)))
+  }
+  {k, levels: keeps.map(|keep| String.pack('f64', wd.walls_dots(walls, keep)))}
+}
+
+# What a thread of the dots does (render/pool.cul): reads the buildings
+# once (`load` a function it calls: world/data.cul's load_buildings; a
+# test's own), and makes a tile's dots for each k asked
+fn start(load, skip, keeps) {
+  || {
+    let buildings = load()
+    |k| make(buildings, k, skip, keeps)
+  }
+}
+
+let NAME = "the windows' worker"
+
+# The dots made on one thread
+fn Worker(skip, keeps, *, load = data.load_buildings) {
+  pool.Pool(NAME, start(load, skip, keeps), depth: DEPTH, about: |k| "tile {k}")
+}
+
+# Worker's answers made at once, as each is sent, on this thread (the tests)
+fn Here(buildings, skip, keeps) {
+  pool.Here(
+    NAME,
+    start(|| buildings, skip, keeps),
+    depth: DEPTH,
+    about: |k| "tile {k}",
+  )
+}
+
+# A tile's dots at one level (an answer's), handed out `n` at a time as
+# (bytes, the first dot, how many)
+class Dots {
+  new(@bytes) {
+    @at = 0
+    @size = @bytes.size() / DOT_BYTES
+  }
+
+  get left() {
+    @size - @at
+  }
+
+  read(n) {
+    let count = Math.min(n, self.left)
+    let out = (@bytes, @at, count)
+    @at += count
+    out
+  }
+}
+
+# The dots of what Dots.read handed out: [x, y, z, light, nx, ny, ...],
+# `light` an index of lamps.look().window_lights, as window_dots.walls_dots made them
+fn unpack((bytes, at, count)) {
+  let pts = String.unpack(
+    'f64',
+    bytes,
+    at: at * DOT_BYTES,
+    count: ds.DOT * count,
+  )
+  for i in 0..count {
+    pts[ds.DOT * i + 3] = to_long(pts[ds.DOT * i + 3])
+  }
+  pts
+}
+
+export {Worker, Here, Dots, unpack, make, DEPTH}

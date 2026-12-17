@@ -1,0 +1,39 @@
+source = "landcover.bin (USGS NLCD 2021) and water_strips.bin (US Census Bureau TIGER/Line hydrography), as tools/land.toml has it; the airports from US Census Bureau TIGER/Line Area Landmarks; their grass and taxiways from OpenStreetMap (ODbL); the parks from parks.bin (NYC Parks Properties)"
+osm_grass_areas = 775
+osm_taxiways = 562
+tiger_year = 2025
+tiger_states = ["09", "34", "36"]
+airports = ["John F Kennedy International", "Laguardia", "Newark Liberty International Airport (Ewr)", "Newark Liberty International Airport (Ewr)", "Stewart International", "Teterboro Arprt"]
+rofas = ["4N1 06 (A/B-I small aircraft)", "4N1 24 (A/B-I small aircraft)", "EWR 11 (C/D-III and up)", "EWR 22L (C/D-III and up)", "EWR 22R (C/D-III and up)", "EWR 29 (C/D-III and up)", "EWR 4L (C/D-III and up)", "EWR 4R (C/D-III and up)", "JFK 04L (C/D-III and up)", "JFK 04R (C/D-III and up)", "JFK 13L (C/D-III and up)", "JFK 13R (C/D-III and up)", "JFK 22L (C/D-III and up)", "JFK 22R (C/D-III and up)", "JFK 31L (C/D-III and up)", "JFK 31R (C/D-III and up)", "LGA 04 (C/D-III and up)", "LGA 13 (C/D-III and up)", "LGA 22 (C/D-III and up)", "LGA 31 (C/D-III and up)", "N89 04 (A/B-II small aircraft)", "N89 22 (A/B-II small aircraft)", "SWF 09 (C/D-III and up)", "SWF 16 (C/D-III and up)", "SWF 27 (C/D-III and up)", "SWF 34 (C/D-III and up)", "TEB 1 (C/D-III and up)", "TEB 19 (C/D-III and up)", "TEB 24 (C/D-III and up)", "TEB 6 (C/D-III and up)"]
+water_on_land_cells = 39905
+shore_cells = 32319
+floor_cells = 522
+floor_pieces = 147
+marsh_cells = 7064
+marsh_pieces = 76
+rofa_cells_mown = 10868
+airport_cells_mown = 6722
+airport_cells_mown_in_grass = 1978
+airport_cells_mown_by_taxiways = 4252
+park_polygons = 4646
+park_cells = 66651
+park_cells_over_mown = 113
+cells = 129411
+area = "f42bee69a16d"
+
+[osm]
+
+[osm.connecticut]
+url = "https://download.geofabrik.de/north-america/us/connecticut-latest.osm.pbf"
+fetched = "2026-12-02"
+version = "Wed, 02 Dec 2026 00:29:41 GMT"
+
+[osm.new-jersey]
+url = "https://download.geofabrik.de/north-america/us/new-jersey-latest.osm.pbf"
+fetched = "2026-12-02"
+version = "Wed, 02 Dec 2026 00:36:58 GMT"
+
+[osm.new-york]
+url = "https://download.geofabrik.de/north-america/us/new-york-latest.osm.pbf"
+fetched = "2026-12-02"
+version = "Wed, 02 Dec 2026 00:27:49 GMT"

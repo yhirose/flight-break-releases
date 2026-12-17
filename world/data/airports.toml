@@ -1,0 +1,28 @@
+
+[[airport]]
+airport = "4N1"
+beacon = "WG"
+
+[[airport]]
+airport = "EWR"
+beacon = "WG"
+
+[[airport]]
+airport = "JFK"
+beacon = "WG"
+
+[[airport]]
+airport = "LGA"
+beacon = "WG"
+
+[[airport]]
+airport = "N89"
+beacon = "WG"
+
+[[airport]]
+airport = "SWF"
+beacon = "WG"
+
+[[airport]]
+airport = "TEB"
+beacon = "WG"

@@ -1,0 +1,63 @@
+# The places a flight can start in the air from at a press:
+# marked on the start's map, each with the height and
+# the heading it starts at, the player's to change. By hand, from the places'
+# published coordinates (WGS 84, rounded to about 10 m); the heights are
+# feet above sea level, the headings degrees from true north (the plane's
+# grid north is true north to under a degree over the area,
+# tests/render/test_map.cul), level flight at the aircraft's cruise speed.
+
+[[place]]
+id = "battery"
+lat = 40.7010
+lon = -74.0230
+alt_ft = 1000
+heading = 20
+# up the Hudson River corridor, under its 1,300 ft ceiling
+
+[[place]]
+id = "verrazzano"
+lat = 40.6066
+lon = -74.0447
+alt_ft = 1500
+heading = 10
+# over the bridge, the Upper Bay and Manhattan ahead
+
+[[place]]
+id = "gwb"
+lat = 40.8517
+lon = -73.9527
+alt_ft = 1000
+heading = 200
+# down the Hudson from the George Washington Bridge, the skyline ahead
+
+[[place]]
+id = "central_park"
+lat = 40.7829
+lon = -73.9654
+alt_ft = 2000
+heading = 210
+# down the length of Manhattan, along its street grid
+
+[[place]]
+id = "jamaica_bay"
+lat = 40.6150
+lon = -73.8350
+alt_ft = 1500
+heading = 290
+# west over the bay, JFK on the left, Manhattan far ahead
+
+[[place]]
+id = "tappan_zee"
+lat = 41.0700
+lon = -73.8820
+alt_ft = 1500
+heading = 190
+# south down the Hudson from the Tappan Zee, the Palisades on the right
+
+[[place]]
+id = "bear_mountain"
+lat = 41.3196
+lon = -73.9866
+alt_ft = 1500
+heading = 10
+# up the Hudson Highlands' gorge to West Point

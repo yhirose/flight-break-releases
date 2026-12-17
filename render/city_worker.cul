@@ -1,0 +1,399 @@
+# The work of render/city.cul's Jobs on threads of its own: a
+# patch's buildings are made far from the frame, which only sends the request
+# and takes the meshes, as the packed bytes Mesh.load reads, when they are made.
+# A patch is made on one thread, and several patches on several (the machine's
+# profile says how many: render/profile.cul's BUILDING_THREADS), begun in the
+# order asked and taken as they are made.
+#
+# A request is {id, parts: [{k, tier, cx, cy}], cx, cy}: the tiles of the patch
+# (`k` the tile, `tier` the set of meshes, made as render/city.cul's layers)
+# and the patch's centre. Its answer is {id, meshes, top}: render/city.cul's
+# Jobs.take() and top.
+#
+#   let w = Worker(skip, light, tint, threads: 3)
+#   w.send({id: 1, parts: [...], cx:, cy:})     # at most w.depth not yet taken
+#   w.take()                                    # nil, or an answer; each frame
+#   w.close()
+#
+# The worker reads the buildings itself, a tile at a time as a request asks
+# for them (world/data.cul's Tiled: the files are 115 MB, and no thread holds
+# them whole): what must be made at once (the start, a warp) is asked of it
+# too and waited for. It cannot be stopped in the middle of
+# a request: one the caller no longer wants is taken and let go.
+#
+# A tier of boxes is drawn from the boxes made ahead (render/boxes.cul), when
+# world/data/ holds a set made for the thread's light and landmarks: the same
+# meshes, without reading the tile's buildings again, which is nearly all of
+# a box's work. A hole is first covered with boxes, so the city is covered
+# within seconds of a start.
+#
+# `Requests` is the caller's side: what is asked and not yet answered, and the
+# answer being handed to the screen, kept across frames for the patches of
+# render/patches.cul. It knows no screen: the caller gives it how to load an
+# answer a piece at a time and how to let go of what is loaded
+# (render/buildings.cul); the tests give it a worker that answers at once.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import city from './city.cul'
+import pool from './pool.cul'
+
+# Requests sent and not yet taken on one thread, at most: one being made, one
+# waiting, so the thread is not idle between two frames. With more threads,
+# one each being made and one waiting (Worker.depth): a request cannot be
+# taken back, and what waits is what missing() wanted when it was sent.
+let DEPTH = 2
+
+# One request made: what the thread answers and what a caller without a thread
+# (the tests) compares it with. A tier of boxes is drawn from the boxes made
+# ahead (`ahead`, render/boxes.cul's, for this light, tint and skip) when
+# there are any, the same meshes without reading the tile's buildings; else,
+# and every other tier, from the buildings.
+fn make(bytes, light, tint, skip, req, ahead = nil) {
+  let part = fn (p) {
+    let made = city.layers(p.tier)
+    made.map(|(
+      tier,
+      plain,
+    )| {
+      tier,
+      plain,
+      source: ahead?.source(p.k, tier) ??
+        bytes.reader(p.k, blocks: city.TIERS[tier].has('blocks')),
+      cx: p.cx,
+      cy: p.cy,
+    })
+  }
+  let parts = req.parts.flat_map(part)
+  let jobs = city.Jobs(parts, req.cx, req.cy, area.TILE, light, tint, skip:)
+  jobs.run(Math.inf)
+  let meshes = jobs.take()
+  {id: req.id, meshes, top: jobs.top}
+}
+
+# The answers made before, kept in a folder a development tool names
+# (FLIGHT_CITY_STORE: dev/shots.cul, a folder of a key of all the meshes can
+# follow from, dev/lib/city_key.cul); the game names none, and makes every
+# answer. An answer is kept under the hash of what it was asked (the tiles,
+# their sets, the patch's centre) and of the light, the tint and the
+# footprints the landmarks stand in place of, written whole and then named,
+# so a run cut short leaves none half written.
+class Kept {
+  new(@dir, light, tint, skip) {
+    @with = "{JSON.stringify(light)} {tint} {skip.to_array().sorted().join(',')}"
+  }
+
+  # The answer to `req`: read back, or made by `make()` and kept.
+  answer(req, make) {
+    return make() if @dir.empty()
+    let asked = {parts: req.parts, cx: req.cx, cy: req.cy}
+    let path = "{@dir}/{Hash.sha256("{JSON.stringify(asked)} {@with}")}.bin"
+    return {...decode(FS.read(path)), id: req.id} if FS.exists(path)
+    let a = make()
+    # renderers side by side may make the same answer: each writes under a
+    # name of its own (the OS's, from a folder made and let go)
+    let own = FS.mkdtemp('city-kept-')
+    FS.remove(own)
+    let tmp = "{path}.{FS.basename(own)}"
+    FS.write(tmp, encode(a))
+    FS.rename(tmp, path)
+    a
+  }
+}
+
+# The bytes of mesh field `f` of each mesh, in the order a kept answer holds
+# them
+let BLOBS = ['positions', 'uvs', 'colours', 'indices']
+
+# An answer ({meshes: {kind: [mesh]}, top}) as bytes: the length of a head,
+# the head (JSON: the top, and of each mesh its counts, the point its
+# vertices are about, the unit of its positions and its blobs' sizes), then
+# every mesh's blobs, in order.
+fn encode(a) {
+  let kinds = a.meshes.keys()
+  let head = JSON.stringify({
+    top: a.top,
+    kinds: kinds
+      .map(|k| (
+        k,
+        a.meshes[k].map(|m| {
+          vertices: m.vertices,
+          triangles: m.triangles,
+          cx: m.cx,
+          cy: m.cy,
+          unit: m.unit,
+          sizes: BLOBS.map(|b| m[b].size()),
+        }),
+      ))
+      .to_object(),
+  })
+  let blobs = kinds.flat_map(|k| a.meshes[k].flat_map(|m| BLOBS.map(|b| m[b])))
+  String.pack('i64', [head.size()]) + head + blobs.join('')
+}
+
+# encode()'s bytes as the answer again (without its id)
+fn decode(s) {
+  let n = String.unpack('i64', s, count: 1)[0]
+  let head = JSON.parse(s.slice(8, 8 + n))
+  mut at = 8 + n
+  let meshes = {}
+  for k in head.kinds.keys() {
+    meshes[k] = head.kinds[k].map(fn (h) {
+      let m = {
+        vertices: h.vertices,
+        triangles: h.triangles,
+        cx: to_float(h.cx),
+        cy: to_float(h.cy),
+        unit: h.unit == nil ? nil : to_float(h.unit),
+      }
+      for (i, b) in BLOBS.enumerate() {
+        m[b] = s.slice(at, at + h.sizes[i]) + ''
+        at += h.sizes[i]
+      }
+      m
+    })
+  }
+  {meshes, top: head.top}
+}
+
+# The buildings made on `threads` threads of their own (render/pool.cul's
+# Pool), each answer carrying its request's id; `ahead`: the boxes made
+# ahead it draws the tiers of boxes from (render/boxes.cul's `ahead`), nil
+# to sum every tile's buildings up. A thread reads the buildings, and the
+# answers made before (Kept), once.
+fn Worker(skip, light, tint, ahead = nil, *, threads = 1) {
+  pool.Pool(
+    'the buildings worker',
+    || {
+      let bytes = data.load_buildings(blocks: true)
+      let kept = Kept(Sys.env('FLIGHT_CITY_STORE'), light, tint, skip)
+      |req| kept.answer(req, || make(bytes, light, tint, skip, req, ahead))
+    },
+    threads:,
+    depth: threads + DEPTH - 1,
+    about: |req| "request {req.id}",
+  )
+}
+
+# What render/patches.cul's Patches `quad` is missing, asked of a worker and
+# handed to the screen as the answers come; or, with no deadline, made here.
+# It keeps to these, whatever the eye does between two calls:
+#
+#   - a patch is not asked for twice as the same key while an answer is due
+#     or being handed over (pick)
+#   - an answer is not put on screen when the patch is no longer wanted so,
+#     and what it loaded is let go (drop_handing)
+#   - an answer is taken for the request of its id, in whatever order they
+#     come; one for none asked, or for one answered, throws (sent_for)
+#   - what was asked before a call with no deadline is let go, and asks for
+#     nothing again (stale), so no answer comes for a patch made here
+#     meanwhile (the quad's put() throws if one does)
+#   - a call with no deadline hands its answers over in the order asked, so
+#     what is loaded, and in what order, is what one thread would give
+#     (make_on_threads)
+#
+# `ask(m, id)`: the request that makes `m` (one of the quad's missing()).
+# `here(req)`: its answer, made on this thread, for a call with no deadline
+# (nil: the threads make it, asked as deep as they have room and waited
+# for). `thread()`: the worker (send, take,
+# wait, depth), made when first wanted. `start(p, key, answer)`: an answer readied to
+# hand over, {patch: p, key, ...}. `load(h)`: hand one more piece of it to the
+# screen, hidden; what the quad's put() takes once all is loaded, nil until
+# then. `unload(h)`: let go of what it has loaded. `clock()`: the time `until`
+# is read against.
+class Requests {
+  new(
+    @quad,
+    *,
+    @ask,
+    @here = nil,
+    @thread,
+    @start,
+    @load,
+    @unload,
+    @clock = || Time.monotonic(),
+  ) {
+    @worker = nil
+    # the requests sent and not yet handed over or let go, in the order
+    # sent: {id, patch, key, stale (the answer is let go), answer (taken
+    # ahead of those sent before it, by a call with no deadline; else nil)}
+    @sent = []
+    @next_id = 0
+    # the answer being handed to the screen, as start() made it
+    @handing = nil
+  }
+
+  # Let the worker go, if one was made: what it was asked is not answered.
+  close() {
+    @worker?.close()
+    @worker = nil
+  }
+
+  # Make what is missing until the clock reaches `until` (Time.monotonic
+  # seconds; Math.inf: here, until none is missing).
+  make(until) {
+    if until == Math.inf {
+      self.make_here()
+    } else {
+      self.make_there(until)
+    }
+  }
+
+  # Every patch missing, made before the call returns, as it is drawn:
+  # nothing is on screen before it is whole, so a stand-in would never be
+  # seen. Made by `here` when the caller gives one (the tests), else asked of
+  # the threads and waited for, so that they alone read the buildings. What
+  # they have been asked before is let go.
+  make_here() {
+    self.drop_handing()
+    for e in @sent {
+      e.stale = true
+    }
+    if @here == nil {
+      self.make_on_threads()
+      return
+    }
+    while true {
+      let m = self.pick(stand_ins: false)
+      break if m == nil
+      # (made here, the request's id is not used: the answer is taken at once)
+      self.hand_whole(@start(m.p, m.key, @here(@ask(m, 0))))
+    }
+  }
+
+  # make_here()'s on the threads: asked as deep as they have room, and
+  # handed over in the order asked, whatever the order the answers come in
+  # (one come ahead waits on its request), so what is loaded, and in what
+  # order, is what one thread would give; what was asked before comes first
+  # in that order, and is let go.
+  make_on_threads() {
+    @worker = @worker ?? @thread()
+    while true {
+      self.send_more(here: true)
+      break if @sent.empty()
+      let first = @sent[0]
+      while first.answer == nil {
+        let a = @worker.wait()
+        @sent[self.sent_for(a)].answer = a
+      }
+      @sent.remove_at(0)
+      continue if first.stale
+      self.hand_whole(@start(first.patch, first.key, first.answer))
+    }
+  }
+
+  # where in @sent the request `answer` answers is: one sent and not yet
+  # answered, else it throws
+  sent_for(answer) {
+    let at = @sent.iter().position(|e| e.id == answer.id && e.answer == nil)
+    throw "the buildings worker answered {answer.id}, not asked" if at == nil
+    at
+  }
+
+  # Hand `h` over whole, now.
+  hand_whole(h) {
+    @handing = h
+    while @handing != nil {
+      self.hand_over(@handing)
+    }
+  }
+
+  # What the threads make, put on screen as it comes: an answer is received
+  # when nothing is being handed over, and a piece of it
+  # is loaded a time round the loop. More is asked for when the call begins
+  # and when an answer has made room (missing() sorts every patch drawn, so
+  # not for each piece). A call that has nothing to receive or hand over
+  # returns, whatever time is left.
+  make_there(until) {
+    if @worker == nil {
+      @worker = @thread()
+    }
+    self.send_more()
+    while @clock() < until {
+      if @handing == nil {
+        self.receive()
+        break if @handing == nil
+        self.send_more()
+      }
+      let h = @handing
+      if !@quad.wants(h.patch, h.key) {
+        # the eye has moved on
+        self.drop_handing()
+      } else {
+        self.hand_over(h)
+      }
+    }
+  }
+
+  # Ask the worker for what is missing, in missing()'s order, while it has
+  # room (its `depth` requests not yet answered); while the first of
+  # missing() is a hole, for holes only: nothing that only makes the screen
+  # finer is sent behind a hole, which the next hole to appear would wait
+  # behind too (a request cannot be taken back: about 0.4 s for two patches
+  # of Midtown). A hole that what comes before it in missing() outweighs
+  # waits behind that. `here`: for make_here(), where every patch is made
+  # as it is drawn before the call returns, so there are no stand-ins and
+  # nothing to wait behind a hole.
+  send_more(*, here = false) {
+    # (sending changes nothing missing() reads: one list does for the lot)
+    let ms = @quad.missing(stand_ins: !here)
+    let holes_only = !here && !ms.empty() && ms[0].hole
+    for m in ms {
+      break if @sent.size() >= @worker.depth || holes_only && !m.hole
+      continue unless self.free(m)
+      @next_id += 1
+      @worker.send(@ask(m, @next_id))
+      @sent.push({
+        id: @next_id,
+        patch: m.p,
+        key: m.key,
+        mut stale: false,
+        mut answer: nil,
+      })
+    }
+  }
+
+  # Take an answer, if one is made, as the patch to hand over; the answers
+  # that are let go (after a warp or a shot) are taken and dropped on the way.
+  receive() {
+    while true {
+      let answer = @worker.take()
+      return if answer == nil
+      let e = @sent.remove_at(self.sent_for(answer))
+      if !e.stale {
+        @handing = @start(e.patch, e.key, answer)
+        return
+      }
+    }
+  }
+
+  # The first of the quad's missing() that is not already asked for or being
+  # handed over, nil when none.
+  pick(*, stand_ins) {
+    @quad.missing(stand_ins:).find(|m| self.free(m))
+  }
+
+  # whether the missing `m` is neither asked for nor being handed over
+  free(m) {
+    let same = |x| x.patch.id == m.p.id && x.key == m.key
+    !@sent.any(|e| !e.stale && same(e)) && !(@handing != nil && same(@handing))
+  }
+
+  # Let go of the answer being handed over, and what it has loaded.
+  drop_handing() {
+    return if @handing == nil
+    @unload(@handing)
+    @handing = nil
+  }
+
+  # Load a piece of `h`; once all is loaded, hand it to the quad, which puts
+  # it on screen when what it replaces can go.
+  hand_over(h) {
+    let made = @load(h)
+    return if made == nil
+    @quad.put(h.patch, h.key, made)
+    @handing = nil
+  }
+}
+
+export {Worker, Requests, Kept, DEPTH, BLOBS, make}

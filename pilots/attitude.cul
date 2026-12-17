@@ -1,0 +1,603 @@
+# The loops pilots share: the bot and the autopilot hold attitude and
+# climb rate through these (the autopilot's inner loops), and the
+# hand pilot's auto trim moves the trim with them. A pilot
+# (bot.cul, autopilot.cul) picks a target from Obs and calls one of them;
+# they write Controls and carry only their integrators between steps. What
+# differs between aircraft (approach speed, the angle of attack not to
+# exceed) is in the aircraft's table (sim/aircraft/*.toml, [pilot]).
+
+import fdm from '../sim/fdm.cul'
+import geo from '../world/geo.cul'
+import units from '../sim/units.cul'
+
+let KT = units.KT
+let FT = units.FT
+let D2R = units.D2R
+let G = units.G
+# the climb-rate loop's damping (s of the path's rate; ClimbRate)
+let KD_PATH = 0.45
+# The trim's travel a second, by its keys or the auto trim (Attitude.offload)
+let TRIM_RATE = 0.3
+# The auto trim takes over the elevator held at this time constant (s): slow
+# beside a hand's corrections, so it takes what is held, not a correction
+let TRIM_TAU = 2.0
+# The pitch rate loop's gains (Axis): the inner pitch loop's, and the stall
+# guard's own (AlphaGuard)
+let PITCH_KP = 1.1
+let PITCH_KI = 2.0
+# The stall guard meets the angle of attack this many seconds ahead at the
+# rate it climbs (AlphaGuard.run): full elevator held at the approach speed
+# swung it 2.5 deg past the limit without
+let GUARD_LEAD_S = 0.3
+# The phugoid damper (PhugoidDamper): elevator per g of the airspeed's rate,
+# the most of it, and the time constant (s) the rate is smoothed over
+let PHUGOID_K = 0.4
+let PHUGOID_MAX = 0.05
+let PHUGOID_TAU = 1.0
+# The throttle closes at this much a second for a flare (SpeedThrottle.closing)
+let CLOSE_RATE = 0.5
+# The last of the final (ft over the field), flown at full flap and the
+# approach speed (`speed_kt`)
+let SHORT_FINAL_FT = 500.0
+# The final's middle (`final_stage`): within this far short of the aim
+# point (m), flown with the flaps at `mid_flaps`
+let MID_FINAL_M = 7000.0
+
+# `x` moved toward `to` by up to `rate` a second
+fn toward(x, to, rate) {
+  let step = rate * fdm.DT
+  Math.clamp(to, x - step, x + step)
+}
+
+# Whether the observation `o` is the step after the one at `tick` (nil:
+# none), so what was carried from that step goes on (Attitude.roll_to,
+# PhugoidDamper): a start, a rewind or a loop taken over begins again
+fn follows(o, tick) {
+  tick != nil && o.tick == tick + 1
+}
+
+# A PI controller with a clamped integrator: the output stays within lo..hi
+# and so does the integrator, the limits it was made with unless a step
+# gives its own (clamping anti-windup, as Axis).
+class PI {
+  new(@kp, @ki, @lo, @hi) {
+    @i = 0.0
+  }
+  reset(value = 0.0) {
+    @i = value
+  }
+  run(err, dt, lo = @lo, hi = @hi) {
+    @i = Math.clamp(@i + @ki * err * dt, lo, hi)
+    Math.clamp(@kp * err + @i, lo, hi)
+  }
+  save() {
+    @i
+  }
+  restore(v) {
+    @i = v
+  }
+}
+
+# One axis of the inner loops: a body rate wanted (rad/s) moves a surface
+# through a PI on the rate error and a feedforward of the rate wanted, the
+# rate controller of ArduPilot and PX4. `s` is V_ref / IAS. The correction
+# is multiplied by s^2, as a surface's moment goes with the dynamic
+# pressure; the integrator adds up the scaled error, so what it holds is a
+# deflection, and the steady push against the propeller's pull or a slip
+# stays put as the speed changes (scaling what the integrator held made it
+# a push that grew as the aircraft slowed). The feedforward goes with
+# s: a damped rate per deflection grows with the speed.
+class Axis {
+  new(@kp, @ki, *, @kff = 0.0) {
+    @i = 0.0
+  }
+  reset(value = 0.0) {
+    @i = Math.clamp(value, -1.0, 1.0)
+  }
+  # The output stays within lo..hi and so does the integrator (clamping
+  # anti-windup, as ArduPilot and PX4 stop theirs at the output's limit).
+  # `held`: something other than the surface holds the axis (the gear the
+  # wings), so the integrator learns nothing and is left as it is.
+  run(want, rate, s, dt, lo = -1.0, hi = 1.0, held = false) {
+    let err = want - rate
+    @i = Math.clamp(@i + @ki * s * s * err * dt, lo, hi) unless held
+    Math.clamp(@i + @kp * s * s * err + @kff * s * want, lo, hi)
+  }
+  save() {
+    @i
+  }
+  restore(v) {
+    @i = v
+  }
+}
+
+# The inner loops, one for each of pitch, bank and yaw, in the shape
+# fixed-wing autopilots share (ArduPilot, PX4): an attitude error asks for
+# a rate (the error over a time constant, plus the rate the target itself
+# moves at), the Euler kinematics turn it into a body rate, and the rate
+# error moves the surface (Axis). The bot, the autopilot and the checks
+# all fly through these, and the hand pilot's auto trim uses `offload`.
+# (The hand pilot's auto rudder does not use the yaw loop:
+# pilots/auto_rudder.cul says why.)
+class Attitude {
+  new(ac) {
+    @v_ref = ac.pilot.approach_kt * KT
+    @dt = fdm.DT
+    # the trim that makes the pitching moment of a unit of elevator
+    @trim_per_elevator = ac.cm_de / ac.cm_trim
+    # how far a unit of aileron trim floats the ailerons (0 without one)
+    @aileron_per_trim = ac.aileron_per_trim
+    @pitch_axis = Axis(PITCH_KP, PITCH_KI)  # pitch rate error -> elevator
+    # whether the last step's pitch loop ran over the elevator's whole
+    # travel (trim_out)
+    @pitch_free = false
+    # roll: full aileron rolls about 32 deg/s at 60 kt against the wing's
+    # damping, so most of a roll is the feedforward
+    @roll_axis = Axis(0.3, 0.4, kff: 1.8)  # roll rate -> aileron
+    @yaw_axis = Axis(3.0, 4.5)             # yaw rate error -> rudder
+    @tau_pitch = 0.2                       # s
+    @tau_roll = 0.15                       # s
+    @roll_dps = ac.pilot.roll_dps          # deg/s, the outer loops' (roll_to)
+    @tau_heading = 1.0                     # s
+    @k_beta = 0.67                         # yaw rate (rad/s) per radian of sideslip, into it
+    # the bank roll_to flies (deg), and the tick of the step it flew it on
+    # (nil: none since the loops were taken over)
+    @bank_flown = 0.0
+    @bank_tick = nil
+  }
+
+  # Pick up from the surfaces as they stand, and roll_to from the bank.
+  take_over(c) {
+    @pitch_axis.reset(c.elevator)
+    @roll_axis.reset(c.aileron)
+    @yaw_axis.reset(c.rudder)
+    @bank_tick = nil
+  }
+
+  # What the loops carry between steps: the integrators and the bank
+  # roll_to flies.
+  save() {
+    {
+      pitch: @pitch_axis.save(),
+      roll: @roll_axis.save(),
+      yaw: @yaw_axis.save(),
+      bank_flown: @bank_flown,
+      bank_tick: @bank_tick,
+    }
+  }
+
+  restore(v) {
+    @pitch_axis.restore(v.pitch)
+    @roll_axis.restore(v.roll)
+    @yaw_axis.restore(v.yaw)
+    @bank_flown = v.bank_flown
+    @bank_tick = v.bank_tick
+  }
+
+  # V_ref / IAS, kept within 0.5..2 as ArduPilot keeps its scaler
+  scale(o) {
+    Math.clamp(@v_ref / Math.max(o.ias, 1.0), 0.5, 2.0)
+  }
+
+  # The body pitch rate (rad/s) that pitches to `target` degrees, which
+  # moves at `rate` deg/s
+  pitch_rate(o, target, rate) {
+    let (sr, cr) = (Math.sin(o.roll * D2R), Math.cos(o.roll * D2R))
+    let theta_dot = (rate + (target - o.pitch) / @tau_pitch) * D2R
+    # theta' = q cos(phi) - r sin(phi)
+    (theta_dot + o.r * sr) / Math.max(cr, 0.3)
+  }
+
+  # pitch to `target` degrees, which moves at `rate` deg/s, with the
+  # elevator kept within lo..hi
+  pitch(o, c, target, rate = 0.0, lo = -1.0, hi = 1.0) {
+    let q = self.pitch_rate(o, target, rate)
+    c.elevator = @pitch_axis.run(q, o.q, self.scale(o), @dt, lo, hi)
+    @pitch_free = lo <= -1.0 && hi >= 1.0
+  }
+
+  # bank to `target` degrees (right wing down positive), which moves at
+  # `rate` deg/s (`held`: the gear holds the wings, Axis)
+  bank(o, c, target, rate = 0.0, held = false) {
+    let (sr, cr) = (Math.sin(o.roll * D2R), Math.cos(o.roll * D2R))
+    let phi_dot = (rate + (target - o.roll) / @tau_roll) * D2R
+    # phi' = p + (q sin(phi) + r cos(phi)) tan(theta)
+    let p = phi_dot - (o.q * sr + o.r * cr) * Math.tan(o.pitch * D2R)
+    # the aileron trim (the pilot's, left as it is) floats the ailerons
+    # `off` their centre: the aileron held off there stops where they do
+    # (fdm.ailerons), and so does the integrator
+    let off = @aileron_per_trim * c.aileron_trim
+    c.aileron = @roll_axis.run(
+      p,
+      o.p,
+      self.scale(o),
+      @dt,
+      Math.max(-1.0 - off, -1.0),
+      Math.min(1.0 - off, 1.0),
+      held,
+    )
+  }
+
+  # Bank to `target` degrees as the outer loops pick it (the bot's track,
+  # the autopilot's heading and its ROL): the bank flown (`bank`) moves to
+  # it at no more than the table's `roll_dps`, as autopilots shape the
+  # bank they ask (ArduPilot's roll target), and the bank loop follows that
+  # at its own pace, so a gust's or a stall's roll off it is taken back as
+  # fast as ever. Asked all at once, the bank rolled at the ailerons' stop
+  # (the jet at 80 deg/s at 180 KIAS), the yaw loop fell behind, and the
+  # sideslip (3 deg) rolled the jet 4 deg past its target, past the bank
+  # limit; the others 1 deg. The bank flown carries on from the
+  # last step's only if this flew that step; any other way in (the loop
+  # taken over, `bank` flown directly, the first step) starts it from the
+  # bank there is.
+  roll_to(o, c, target) {
+    let from = follows(o, @bank_tick) ? @bank_flown : o.roll
+    @bank_flown = toward(from, target, @roll_dps)
+    @bank_tick = o.tick
+    self.bank(o, c, @bank_flown, (@bank_flown - from) / @dt)
+  }
+
+  # rudder for a body yaw rate (rad/s)
+  yaw_rate(o, c, r) {
+    c.rudder = @yaw_axis.run(r, o.r, self.scale(o), @dt)
+  }
+
+  # the ball centred: the yaw rate of a level turn at this bank, and the
+  # nose into any sideslip (beta > 0, the air from the right: nose right)
+  coordinate(o, c) {
+    let turn = G *
+      Math.sin(o.roll * D2R) *
+      Math.cos(o.pitch * D2R) /
+      Math.max(o.tas, 10.0)
+    self.yaw_rate(o, c, turn + @k_beta * o.beta)
+  }
+
+  # the nose to a heading (degrees, grid), which moves at `rate` deg/s
+  heading(o, c, target, rate = 0.0) {
+    let (sr, cr) = (Math.sin(o.roll * D2R), Math.cos(o.roll * D2R))
+    let psi_dot = (rate + geo.diff_deg(target, o.heading) / @tau_heading) * D2R
+    # psi' = (q sin(phi) + r cos(phi)) / cos(theta)
+    let r = (psi_dot * Math.cos(o.pitch * D2R) - o.q * sr) / Math.max(cr, 0.3)
+    self.yaw_rate(o, c, r)
+  }
+
+  # The auto trim: the trim moved to take over `held` of
+  # the elevator, by a share DT / TRIM_TAU of it a step, at up to
+  # TRIM_RATE a second and within the trim's travel. The elevator gives
+  # up what the trim takes, which makes the same pitching moment (both go
+  # with the same dynamic pressure), so the step it moves on flies as it
+  # would have. Returns the elevator taken over.
+  offload(c, held) {
+    let rate = TRIM_RATE * @dt
+    let want = held * @trim_per_elevator * @dt / TRIM_TAU
+    let trim = Math.clamp(c.trim + Math.clamp(want, -rate, rate), -1.0, 1.0)
+    let taken = (trim - c.trim) / @trim_per_elevator
+    c.trim = trim
+    c.elevator -= taken
+    taken
+  }
+
+  # A pilot trimming out the elevator the pitch loop holds steady (its
+  # integrator), as the auto trim does the hand's: the integrator gives up
+  # what the trim took, so the loop flies on as it did. Only after a step
+  # whose loop ran over the whole travel: within narrower limits the next
+  # step clamps the integrator back, and the trim would run on to its stop.
+  trim_out(c) {
+    return nil unless @pitch_free
+    let held = @pitch_axis.save()
+    @pitch_axis.restore(held - self.offload(c, held))
+  }
+}
+
+# The phugoid damper: a little elevator with the airspeed's
+# rate, as a calm pilot raises the nose a touch as the speed starts to build
+# and lowers it as the speed starts to fall. The phugoid trades speed for
+# height at a near steady angle of attack; an
+# angle of attack that follows the speed's rate (u' = -g sin(gamma) there)
+# works against the path's swing, so it dies out in a cycle or two where
+# the aircraft alone takes minutes. The rate is nothing in any steady
+# flight, a climb, a sink or a turn: the aircraft keeps the speed it is
+# trimmed for and the throttle still moves it up and down. The rate is
+# AirspeedRate's, smoothed over PHUGOID_TAU. Within PHUGOID_MAX of
+# elevator (5% of the travel): the hands outweigh it, and at a stop it
+# takes that much off a full deflection at most. In gusty air (latte,
+# 240/10G20 at 65 kt full flap) it moves the elevator by 0.011 rms, never
+# to the limit, and narrows the speed's swing.
+class PhugoidDamper {
+  new() {
+    @rate = AirspeedRate(PHUGOID_TAU)
+  }
+
+  # the elevator to add, from this step's observation
+  run(o) {
+    Math.clamp(PHUGOID_K * @rate.run(o) / G, -PHUGOID_MAX, PHUGOID_MAX)
+  }
+}
+
+# The airspeed's rate (m/s^2), smoothed over `tau` s: the phugoid damper's,
+# and what the autopilot's FLC turns the path by. It is read from two
+# observations a step apart only (Obs.tick): a start, a rewind or the
+# controls handed over begin again from none, as an observation before the
+# first step has no airspeed yet.
+class AirspeedRate {
+  new(@tau) {
+    @tick = -1   # the tick of the observation last read
+    @tas = 0.0   # its airspeed
+    @rate = 0.0  # the airspeed's rate, smoothed (m/s^2)
+  }
+
+  # the rate, this step's observation read
+  run(o) {
+    let dt = fdm.DT
+    if @tick > 0 && follows(o, @tick) {
+      @rate += ((o.tas - @tas) / dt - @rate) * dt / @tau
+    } else {
+      @rate = 0.0
+    }
+    @tick = o.tick
+    @tas = o.tas
+    @rate
+  }
+
+  save() {
+    {tick: @tick, tas: @tas, rate: @rate}
+  }
+
+  restore(v) {
+    @tick = v.tick
+    @tas = v.tas
+    @rate = v.rate
+  }
+}
+
+# The stall guard: the elevator as it stands, lowered
+# where it would take the angle of attack past the limit the bot holds its
+# climbs and sinks to: the table's `alpha_max_deg` (short of the stall
+# warning at any flap, where the autopilot's climbs stop), and at full flap
+# no more than the landing target's (`full_alpha`: the warning less what a
+# lull of half the gusts would add, sim/landing_target.cul). A pitch rate
+# loop of its own (the inner pitch loop's gains) flies to the pitch at that
+# angle with the elevator as its ceiling: well under the angle it wants
+# more and the ceiling holds, so the elevator is left as it is; nearing it,
+# it gives less. The pitch at that angle moves with the path (`path_rate`),
+# which a slowing wing bends down: fed forward, the loop keeps up with it,
+# where chasing it would leave the angle most of a degree past. The angle
+# of attack's rate, GUARD_LEAD_S of it, counts against the margin, so a
+# quick pull is met before the angle, not after; that is the ceiling it
+# flies under (`ceiling`). Whatever set the elevator (the keys, a stick),
+# the guard comes after it; on a step it does not lower it, and on every
+# step it is not run, its integrator waits at the elevator asked for
+# (`stand_by`), so it takes over from there.
+class AlphaGuard {
+  new(@att, ac, full_alpha) {
+    @alpha_max = ac.pilot.alpha_max_deg
+    @full_alpha = Math.min(@alpha_max, full_alpha)
+    @full = ac.flap_detents.size() - 1
+    @axis = Axis(PITCH_KP, PITCH_KI)
+  }
+
+  # The angle of attack it keeps under (deg) at flap stage `flaps`
+  limit(flaps) {
+    flaps >= @full ? @full_alpha : @alpha_max
+  }
+
+  # The ceiling on the pitch now, at flap stage `flaps`: (deg, with the
+  # lead, and the deg/s it moves at)
+  ceiling(o, flaps) {
+    let rate = path_rate(o) / D2R
+    let lead = GUARD_LEAD_S * (o.q / D2R - rate)
+    (pitch_at_alpha(o, self.limit(flaps)) - lead, rate)
+  }
+
+  stand_by(elevator) {
+    @axis.reset(elevator)
+  }
+
+  # The elevator under the ceiling at flap stage `flaps`; returns whether
+  # it lowered it.
+  run(o, c, flaps) {
+    let asked = c.elevator
+    let (pitch, rate) = self.ceiling(o, flaps)
+    let q = @att.pitch_rate(o, pitch, rate)
+    c.elevator = @axis.run(q, o.q, @att.scale(o), @att.dt, -1.0, asked)
+    return true if c.elevator < asked
+    self.stand_by(asked)
+    false
+  }
+}
+
+# The pitch (deg) at which the wing would fly at `alpha` degrees of angle of
+# attack: a pitch change moves the angle of attack one for one before the
+# path follows (ClimbRate's limit, the bot's go-around's)
+fn pitch_at_alpha(o, alpha) {
+  o.pitch + alpha - o.alpha / D2R
+}
+
+# The flight path's rate (rad/s, up positive) from the accelerometer:
+# gamma' = g (nz cos(phi) - cos(gamma)) / V. It is also how fast the pitch
+# at an angle of attack moves (`pitch_at_alpha`), the wings level.
+fn path_rate(o) {
+  let (tas, path) = flight_path(o)
+  path_rate_at(o, tas, path)
+}
+
+# The ground track (deg) that follows a line of `course` (deg) from `cross`
+# metres right of it (the bot's, and the autopilot's NAV and LOC): the
+# course, turned toward the line by the angle whose tangent is `cross` over
+# `lookahead` (m), at most INTERCEPT_MAX_DEG
+let INTERCEPT_MAX_DEG = 45.0  # Garmin's steepest intercept
+fn track_onto(course, cross, lookahead) {
+  let correction = Math.atan(cross / lookahead) * 180.0 / Math.pi
+  course - Math.clamp(correction, -INTERCEPT_MAX_DEG, INTERCEPT_MAX_DEG)
+}
+
+# The ground track (deg) that follows the line from (x0, y0) toward (x1, y1)
+# (track_onto). Past (x1, y1) it is the line's extension.
+fn line_track(o, x0, y0, x1, y1, lookahead) {
+  let dx = x1 - x0
+  let dy = y1 - y0
+  let len = Math.sqrt(dx * dx + dy * dy)
+  let (ux, uy) = (dx / len, dy / len)
+  let cross = (o.x - x0) * uy - (o.y - y0) * ux  # + right of the line
+  let course = geo.wrap_deg(Math.atan2(ux, uy) * 180.0 / Math.pi)
+  track_onto(course, cross, lookahead)
+}
+
+# The airspeed (m/s, 10 at the least) and the flight path (rad) the path's
+# rate is reckoned from
+fn flight_path(o) {
+  let tas = Math.max(o.tas, 10.0)
+  (tas, Math.asin(Math.clamp(o.vs / tas, -1.0, 1.0)))
+}
+
+fn path_rate_at(o, tas, path) {
+  G * (o.nz * Math.cos(o.roll * D2R) - Math.cos(path)) / tas
+}
+
+# Climb or sink at `vs` (m/s) by pitching `att`. The angle of attack wanted
+# is the one the wing flies at now plus the flight path still to gain (with
+# a slow integrator for what bank and sideslip leave), stopping at
+# `alpha_max` degrees; the pitch moves by that change in the angle of
+# attack. So the nose rises as the speed falls in the flare, with no
+# integrator to wait for, and the pitch is not taken as path plus
+# angle of attack, which a slip or a bank makes untrue. Moving the pitch by
+# the path still to gain is integral action on the path, which with the
+# lift's lag behind the pitch rings (a damping ratio near 0.2); the pitch
+# also gives way to the path's own rate, KD_PATH s of it, from the
+# accelerometer: gamma' = g (nz cos(phi) - cos(gamma)) / V. That damps the
+# loop to about 0.7 and meets a gust's lift with the nose. The pitch goes
+# no lower than `pitch_min` degrees unless the angle of attack needs it to.
+# While `pitch_min` holds the pitch, the integrator stops adding descent
+# (conditional integration, as Axis stops at its output's limit): a flare
+# held level over a float would otherwise store the descent it could not
+# fly, and hold the nose down through the sink that follows. The angle of
+# attack's limit stops nothing: a gust touches it for a moment, and the
+# trim the climb needs builds on through it (stopped there, a slow
+# altitude hold in turbulence wandered three times as far).
+class ClimbRate {
+  new(@att) {
+    @dt = fdm.DT
+    @path_i = PI(0.0, 0.3, -5.0, 5.0)  # flight path error (deg) -> pitch trim (deg)
+  }
+  reset() {
+    @path_i.reset(0.0)
+  }
+  save() {
+    @path_i.save()
+  }
+  restore(v) {
+    @path_i.restore(v)
+  }
+  # The pitch (deg) that climbs or sinks at `vs` now, before the
+  # integrator's trim, and the flight path (deg) still to gain. Steps
+  # nothing.
+  aim(o, vs) {
+    let (tas, path) = flight_path(o)
+    let gain = (Math.asin(Math.clamp(vs / tas, -1.0, 1.0)) - path) / D2R
+    (o.pitch + gain - KD_PATH * path_rate_at(o, tas, path) / D2R, gain)
+  }
+  run(o, c, vs, alpha_max = 90.0, pitch_min = -90.0, vs_rate = 0.0) {
+    let (free, gain) = self.aim(o, vs)
+    # a `vs` that moves (m/s a second: the flare's) is followed, not chased:
+    # the path wanted turns at its rate (deg/s), and the pitch is turned
+    # with it (Attitude.pitch's `rate`) rather than only once the path has
+    # fallen behind. Without it the jet, whose path lags its pitch the most
+    # of the three, flared down a 3.5 deg path still sinking 400 fpm at 4 ft
+    # and touched down with lift to spare
+    let (tas, _) = flight_path(o)
+    let turn = vs_rate / tas / D2R
+    let hi = pitch_at_alpha(o, alpha_max)
+    let held = @path_i.i
+    let at_lo = free + held <= pitch_min && gain < 0.0
+    let trim = at_lo ? held : @path_i.run(gain, @dt)
+    let want = free + trim
+    # clamp gives `hi` when lo > hi: the angle of attack wins over pitch_min
+    let target = Math.clamp(want, pitch_min, hi)
+    # a target held at a limit is not led past it: Attitude.pitch would
+    # settle `turn` times its time constant beyond the stall warning's
+    # angle of attack, or under the floor that holds a balloon
+    @att.pitch(o, c, target, target == want ? turn : 0.0)
+  }
+}
+
+# The airspeed held by the throttle: the scripted bot's speed loop. A PI
+# on the speed's error; its integrator is the throttle the speed needs.
+class SpeedThrottle {
+  new() {
+    @dt = fdm.DT
+    @pi = PI(0.08, 0.02, 0.0, 1.0)  # speed error (m/s) -> throttle
+  }
+  reset(throttle) {
+    @pi.reset(throttle)
+  }
+  save() {
+    @pi.save()
+  }
+  restore(v) {
+    @pi.restore(v)
+  }
+  # The throttle for `kt` (KIAS) now; moves the integrator on a step.
+  throttle(o, kt) {
+    @pi.run(kt * KT - o.ias, @dt)
+  }
+  hold(o, c, kt) {
+    c.throttle = self.throttle(o, kt)
+  }
+  # `throttle` a step on as it closes for a flare, at CLOSE_RATE (the
+  # integrator is left as it is)
+  closing(throttle) {
+    toward(throttle, 0.0, CLOSE_RATE)
+  }
+}
+
+# The speed (KIAS) the aircraft's table flies a flap stage at, the bot's:
+# its cruise with the flaps up, the final's at the stages after
+# (`final_kt`, the last of them at any later stage), and on
+# the `short` final (under SHORT_FINAL_FT, at full flap) the approach
+# speed, `approach_kt` (the table's unless the landing target adds for the
+# gusts: sim/landing_target.cul).
+fn speed_kt(ac, flaps, *, short = false, approach_kt = ac.pilot.approach_kt) {
+  let p = ac.pilot
+  cond {
+    short => approach_kt,
+    flaps == 0 => p.cruise_kt,
+    _ => p.final_kt[Math.min(flaps, p.final_kt.size()) - 1],
+  }
+}
+
+# The flap stage the aircraft's table flies the final's middle at, short of
+# the aim point and above the short final (`final_stage`): the last its
+# `final_kt` has a speed for (stage 2 if the middle is flown with more flap
+# than the final begins with; the table's reader, sim/fdm.cul Aircraft,
+# holds it to 1 or 2)
+fn mid_flaps(ac) {
+  ac.pilot.final_kt.size()
+}
+
+# How the final is flown `to_aim` m short of the aim point, the wheels
+# `agl` m over the field (pilots/bot.cul final; the stabilized approach's
+# heights are over the airport's elevation too): the flap stage, whether
+# it is the short final (under SHORT_FINAL_FT, at full flap), and the speed
+# (KIAS, `speed_kt`; the short final's `approach_kt`, the landing target's),
+# `extra_kt` over it all the way down (a style that flies it fast).
+# Stage 1 where the final begins, `mid_flaps` within MID_FINAL_M of the aim
+# point. The bot flies it (pilots/bot.cul ScriptBot.final_stage), and a
+# start on final begins in it (pilots/place.cul on_final).
+fn final_stage(
+  ac,
+  to_aim,
+  agl,
+  *,
+  approach_kt = ac.pilot.approach_kt,
+  extra_kt = 0.0,
+) {
+  let short = agl < SHORT_FINAL_FT * FT
+  let flaps = cond {
+    short => ac.flap_detents.size() - 1,
+    to_aim < MID_FINAL_M => mid_flaps(ac),
+    _ => 1,
+  }
+  {flaps, short, kt: speed_kt(ac, flaps, short:, approach_kt:) + extra_kt}
+}
+
+export {PhugoidDamper, AirspeedRate, flight_path, line_track, track_onto, INTERCEPT_MAX_DEG, TRIM_RATE, SHORT_FINAL_FT, toward, PI, Axis, Attitude, AlphaGuard, ClimbRate, SpeedThrottle, pitch_at_alpha, path_rate, speed_kt, final_stage}

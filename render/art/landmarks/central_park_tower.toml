@@ -1,0 +1,12 @@
+# Central Park Tower: the data's outline (with its arm over the Art Students
+# League) is the tower, 472 m.
+name = "Central Park Tower"
+at = [40.7663, -73.9810]
+bins = [1090180]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 472]
+look = "glass"
+tint = 2

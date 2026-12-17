@@ -1,0 +1,447 @@
+# The cumulus' shadows on the ground: a heap within the far
+# plane (render/cloud_field.cul's) keeps some of the sun off the ground down
+# its rays, a pale, soft shadow there; the heaps shrunk on the rings past it
+# cast none, nor any with the sun under SUN_MIN. Makes values only:
+# render/clouds.cul puts them on screen. A shadow is laid as the aircraft's
+# is (render/shadow.cul): in PIECES x PIECES pieces, each corner cast along
+# the sun onto the ground under it, so it follows the hills; a texture whose
+# alpha is the share of the sun kept off, multiplying the ground by what it
+# keeps in shade, darker where the ground under its middle faces the sun,
+# none where it is turned from it.
+#
+# A heap's shadow is its body (render/cumulus.cul's spheres, grown as for a
+# picture of texels its shadow's size) seen down the sun's rays: an image on
+# the plane of its base, each texel the share of the sun its ray up through
+# the heap keeps off. The light goes through thin cloud, so the share is
+# 1 - exp(-l / (THIN h)) of the length `l` of the ray in the heap's body (of
+# the sphere it crosses farthest), as much as SHADE of the sun at most,
+# softened over a texel or two: the heap's edge is thin, and the shadow's
+# softness goes with its size. Its texels are a heap's width's ACROSS-th.
+#
+# The heaps stand in the air the wind carries, so their shadows do too:
+# they are laid in the field's blocks, a mesh and an image each, built
+# again as the field makes and lets go its cells; where on the ground a
+# block lies changes only as the air goes, not as the eye does. A block is
+# laid again on the ground under it once the air has gone STEP_M from
+# where it was laid, one block a frame, the one gone farthest; every block
+# at once as soon as it is built (a block is built again whenever the field
+# makes it again: a warp makes every one again), and every one STEP_M off
+# when all that is called for is made (a shot). One the air has carried
+# LATE_M from where it was laid is wrong on screen.
+#
+#   falls(light)                    # whether the sun casts any (else no Shadows)
+#   let sh = Shadows(light, base)   # facade.Light; the heaps' base, metres up
+#   let st = sh.stale(field.blocks) # {build: [ids], gone: [ids]}
+#   sh.drop(id)                     # a block let go
+#   let req = sh.ask(field.blocks[id], field.heaps)
+#   let b = sh.take(built(req, light, base, {}))  # {png, uvs, indices}, or nil
+#                                   # (built: on render/cloud_worker.cul's thread)
+#   sh.holes(field.blocks)          # whether a block's shadows are not built
+#   for id in sh.due(gone) {        # every frame, how far the air has gone (dx, dy)
+#     let laid = sh.lay(id, gone, ground)  # {positions, colours}: about the block's
+#   }                               # middle in the air
+#   sh.due(gone, every: true)       # every block STEP_M off or more
+#   sh.behind(gone)                 # the farthest the air has carried a block since laid
+
+import cloudscape from './cloudscape.cul'
+import cumulus from './cumulus.cul'
+import shadowm from './shadow.cul'
+import pngw from './png.cul'
+import units from '../sim/units.cul'
+import area from '../world/area.cul'
+
+# a shadow's texels across its heap's width
+let ACROSS = 16
+# the passes of a [1 2 1] / 4 blur over the image: some one texel of
+# softening each way (a variance of a half texel squared a pass)
+let BLUR = 2
+# the texels round the shadow in its image: as far as the blur reaches (a
+# texel a pass), and one more, clear, so the texture filtered at the image's
+# edge reads none of it
+let MARGIN = BLUR + 1
+# the length of a ray in the cloud that keeps off 1 - 1/e of what SHADE
+# keeps off, a share of the heap's height: its middle keeps off nearly all,
+# the outer tenth or so of its spheres less and less
+let THIN = 0.15
+# the share of the sun a heap's thickest part keeps off: the scattered
+# light gets through and under the cloud, and the clouds stand out less
+# than the ground
+let SHADE = 0.75
+# how far the air carries a block from where it was laid before it is laid
+# again (m), one a frame: some 60 blocks within the far plane, carried
+# STEP_M each in a second or more
+let STEP_M = 10.0
+# a block carried this far since laid has been passed over (the making's
+# time spent elsewhere)
+let LATE_M = 20.0 * STEP_M
+# no cloud's shadow with the sun lower than this (degrees): most of the
+# ground's light is then the sky's, which a heap keeps little of, and the
+# shadow would lie stretched some kilometres off (the aircraft's, of a sun
+# no lower than render/shadow.cul's SUN_MIN, lies under it)
+let SUN_MIN = 15.0
+# a shadow's pieces along each side of its image: each a few hundred metres
+# across, its corners on the ground under them
+let PIECES = 4
+# a texel that keeps no sun off: white, so a texel's colour blends with
+# its neighbours' by its coverage alone, not toward black
+let CLEAR = 0xFFFFFF00
+
+# The ways along the ground away from the sun of `light` (u) and across it
+# (v), unit (x, y); the sun's height's cosine and sine
+fn axes(light) {
+  let hor = Math.sqrt(light.x * light.x + light.y * light.y)
+  let (ux, uy) = hor < 1.0e-6 ? (0.0, 1.0) : (-light.x / hor, -light.y / hor)
+  ((ux, uy), (-uy, ux), hor, light.z)
+}
+
+# The shadow of the heap `heap` ({w, h, key}: cloudscape's heaps), its body
+# in the air's axes (render/cumulus.cul's spheres: x east, z south), in the
+# sun of `light`, on the plane of its base: {w, h, px (packed RGBA, rows
+# from the top: columns away from the sun, rows across it), corners [(x,
+# y)]: the image's top left, top right, bottom right and bottom left
+# (counterclockwise seen from above), metres in the world from the heap's
+# middle, and middle (x, y), the image's}.
+fn image(heap, light) {
+  let ((ux, uy), (vx, vy), ce, se) = axes(light)
+  let s = heap.w / ACROSS
+  # each sphere in the image's axes: along u and v, and up (the world's x
+  # east and y north are the body's x and -z)
+  let balls = cumulus
+    .spheres(heap, s)
+    .map(|(x, y, z, r)| (x * ux - z * uy, x * vx - z * vy, y, r))
+  # its shadow on the base: an ellipse r across, r / sin(e) along the sun,
+  # where the sun's ray through its middle comes down
+  let stretch = 1.0 / se
+  let foot = |(bu, _, by, _)| bu + by * ce / se
+  let u0 = balls.map(|b| foot(b) - b[3] * stretch).min()
+  let u1 = balls.map(|b| foot(b) + b[3] * stretch).max()
+  let v0 = balls.map(|b| b[1] - b[3]).min()
+  let v1 = balls.map(|b| b[1] + b[3]).max()
+  let w = to_long(Math.ceil((u1 - u0) / s)) + 2 * MARGIN
+  let h = to_long(Math.ceil((v1 - v0) / s)) + 2 * MARGIN
+  # the image centred on the shadow
+  let iu = (u0 + u1 - w * s) / 2.0
+  let iv = (v0 + v1 - h * s) / 2.0
+  # each texel's longest ray in a sphere, up from its middle toward the sun
+  # (along -u and up)
+  let path = repeat(w * h, 0.0)
+  for (bu, bv, by, r) in balls {
+    let mid = foot((bu, bv, by, r))
+    let i0 = Math.max(0, to_long(Math.floor((mid - r * stretch - iu) / s)))
+    let i1 = Math.min(w - 1, to_long(Math.floor((mid + r * stretch - iu) / s)))
+    let j0 = Math.max(0, to_long(Math.floor((bv - r - iv) / s)))
+    let j1 = Math.min(h - 1, to_long(Math.floor((bv + r - iv) / s)))
+    for j in j0..j1 + 1 {
+      let dv = bv - (iv + (j + 0.5) * s)
+      for i in i0..i1 + 1 {
+        let du = bu - (iu + (i + 0.5) * s)
+        # along the ray (-ce, 0, se) to the sphere's middle, and how far
+        # the ray passes from it
+        let t = -du * ce + by * se
+        let d2 = du * du + dv * dv + by * by - t * t
+        continue if d2 >= r * r
+        let half = Math.sqrt(r * r - d2)
+        # the part above the base: the ray starts on it
+        let l = t + half - Math.max(t - half, 0.0)
+        let k = j * w + i
+        path[k] = Math.max(path[k], l) if l > 0.0
+      }
+    }
+  }
+  let thin = THIN * heap.h
+  mut kept = path.map(|l| SHADE * (1.0 - Math.exp(-l / thin)))
+  for _ in range(BLUR) {
+    kept = blurred(kept, w, h)
+  }
+  let px = kept.map(|k| CLEAR | to_long(Math.round(255.0 * k)))
+  let at = |u, v| (u * ux + v * vx, u * uy + v * vy)
+  let (eu, ev) = (iu + w * s, iv + h * s)
+  {
+    w,
+    h,
+    px,
+    corners: [at(iu, iv), at(eu, iv), at(eu, ev), at(iu, ev)],
+    middle: at((iu + eu) / 2.0, (iv + ev) / 2.0),
+  }
+}
+
+# The image `v` (w x h, rows of w) blurred once by [1 2 1] / 4 along its
+# rows and its columns, clear past its edges
+fn blurred(v, w, h) {
+  let rows = repeat(w * h, 0.0)
+  for j in range(h) {
+    let o = j * w
+    for i in range(w) {
+      let l = i > 0 ? v[o + i - 1] : 0.0
+      let r = i + 1 < w ? v[o + i + 1] : 0.0
+      rows[o + i] = (l + 2.0 * v[o + i] + r) / 4.0
+    }
+  }
+  let out = repeat(w * h, 0.0)
+  for j in range(h) {
+    let o = j * w
+    for i in range(w) {
+      let d = j > 0 ? rows[o - w + i] : 0.0
+      let u = j + 1 < h ? rows[o + w + i] : 0.0
+      out[o + i] = (d + 2.0 * rows[o + i] + u) / 4.0
+    }
+  }
+  out
+}
+
+# The ground the shadows are laid on, as drawn: within the area the 100 m
+# grid of `terrain` (world/terrain.cul's Terrain) alone, its coarse_height;
+# beyond it the ground beyond's own (`beyond`: world/far.cul's Ground), and
+# past that, where nothing is drawn, the grid's edge carried outward. A
+# shadow's piece is hundreds of metres across, far coarser than the
+# airports' finer grids and the cut cells' shores and benches; and asking
+# the cut cells all round the sky would turn over the few tiles of them a
+# flight keeps (world/cut.cul's KEEP), each read from its file again.
+class Grids {
+  new(@terrain, @beyond) {}
+
+  height(x, y) {
+    return @terrain.coarse_height(x, y) if area.contains(x, y)
+    @beyond.height(x, y) ?? @terrain.coarse_height(x, y)
+  }
+}
+
+# Whether the sun of `light` (facade.Light) casts clouds' shadows: it is up,
+# and higher than SUN_MIN
+fn falls(light) {
+  shadowm.falls(light) && light.z >= Math.sin(SUN_MIN * units.D2R)
+}
+
+# Where in its image the corner (i, j) of a shadow's pieces is, a share of
+# the way across (a) and down (b), and its place in the mesh of a shadow
+let SIDE = PIECES + 1
+let CORNERS = range(SIDE * SIDE).map(fn (p) {
+  (to_float(p % SIDE) / PIECES, to_float(p / SIDE) / PIECES)
+}).collect()
+# a shadow's triangles in its mesh: two a piece, counterclockwise seen from
+# above, as its image's corners are
+let TRIANGLES = range(PIECES * PIECES).flat_map(fn (q) {
+  let a = q / PIECES * SIDE + q % PIECES
+  [a, a + 1, a + SIDE + 1, a, a + SIDE + 1, a + SIDE]
+}).collect()
+
+# a shadow's corners in a mesh, and the shadows a mesh holds
+let EACH = SIDE * SIDE
+let MOST = 65535 / EACH
+
+# The block asked by `req` (Shadows.ask's: {block, made, middle, heaps:
+# [{id, x, y, w, h, key}]}) built in the sun of `light` on a base `base`
+# metres up, to be laid: {block, made, middle, shadows ([{corners,
+# middle, reach}], about the block's middle on the base), png (their images
+# in one), uvs, indices (packed: a mesh's, the same wherever it is laid)}.
+# `kept` holds the images made before ({"s:" heap id: image's}), used again
+# and this request's kept. Values only: render/cloud_worker.cul builds it
+# on its thread.
+fn built(req, light, base, kept) {
+  let hs = req.heaps
+  throw "cloud_shadow: {hs.size()} shadows in a block, a mesh holds {MOST}" if hs.size() >
+    MOST
+  let images = hs.map(fn (h) {
+    let key = "s:{h.id}"
+    kept[key] ??= image(h, light)
+    kept[key]
+  })
+  let atlas = cloudscape.atlas(images)
+  let (ox, oy) = req.middle
+  let shadows = range(hs.size()).map(fn (n) {
+    let (h, img) = (hs[n], images[n])
+    let (hx, hy) = (h.x - ox, h.y - oy)
+    let (x0, y0) = img.corners[0]
+    let (x1, y1) = img.corners[1]
+    let (x3, y3) = img.corners[3]
+    {
+      corners: CORNERS.map(|(
+        ca,
+        cb,
+      )| (
+        hx + x0 + ca * (x1 - x0) + cb * (x3 - x0),
+        hy + y0 + ca * (y1 - y0) + cb * (y3 - y0),
+        base,
+      )),
+      middle: (hx + img.middle[0], hy + img.middle[1], base),
+      reach: h.w / 2.0,
+    }
+  }).collect()
+  let (aw, ah) = (to_float(atlas.w), to_float(atlas.h))
+  let uvs = []
+  for n in range(hs.size()) {
+    let img = images[n]
+    let (ax, ay) = atlas.at[n]
+    let (u0, u1) = (ax / aw, (ax + img.w) / aw)
+    let (v0, v1) = (ay / ah, (ay + img.h) / ah)
+    for (ca, cb) in CORNERS {
+      uvs.extend([u0 + ca * (u1 - u0), v0 + cb * (v1 - v0)])
+    }
+  }
+  let indices = range(hs.size())
+    .flat_map(|q| TRIANGLES.map(|t| EACH * q + t))
+    .collect()
+  {
+    block: req.block,
+    made: req.made,
+    middle: req.middle,
+    shadows,
+    png: pngw.image({...atlas, px: atlas.px.map(|p| p == 0 ? CLEAR : p)}),
+    uvs: String.pack('f32', uvs),
+    indices: String.pack('u16', indices),
+  }
+}
+
+class Shadows {
+  # The shadows of heaps on a base `base` metres up in the sun of `light`
+  # (facade.Light), one that casts them (falls)
+  new(@light, @base) {
+    # the blocks asked to be built, by the field's made they were asked at
+    @asked = {}
+    # the blocks built: {id: {made (the field's block's), middle (x, y),
+    # shadows ([{corners, middle, reach, ground}], about the block's
+    # middle), laid (how far the air had gone when laid, nil: not since
+    # built)}}
+    @blocks = {}
+  }
+
+  # The blocks of `blocks` (cloud_field's) to ask to be built, as they are
+  # not asked as they are now, and those asked or built that it no longer
+  # holds: {build, gone} (ids, in order).
+  stale(blocks) {
+    let build = blocks
+      .values()
+      .filter(|b| @asked.get(b.id, nil) != b.made)
+      .map(|b| b.id)
+      .collect()
+      .sorted()
+    let had = @asked.keys().filter(|id| !blocks.has(id))
+    {build, gone: had.sorted()}
+  }
+
+  # Whether a block of `blocks` (cloud_field's) has heaps whose shadows are
+  # not built
+  holes(blocks) {
+    blocks.values().any(|b| @blocks.get(b.id, nil)?.made != b.made)
+  }
+
+  # Let the block `id` go.
+  drop(id) {
+    @asked.remove(id)
+    @blocks.remove(id)
+  }
+
+  # The request that builds the block `b` (cloud_field's: {id, middle,
+  # heaps, made}) of the heaps `heaps` (the field's) as it is now (built's)
+  ask(b, heaps) {
+    @asked[b.id] = b.made
+    let hs = b.heaps.keys().sorted().map(fn (hid) {
+      let h = heaps[hid]
+      {id: hid, x: h.x, y: h.y, w: h.w, h: h.h, key: h.key}
+    })
+    {block: b.id, made: b.made, middle: b.middle, heaps: hs}
+  }
+
+  # The block `a` (built's) taken, to be laid: {png, uvs, indices}; nil when
+  # it is let go or asked again since.
+  take(a) {
+    return nil if @asked.get(a.block, nil) != a.made
+    @blocks[a.block] = {
+      made: a.made,
+      middle: a.middle,
+      shadows: a.shadows.map(|s| {...s, mut ground: 0.0}),
+      mut laid: nil,
+    }
+    {png: a.png, uvs: a.uvs, indices: a.indices}
+  }
+
+  # How far the air, gone (dx, dy) since the flight began, has carried
+  # the block `b` since it was laid (Math.inf: not laid)
+  carried(b, (gx, gy)) {
+    return Math.inf if b.laid == nil
+    let (x, y) = b.laid
+    Math.sqrt((gx - x) * (gx - x) + (gy - y) * (gy - y))
+  }
+
+  # The blocks to lay, the air gone (dx, dy): every one not laid since
+  # built or forgotten, else the one carried farthest if STEP_M or more;
+  # `every`: every one STEP_M off or more
+  due(gone, *, every = false) {
+    let off = {}
+    for id, b in @blocks {
+      off[id] = self.carried(b, gone)
+    }
+    let far = off.keys().filter(|id| off[id] >= STEP_M).sorted()
+    return far if every
+    let never = far.filter(|id| off[id] == Math.inf)
+    return never unless never.empty()
+    return [] if far.empty()
+    [far.max_by(|id| off[id])]
+  }
+
+  # The farthest the air, gone (dx, dy), has carried a block since it was
+  # laid (Math.inf: one not laid; 0 with none)
+  behind(gone) {
+    mut most = 0.0
+    for b in @blocks.values() {
+      most = Math.max(most, self.carried(b, gone))
+    }
+    most
+  }
+
+  # Block `id` laid on `ground` (height(x, y): Grids), the air gone (dx,
+  # dy) since the flight began: {positions (f32, Scene's axes about the
+  # block's middle in the air, at sea level), colours (u8 RGBA, what each
+  # shadow multiplies the ground by)}, its shadows' pieces' corners in the
+  # order of its uvs.
+  lay(id, gone, ground) {
+    let b = @blocks[id]
+    b.laid = gone
+    # where the block's middle lies on the ground
+    let (ex, ey) = (b.middle[0] + gone[0], b.middle[1] + gone[1])
+    let pos = []
+    let rgb = []
+    for sh in b.shadows {
+      let (mx, my, mz) = sh.middle
+      let at = shadowm.cast((ex + mx, ey + my, mz), sh.ground, @light, ground)
+      sh.ground = at[2]
+      let plane = shadowm.ground_plane(at, @light, ground, sh.reach)
+      # a slope turned from the sun so steeply that the plane would go
+      # under it is in its own shade: the shadow lies level, and adds none
+      let (
+        nx,
+        ny,
+        nz,
+      ) = plane == nil ? (0.0, 0.0, 1.0) : shadowm.plane_normal(plane)
+      let (
+        r,
+        g,
+        bl,
+      ) = plane == nil ? (255, 255, 255) : @light.shadowed(nx, ny, nz)
+      # where each corner's ray meets the plane (shadow.cast_plane, from the
+      # block's middle), then down onto the ground: off the ray by the
+      # ground's rise over the plane over the sun's slope, tens of metres
+      # under a shadow softened over a texel of a hundred
+      let ((ax, ay, az), gx, gy) = plane ?? (at, 0.0, 0.0)
+      let (lx, ly) = (@light.x, @light.y)
+      let along = @light.z - gx * lx - gy * ly
+      let base = -az - gx * (ex - ax) - gy * (ey - ay)
+      for (cx, cy, cz) in sh.corners {
+        let t = (cz + base - gx * cx - gy * cy) / along
+        let (x, y) = (cx - lx * t, cy - ly * t)
+        let z = ground.height(ex + x, ey + y) + shadowm.LIFT_M
+        # in Scene's axes (render/space.cul's scene)
+        pos.push(x)
+        pos.push(z)
+        pos.push(-y)
+        rgb.push(r)
+        rgb.push(g)
+        rgb.push(bl)
+        rgb.push(255)
+      }
+    }
+    {positions: String.pack('f32', pos), colours: String.pack('u8', rgb)}
+  }
+}
+
+export {ACROSS, SHADE, SUN_MIN, PIECES, STEP_M, LATE_M, image, built, Grids, Shadows, falls}

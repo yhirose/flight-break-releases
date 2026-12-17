@@ -1,0 +1,215 @@
+# Bake the map into one image of the area,
+# world/data/map.png: tile by tile, the land, the water and its shore, the
+# airports' pavement, the roads and bridges by their kind of line, the
+# runways and the landmarks, as render/art/map.toml has them and in its
+# order; the cells that are no tile are beyond the area. The flight's screen
+# cuts the map round the aircraft each frame (render/map.cul).
+#
+#   culebra --jit tools/map.cul        (tools/data.sh runs it)
+#
+# The map lies as render/map_view.cul texel puts it: MAP_PX pixels a tile,
+# north up, the grid and a ring of one cell round it. A pixel is what is at
+# its centre, but for the water and the pavement, which count a grid of
+# SUB x SUB points in it: all water is water, some is the shore, so a coast
+# is a line and so is a river narrower than a pixel. A line takes the pixels
+# whose centres are within half its width of it (half a pixel at least, so
+# a line has no gaps). The tiles are baked in parallel, each on its own; the
+# same assets give the same image. The image is indexed by kind: pixel `i`
+# is KINDS[i], in its colour (two kinds may share one).
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import geo from '../world/geo.cul'
+import poly from '../world/polygon.cul'
+import runways from '../world/runways.cul'
+import landmarks from '../render/landmarks.cul'
+import view from '../render/map_view.cul'
+import common from './lib/common.cul'
+import decks from './lib/decks.cul'
+import notes from './lib/notes.cul'
+import pngw from '../render/png.cul'
+import raster from './lib/raster.cul'
+
+let ART = view.ART
+let P = view.MAP_PX
+let RES = view.MAP_RES
+let SUB = 4
+
+# The kinds a pixel can be, in the order they are drawn over each other
+# (render/map_view.cul's KINDS, with their colours): the image's palette, and
+# what the counts of the notes are kept by
+let LINES = ART.line
+let KINDS = view.KINDS.map(|k| k.kind)
+let KIND = range(KINDS.size()).map(|i| (KINDS[i], i)).to_object()
+
+let WATER = data.load('water.bin')
+let ROADS = data.load('roads.bin')
+# every airport's pavement pieces, each ring with its box
+let PAVEMENT = data
+  .pavement(data.load('pavement.bin'))
+  .values()
+  .flat_map(|pieces| pieces.map(|p| {ring: p.ring, box: poly.extent(p.ring)}))
+  .collect()
+# each runway once: its threshold, its far end and its half width
+let RUNWAYS = runways.ENDS.values().filter(|e| e.ux > 0.0 ||
+  e.ux == 0.0 && e.uy > 0.0).map(fn (e) {
+  let (x1, y1) = e.along(e.len)
+  {pts: [e.x, e.y, x1, y1], half: e.width_m / 2.0}
+}).collect()
+# the bridges' decks, closed, each with its box
+let DECKS = decks.rings().map(|r| {ring: r + [r[0], r[1]], box: poly.extent(r)})
+# where each landmark that is no bridge stands
+let MARKS = landmarks
+  .ALL
+  .filter(|e| !e.bridge)
+  .map(|e| geo.to_xy(e.at[0], e.at[1]))
+
+# Whether boxes (x0, x1, y0, y1) `a` and `b` overlap.
+fn overlap((ax0, ax1, ay0, ay1), (bx0, bx1, by0, by1)) {
+  ax0 <= bx1 && bx0 <= ax1 && ay0 <= by1 && by0 <= ay1
+}
+
+# The share of each pixel of a tile that the polygons `rings_list` (each a
+# polygon's rings, in the tile's pixels) cover, as counts of its SUB x SUB
+# points: a point any polygon covers counts once.
+fn coverage(rings_list) {
+  let n = P * SUB
+  let hit = repeat(n * n, false)
+  for rings in rings_list {
+    let fine = rings.map(|r| r.map(|v| v * to_float(SUB)))
+    raster.spans(n, n, fine, fn (row, c0, c1) {
+      for c in c0..=c1 {
+        hit[row * n + c] = true
+      }
+    })
+  }
+  let counts = repeat(P * P, 0)
+  for row in 0..n {
+    for c in 0..n {
+      counts[row / SUB * P + c / SUB] += 1 if hit[row * n + c]
+    }
+  }
+  counts
+}
+
+# Set the pixels of a tile within `half` pixels of polyline `pts` (the
+# tile's pixels) to `kind`.
+fn stroke(px, pts, half, kind) {
+  for i in 0..pts.size() / 2 - 1 {
+    let (
+      ax,
+      ay,
+      bx,
+      by,
+    ) = (pts[2 * i], pts[2 * i + 1], pts[2 * i + 2], pts[2 * i + 3])
+    let c0 = Math.max(0, to_long(Math.floor(Math.min(ax, bx) - half)))
+    let c1 = Math.min(P - 1, to_long(Math.ceil(Math.max(ax, bx) + half)))
+    let r0 = Math.max(0, to_long(Math.floor(Math.min(ay, by) - half)))
+    let r1 = Math.min(P - 1, to_long(Math.ceil(Math.max(ay, by) + half)))
+    for r in r0..=r1 {
+      for c in c0..=c1 {
+        let d = poly.seg_dist(
+          to_float(c) + 0.5,
+          to_float(r) + 0.5,
+          ax,
+          ay,
+          bx,
+          by,
+        )
+        px[r * P + c] = kind if d <= half
+      }
+    }
+  }
+}
+
+# The kinds of tile `k`'s pixels, row by row from its north edge.
+fn bake(k) {
+  let (ox, oy) = area.tile_origin(k)
+  let top = oy + area.TILE
+  let box = (ox - RES, ox + area.TILE + RES, oy - RES, top + RES)
+  let to_px = |pts| raster.project(pts, ox, top, RES)
+  let px = repeat(P * P, KIND.land)
+  let full = SUB * SUB
+  let wet = coverage(data.polygons(WATER, k).map(|p| p.rings.map(to_px)))
+  for i in 0..P * P {
+    px[i] = KIND.water if wet[i] == full
+    px[i] = KIND.shore if wet[i] > 0 && wet[i] < full
+  }
+  let paved = coverage(PAVEMENT
+    .filter(|p| overlap(p.box, box))
+    .map(|p| [to_px(p.ring)]))
+  let share = to_long(Math.ceil(ART.airport.pavement_share * full))
+  for i in 0..P * P {
+    px[i] = KIND.pavement if paved[i] >= share
+  }
+  # the roads of the tiles round it too: a line wider than a pixel reaches
+  # into this tile from a piece of the next
+  let roads = area.around(k).flat_map(|n| data.roads(ROADS, n))
+  for l in LINES {
+    let half = Math.max(0.5, l.px / 2.0)
+    let kind = KIND[l.kind]
+    let (classes, least) = (l.get('classes', []), l.get('min_length_m', 0.0))
+    let bridges = l.get('bridges', false)
+    for r in roads.filter(|r| classes.contains(r.class) && (r.bridge || !bridges) && r.length >= least) {
+      stroke(px, to_px(r.pts), half, kind)
+    }
+    if l.get('decks', false) {
+      for d in DECKS {
+        stroke(px, to_px(d.ring), half, kind) if overlap(d.box, box)
+      }
+    }
+  }
+  for rw in RUNWAYS {
+    stroke(px, to_px(rw.pts), Math.max(0.5, rw.half / RES), KIND.runway)
+  }
+  let dot = ART.landmark.px
+  for (x, y) in MARKS {
+    let (u, v) = ((x - ox) / RES, (top - y) / RES)
+    # the dot's middle on the landmark
+    let lo = (to_float(dot) - 1.0) / 2.0
+    let (c0, r0) = (to_long(Math.floor(u - lo)), to_long(Math.floor(v - lo)))
+    for r in Math.max(0, r0)..Math.min(P, r0 + dot) {
+      for c in Math.max(0, c0)..Math.min(P, c0 + dot) {
+        px[r * P + c] = KIND.landmark
+      }
+    }
+  }
+  px
+}
+
+let t0 = Time.monotonic()
+let tiles = Parallel.map(area.TILES, |k| {k, px: bake(k)})
+let (w, h) = (view.MAP_W, view.MAP_H)
+let kinds = repeat(w * h, KIND.beyond)
+for t in tiles {
+  let (c0, r0) = view.corner(t.k)
+  for r in 0..P {
+    for c in 0..P {
+      kinds[(r0 + r) * w + c0 + c] = t.px[r * P + c]
+    }
+  }
+}
+# each row its filter byte (0, none) and its kinds, which index the palette
+let raw = range(h)
+  .map(|r| String.pack('u8', [0] + kinds.slice(r * w, (r + 1) * w)))
+  .collect()
+  .join('')
+let bytes = pngw.encode(w, h, pngw.INDEXED, raw, plte: view.plte(0.0), level: 9)
+FS.write("{common.DATA}/map.png", bytes)
+let counts = repeat(KINDS.size(), 0)
+for i in kinds {
+  counts[i] += 1
+}
+notes.write(
+  'map',
+  {
+    made_by: 'tools/map.cul',
+    from: 'water.bin, roads.bin, pavement.bin, runways.toml, render/art/landmarks, render/art/map.toml',
+    px_per_tile: P,
+    metres_per_pixel: RES,
+    width: w,
+    height: h,
+    pixels: range(KINDS.size()).map(|i| (KINDS[i], counts[i])).to_object(),
+  },
+)
+println("map.png: {w} x {h}, {bytes.size()} bytes, {Time.monotonic() - t0:.1f} s")

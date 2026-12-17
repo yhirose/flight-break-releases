@@ -1,0 +1,741 @@
+# The buildings of the whole area on screen.
+# Each 2 km tile of world/area.cul shows one set of detail by its distance
+# from the eye (render/city.cul's TIERS: facade tiles on the real outline, the
+# outline in the facade's far colours, boxes of 100 m, boxes of 200 m), the
+# same colours at each, so a building keeps its colour as it goes from windows
+# to a box.
+#
+# The set is chosen by render/detail.cul's rule (finer at once, coarser only
+# past a margin); `warp` forgets where the eye came from: a fixed view, a
+# restart, is chosen as it would be from nothing.
+#
+# Far off, the tiles' boxes go on screen in patches (render/patches.cul,
+# city.SETS): the tiles of a patch are one set of meshes, each tile's boxes
+# as alone, a node a mesh for the lot, as the terrain's patches are. The far
+# outlines and the boxes under them stay a tile each: the outlines a node a
+# mesh of each plot of the tile, the boxes a node for the tile (below).
+#
+# A patch is made on threads of their own (render/city_worker.cul, as many
+# as the machine's profile says: a tile of Midtown is half a second of work,
+# which a frame cannot spare, and the tiles within 7 km of a start some 20 s
+# of one thread's), what
+# is most wrong first (render/patches.cul's missing: a hole, first as boxes,
+# and a tile that wants real outlines and is not on screen as them; then the
+# nearest set that only replaces what is on screen), a few requests ahead.
+# Where the boxes afar are made ahead (render/boxes.cul), a hole is a few
+# milliseconds of the thread's work and every hole is covered first, in view
+# and then out of it (render/city.cul's COVER_FIRST): the area is covered
+# within seconds of a start, and then the boxes about the eye give way to
+# their outlines. Where they are not, the thread sums each tile's buildings
+# up, and a hole is weighed against the stand-ins by error over distance
+# (city.ERRORS), so the boxes about the eye give way before the holes far off
+# are covered. The city makes in render/budget.cul's time as wrong as the
+# screen is where it most wants making (render/patches.cul's rank): with the
+# boxes made ahead, among the parts with a hole until the area is covered,
+# and then, while a tile by the eye is not on screen as the outlines it wants,
+# before the parts that only make the screen finer. The frame sends, receives
+# and loads the meshes, in its share of render/budget.cul's time: a patch
+# the eye has moved on from is let go when it comes. With no deadline (a
+# shot, a warp) the patches are made before the call returns, whole, asked
+# of the threads one at a time and waited for (so on one of them): they alone
+# read the buildings. What is asked and handed
+# over is kept by render/city_worker.cul's Requests, which tests read; this
+# file gives it the nodes to load and let go of. What is on screen stays
+# until what replaces it is whole (render/patches.cul's settle), and then
+# goes. Memory follows what is near, not what has been flown over nor the
+# size of the area.
+#
+# The far outlines and the boxes under them are dithered across a band
+# (render/city.cul's FADES), the outlines made a plot of the tile at a time
+# (city.PLOTS), each plot's mesh a node about its own middle. A mesh of
+# theirs the band does not reach is drawn as the dither would leave it
+# without it (city.band_state): this side of the band the outlines in the
+# material of colours alone and the boxes not at all, past it the boxes in
+# that material and the outlines not at all.
+#
+# The landmarks (render/landmarks.cul) take the place of the footprints under
+# them at every set, and are drawn whatever the distance (`Landmarks`).
+#
+#   let city = Buildings(view, light, root, paint)    # light: render/daytime.cul's, a time's; paint: render/road_paint.cul's
+#   city.choose(eye, fwd)    # every frame, the eye and the way it looks
+#   city.make(until)         # then, until a deadline (render/budget.cul)
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import boxes from './boxes.cul'
+import city from './city.cul'
+import cw from './city_worker.cul'
+import detail from './detail.cul'
+import facade from './facade.cul'
+import fr from './frame.cul'
+import landmark from './landmark.cul'
+import lamps from './lamps.cul'
+import landmarks from './landmarks.cul'
+import lens from './lens.cul'
+import patches from './patches.cul'
+import profile from './profile.cul'
+import space from './space.cul'
+
+let HALF = area.TILE / 2.0
+# How far the eye moves before the band's meshes are judged again
+# (Buildings.band): each is held to its dithered material this many metres
+# early, so that what it draws meanwhile is still what its dither would.
+let BAND_SLACK_M = 50.0
+
+# how far apart two points (x, y, z) are
+fn apart((ax, ay, az), (bx, by, bz)) {
+  let (dx, dy, dz) = (ax - bx, ay - by, az - bz)
+  Math.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+# A patch as {x, y, z, r, d}: its ground's centre, the radius round it, and
+# its distance from the eye (what bare() and behind() give).
+fn disc(p) {
+  {x: p.cx, y: p.cy, z: 0.0, r: p.size / Math.sqrt(2.0), d: p.d}
+}
+
+# The request for render/city_worker.cul that makes `m` (one of the patches'
+# missing()), of `tiles` (Buildings' tiles).
+fn request(tiles, m, id) {
+  let p = m.p
+  let parts = iota(p.tiles.size()).map(|n| {
+    let t = tiles[p.tiles[n]]
+    {k: t.k, tier: city.SETS[m.tiers[n]].set, cx: t.cx, cy: t.cy}
+  })
+  {id, parts, cx: p.cx, cy: p.cy}
+}
+
+# The patch `p` made as `key`, from an answer, ready to hand to the screen.
+fn made(p, key, answer) {
+  let meshes = answer.meshes
+  let queue = meshes.keys().flat_map(|kind| meshes[kind].map(|m| (kind, m)))
+  {
+    patch: p,
+    key: key,
+    queue,
+    nodes: [],
+    # what its meshes hold on the GPU, about: their buffers' bytes
+    # (render/patches.cul's Held weighs it)
+    bytes: queue.map(|(_, m)| cw.BLOBS.map(|b| m[b]?.size() ?? 0).sum()).sum(),
+  }
+}
+
+# What a mesh of kind `base` (render/city.cul's packs'; a dotted wall's, its
+# plain kind: city.kind_parts) is, for the tools that count what is drawn:
+# the facades' tiles on the real outlines, the far outlines, the boxes under
+# them in their band, or the boxes afar.
+fn part_of(base) {
+  cond {
+    base == 'all' => 'boxes',
+    base == 'fade_out' => 'outlines',
+    base == 'fade_in' => 'under',
+    _ => 'facades',
+  }
+}
+
+# Mesh `m` (render/city.cul's) into `node`, which is returned: its positions
+# are steps of the mesh's unit, which the node's scale turns into metres, or
+# metres as they are (a mesh with no unit).
+fn fill(node, m) {
+  if m.unit == nil {
+    node.load(m.positions, m.indices, uvs: m.uvs, colours: m.colours)
+  } else {
+    node
+      .scale(m.unit)
+      .load(
+        m.positions,
+        m.indices,
+        uvs: m.uvs,
+        colours: m.colours,
+        positions_as: 'i16',
+      )
+  }
+  node
+}
+
+# Load a mesh of `h` (made()'s) on screen under `place` (a node, or the
+# view), hidden (a mesh of 65535 vertices
+# is a few milliseconds to load); once all are, what render/patches.cul's
+# put() takes.
+fn load(place, mats, h) {
+  if !h.queue.empty() {
+    let (kind, m) = h.queue.remove_at(0)
+    # (where its vertices are about: the patch's centre, or its plot's)
+    let (ox, oy, oz) = space.scene(m.cx, m.cy, 0.0)
+    let node = fill(place.add_mesh().material(mats[kind]).move(ox, oy, oz), m)
+    node.hide()
+    let (base, style) = city.kind_parts(kind)
+    h.nodes.push({
+      node: node,
+      tris: m.triangles,
+      part: part_of(base),
+      # where it stands in the world, and its farthest vertex from there at
+      # height 0, as Scene culls it (an outline may reach past its square)
+      x: m.cx,
+      y: m.cy,
+      r: node.bound_radius() * (m.unit ?? 1.0),
+      # the band's kind it is made as (render/city.cul's FADES; nil: none),
+      # its materials dithered and whole (a dotted wall's of its style), and
+      # how it is drawn (city.band_state; Buildings.band keeps it)
+      fades: city.FADES.has(base) ? base : nil,
+      dithered: kind,
+      whole: style == nil ? 'all' : city.dots_kind('all', style),
+      mut state: 'band',
+    })
+  }
+  return nil if !h.queue.empty()
+  {nodes: h.nodes, banded: h.nodes.any(|n| n.fades != nil), bytes: h.bytes}
+}
+
+# Tile `l` (facade's tile) as an image
+fn image(l) {
+  let img = Scene.Image.new(l.px, l.px)
+  for y in 0..l.px {
+    for x in 0..l.px {
+      let (r, g, b) = l.pixels[y * l.px + x]
+      img.pixel(x, y, r, g, b)
+    }
+  }
+  img
+}
+
+# A style's night levels (facade.night_levels) as images, from them laid
+# out (facade.night_bays): each level's kinds of bay made as images and
+# copied into it a bay at a time (facade.placed), so the start of a time
+# with lamps does not set its walls' 700,000 pixels one at a time
+fn night_images(levels) {
+  levels.map(|l| {
+    let kinds = l.kinds.map(image)
+    let px = l.kinds[0].px * l.across
+    let img = Scene.Image.new(px, px)
+    for (kind, x0, y0) in facade.placed(l) {
+      img.blit(kinds[kind], x0, y0)
+    }
+    img
+  })
+}
+
+# Levels' images as a texture: dots up close (their edges blended by
+# coverage, as the ground's), from afar the most common colour of a block
+# (a night's lit walls: the mean)
+fn texture_of(view, levels, bias, reads) {
+  view
+    .texture_mips(levels, true)
+    .filter('point_coverage')
+    .mip_bias(bias)
+    .anisotropy(reads)
+    .wrap('repeat')
+}
+
+# The texture of `style`'s night tile in `light` (its windows all dark with
+# `lit` false)
+fn night_texture(view, style, light, *, lit = true) {
+  texture_of(
+    view,
+    night_images(facade.night_bays(style, light, lit:)),
+    lamps.look().windows.mip_bias,
+    lamps.look().windows.anisotropy,
+  )
+}
+
+# The materials in `light` (facade.Light): a textured one a style and for the
+# roofs, a white one for the meshes of colours alone ('all'), shared by the
+# city and the landmarks, another for the landmarks' thin members ('thin'),
+# keeping the share of their pixels their alpha says (landmark.OPAQUE), and
+# one more a kind that fades with distance
+# (render/city.cul's FADES): the far outlines and the boxes under them,
+# dithered out and in across the band where one gives way to the other (its
+# layers), the boxes' band led so no pixel keeps neither, and what stands on a
+# roof close up. A style whose windows are lit in that light wears its night's
+# tile (facade.night_tile), render/art/lights.toml's [windows] `bays` a side,
+# its levels the mean of the tile so the lit windows go on glowing from afar,
+# read [windows] `mip_bias` levels coarser than its size on screen picks and
+# along a slanted footprint with [windows] `anisotropy` reads. The other textured ones (the day's styles and the
+# roofs) are read along it with facade.ANISOTROPY. The landmarks' lane
+# markings (landmark.MARK_KIND and a line) wear `paint`, the ground's roads'
+# (render/road_paint.cul's, which render/terrain.cul makes).
+fn materials(view, light, paint, *, nights = nil) {
+  let texture = |levels, bias, reads| texture_of(view, levels, bias, reads)
+  let textured = |tex| view
+    .add_material()
+    .texture(tex)
+    .unlit()
+    .fog(true)
+    .casts_shadow(false)
+  let plain = || view
+    .add_material()
+    .rgb(255, 255, 255)
+    .unlit()
+    .fog(true)
+    .casts_shadow(false)
+  let mats = {
+    roof: textured(texture(
+      facade.mode_levels(facade.roof_pixels()).map(image),
+      0.0,
+      facade.ANISOTROPY,
+    )),
+    all: plain(),
+    thin: plain().alpha_to_coverage(),
+  }
+  for kind in city.FADES.keys() {
+    mats[kind] = plain()
+  }
+  for style in facade.STYLES {
+    if light.glows(style) {
+      let tex = night_texture(view, style, light)
+      nights[style] = tex if nights != nil
+      mats[style] = textured(tex).uv(
+        1.0 / lamps.look().windows.bays,
+        1.0 / lamps.look().windows.bays,
+      )
+      continue
+    }
+    let tex = texture(
+      facade.day_levels(style).map(image),
+      0.0,
+      facade.ANISOTROPY,
+    )
+    let day = || textured(tex).uv(1.0 / facade.DOTS, 1.0 / facade.DOTS)
+    mats[style] = day()
+    # the far outlines' dotted walls (city.dotted): going across the band as
+    # the outlines do, and whole this side of it in a material of their own
+    if facade.dotted(style) {
+      let dots = |under| city.dots_kind(under, style)
+      mats[dots(city.PLOTTED)] = day()
+      mats[dots('all')] = day()
+    }
+  }
+  # the lane markings on the bridges' decks, as on the ground's roads
+  for line, m in paint {
+    mats["{landmark.MARK_KIND}{line}"] = m
+  }
+  faded(mats, 1.0)
+  mats
+}
+
+# Fade materials `mats` (materials') of the kinds that fade with distance as
+# the buildings are seen `s` times larger (render/lens.cul's magnified):
+# each farther by that much, where the tiles in view reach (city.FADES are
+# as seen unzoomed)
+fn faded(mats, s) {
+  for kind, (gone, whole) in city.FADES {
+    mats[kind].distance_fade(gone * s, whole * s)
+  }
+  let (out_gone, out_whole) = city.FADES[city.PLOTTED]
+  for style in facade.STYLES {
+    mats
+      .get(city.dots_kind(city.PLOTTED, style), nil)
+      ?.distance_fade(out_gone * s, out_whole * s)
+  }
+}
+
+# The landmarks on screen (render/landmarks.cul, made by render/landmark.cul):
+# always drawn, at every distance. Their walls are a mesh a kind for all of
+# them; the thin members (spires, cables, trusses) a mesh a landmark, each
+# member widened about its axis to stay landmark.THIN_PX wide afar and drawn
+# as much fainter, the mesh made again when the eye has moved enough
+# to change a member's widening by a tenth or so. With `glow` {root, mat},
+# the node the lights that shine of themselves hang from (at a time with
+# lamps) and their material (render/lamps.cul's), the
+# lamps hung on its members (landmark.cul's `hang`, a bridge's necklace)
+# too, a node a landmark and a width under it, made again with the members
+# they hang on, so they stay clear of them as they are drawn.
+class Landmarks {
+  new(place, mats, marks, light, *, amount = 1.0, glow = nil) {
+    let n = Math.max(marks.size(), 1)
+    let cx = marks.map(|m| m.x).sum() / n
+    let cy = marks.map(|m| m.y).sum() / n
+    let made = landmark.make(marks, light, cx, cy, amount:)
+    let (ox, oy, oz) = space.scene(cx, cy, 0.0)
+    # {node, x, y, z, r, tris}: what `shown` reports
+    @walls = []
+    for kind, meshes in made.walls {
+      for m in meshes {
+        let node = fill(
+          place.add_mesh().material(mats[kind]).move(ox, oy, oz),
+          m,
+        )
+        @walls.push({node, x: cx, y: cy, z: 0.0, r: made.r, tris: m.triangles})
+      }
+    }
+    @glow = glow
+    # a landmark's thin members: {node, joined, widening (its members'
+    # widenings as the eye moves), x, y, r (the joined mesh's reach, and the
+    # widest member's half width), tris, mark, lamps (the nodes of the lamps
+    # hung on them)}
+    @thin = landmark.thin_sets(made.thin, marks).map(|set| {
+      let (m, j) = (set.mark, set.joined)
+      let (sx, sy, sz) = space.scene(m.x, m.y, 0.0)
+      {
+        node: place.add_mesh().material(mats['thin']).move(sx, sy, sz),
+        joined: j,
+        widening: landmark.Widening(j, fr.FOCAL),
+        x: m.x,
+        y: m.y,
+        mut r: j.reach,
+        tris: j.triangles,
+        mark: m,
+        mut lamps: [],
+      }
+    })
+  }
+
+  # The lamps hung on `g`'s members made again for their widenings `built`
+  # (none without a glow, or none hung)
+  rehang(g, built) {
+    return if @glow == nil || g.mark.hung.empty()
+    g.lamps.for_each(|n| n.remove())
+    g.lamps = lamps.by_width(
+      @glow.root,
+      @glow.mat,
+      landmark.hung_at(g.mark, built),
+    )
+  }
+
+  # how many nodes of lamps it holds (`hang`)
+  get lamp_nodes() {
+    @thin.map(|g| g.lamps.size()).sum()
+  }
+
+  # widen the thin members for the eye at world (x, y, z): a landmark's mesh
+  # made again when its members want other widenings
+  update(eye) {
+    for g in @thin {
+      let built = g.widening.update(eye)
+      continue if built == nil
+      let j = g.joined
+      g.r = j.reach +
+        iota(built.size()).map(|k| j.widths[k] * built[k]).max() / 2.0
+      g.node.load(
+        landmark.widened(j, built),
+        j.indices,
+        colours: landmark.covered(j, built),
+      )
+      self.rehang(g, built)
+    }
+  }
+
+  # forget where the eye came from: the next update widens every landmark's
+  # members as from nothing
+  warp() {
+    @thin.for_each(|g| g.widening.warp())
+  }
+
+  # every node as {x, y, z, r, tris, part}, as Buildings.shown has them
+  shown() {
+    let part = 'landmarks'
+    @walls.map(|w| {x: w.x, y: w.y, z: w.z, r: w.r, tris: w.tris, part}) +
+      @thin.map(|g| {x: g.x, y: g.y, z: 0.0, r: g.r, tris: g.tris, part})
+  }
+}
+
+# What the start reads of the buildings (the tiles the landmarks stand in,
+# and every tile's count): the landmarks placed, the footprints they stand in
+# place of (a Set of numbers), and the tiles that have buildings, each {k,
+# x0, y0, cx, cy}.
+fn read_buildings() {
+  let bytes = data.load_buildings()
+  let placed = landmarks.place(bytes)
+  let skip = landmarks.replaced(placed, bytes)
+  let tiles = area.TILES.filter(|k| bytes.count(k) > 0).map(fn (k) {
+    let (ox, oy) = area.tile_origin(k)
+    {k: k, x0: ox, y0: oy, cx: ox + HALF, cy: oy + HALF}
+  })
+  (placed, skip, tiles)
+}
+
+class Buildings {
+  # `root` the node its meshes hang from (a node, or the view itself);
+  # `held`, what its patches keep what they no longer draw in (nil: let go
+  # at once); `glow` the node the lights that shine of themselves hang
+  # from, at a time with lamps (the lamps hung on the landmarks' members:
+  # Landmarks); `fov()` the frame's field now (zoomed in, the tiles in view
+  # are made finer and fade farther: render/detail.cul's scales)
+  new(
+    @view,
+    light,
+    root,
+    paint,
+    *,
+    tint = 1.0,
+    held = nil,
+    glow = nil,
+    @fov = || lens.FOV,
+  ) {
+    let place = root
+    # by style that glows in the light, the texture of its night's walls
+    let nights = {}
+    let mats = materials(view, light, paint, nights:)
+    let (placed, skip, tiles) = read_buildings()
+    # the landmarks placed and the footprints they stand in place of, which
+    # the night's lights read (render/night_lights.cul), and the lit windows
+    # afar (render/window_lights.cul)
+    @placed = placed
+    @skip = skip
+    @landmarks = Landmarks(
+      place,
+      mats,
+      placed.map(|p| p.mark),
+      light,
+      amount: tint,
+      glow: glow == nil
+        ? nil
+        : {root: glow, mat: lamps.material(view, shine: light.shine)},
+    )
+    @tiles = tiles
+    # by tile: the distance of the eye to it and the set it should show (an
+    # index of city.SETS; -1 not yet chosen)
+    @dist = repeat(@tiles.size(), 0.0)
+    @wanted = repeat(@tiles.size(), -1)
+    # the boxes made ahead for this light and these landmarks, if there are
+    # (render/boxes.cul): what the thread draws the boxes from, and what the
+    # order of making goes by, read once for both
+    let ahead = boxes.ahead(light, tint, skip)
+    # (and what the lit windows afar stand on: render/window_lights.cul)
+    @ahead = ahead
+    # a patch is made as its tiles' sets; in a hole, a tile's real outlines
+    # first as boxes; `near`: the tiles whose real outlines the screen shows
+    # (city.shows_outlines), what behind() counts and missing() weighs as a
+    # stand-in; `errors`: every hole first
+    # where the thread draws the boxes made ahead, a hole weighed against the
+    # stand-ins by the eye where it sums the buildings up
+    @quad = patches.Patches(
+      @tiles.map(|t| t.k),
+      reach: |t| city.SETS[t].reach,
+      key: |_, ts| ts.map(|t| city.SETS[t].set).join(','),
+      rough: |t| city.SETS[t].boxes ? t : city.BOXES,
+      near: |ts, d| ts.any(|t| city.shows_outlines(t, d)),
+      errors: ahead == nil ? city.ERRORS : city.COVER_FIRST,
+      held:,
+      size: |m| m.bytes,
+    )
+    @warped = true
+    # the materials, the eye choose() last had, and the patches on screen
+    # with a mesh of the band's kinds: what band() draws by the distance
+    @mats = mats
+    # the light, and by style the textures of its night's walls lit, and
+    # dark once lit() has put them out
+    @light = light
+    @nights = nights
+    @dark = {}
+    @eye = (0.0, 0.0, 0.0)
+    # how many times larger the tiles in view are drawn, zoomed in
+    # (render/lens.cul's magnified; `fov` the frame's field now): what the
+    # materials fade by and band() judges by
+    @zoom = 1.0
+    @banded = []
+    # where the eye was when band() last judged them (nil: not yet)
+    @judged = nil
+    # what is asked of render/city_worker.cul's threads, made when first
+    # wanted, and handed to the screen a mesh a time
+    @requests = cw.Requests(
+      @quad,
+      ask: |m, id| request(tiles, m, id),
+      thread: || cw.Worker(
+        skip,
+        light,
+        tint,
+        ahead,
+        threads: profile.BUILDING_THREADS,
+      ),
+      start: made,
+      load: |h| load(place, mats, h),
+      unload: |h| h.nodes.for_each(|n| view.remove(n.node)),
+    )
+  }
+
+  # how wrong the screen is where the city most wants making
+  # (render/budget.cul's rank, render/patches.cul's): with the boxes made
+  # ahead, a HOLE while any is left; then WRONG or ASIDE while a tile that
+  # wants real outlines is not on screen as them (as boxes, or as the set it
+  # had before the eye moved), in view or out of it; else
+  # FINER. Without them a hole is weighed against the stand-ins, WRONG or
+  # ASIDE as they are. What most wants making is made on the threads, the frame
+  # only receiving and loading what comes, so a city that has nothing come
+  # leaves the frame's time to the parts after it.
+  wrong() {
+    @quad.rank()
+  }
+
+  # forget where the eye came from: the next choose() chooses afresh, the
+  # landmarks' widening too, and what is kept is let go, and what is
+  # on screen now as it leaves (render/patches.cul's warp)
+  warp() {
+    @warped = true
+    @judged = nil
+    @landmarks.warp()
+    @quad.warp()
+  }
+
+  # The lit windows of the night's walls on, or with `on` false all dark: the
+  # walls with the lights that shine of themselves hidden, where the blinks
+  # of the scenery's surfaces are counted apart from theirs
+  # (render/scenery.cul's lit). The textured walls alone: the walls past
+  # the facades' reach (city.DISTANCES) and the boxes keep the mean of their windows' light in
+  # their colours (facade.night_far), a smooth glow with no window's edge to
+  # blink. The dark walls are made the first time they are asked for and
+  # kept (a few MB, in the tools that hide the lights alone). The other
+  # walls have none.
+  lit(on) {
+    for style, tex in @nights {
+      @dark[style] = @dark.get(style, nil) ??
+        night_texture(@view, style, @light, lit: false) unless on
+      @mats[style].texture(on ? tex : @dark[style])
+    }
+  }
+
+  # Let the thread that makes the buildings go (the scenery is done with:
+  # render/scenery.cul's unload).
+  close() {
+    @requests.close()
+  }
+
+  # Choose each tile's set for the eye at world (x, y, z), and widen the
+  # landmarks for it; looking along `fwd` (a world unit vector, nil: no way
+  # in particular), what is in view is made first (render/patches.cul).
+  choose(eye, fwd) {
+    @eye = eye
+    let fov = @fov()
+    let zoom = detail.zoom(fwd, fov)
+    let scale = detail.scales(eye, fwd, fov, zoom)
+    self.zoomed(zoom)
+    # here, not in make(): render/budget.cul leaves make() out of a frame
+    # whose time the parts before it have spent, and the frame is drawn
+    self.band([])
+    @landmarks.update(eye)
+    detail.choose_each(city.SETS, @tiles, eye, @wanted, @dist, @warped, scale:)
+    # (a ball about the patch's ground: the height of its buildings is not
+    # in it, and the cone is wider than the frame; an order, not a cull)
+    let aside = fwd == nil
+      ? nil
+      : (|p| !lens.sees(eye, fwd, p.cx, p.cy, 0.0, p.size / Math.sqrt(2.0)))
+    @quad.choose(@wanted, @dist, aside:)
+    @warped = false
+  }
+
+  # Make the patches choose() called for until the clock reaches `until`
+  # (Time.monotonic seconds; Math.inf: until none is missing), and put what
+  # is whole on screen. With a deadline the buildings are made on the threads
+  # of render/city_worker.cul and this call only sends, receives and loads;
+  # with none, it waits for each. What it puts on screen of the band's kinds is
+  # drawn as its distance from the eye has it (band), as choose() keeps what
+  # is there already.
+  make(until) {
+    @requests.make(until)
+    let swap = @quad.settle()
+    for m in swap.hide {
+      for n in m.nodes {
+        n.node.hide()
+      }
+    }
+    for m in swap.show {
+      for n in m.nodes {
+        n.node.show() unless n.state == 'off'
+      }
+    }
+    for m in swap.drop {
+      for n in m.nodes {
+        @view.remove(n.node)
+      }
+    }
+    if !swap.hide.empty() || !swap.show.empty() {
+      @banded = @quad.shown().map(|(_, m)| m).filter(|m| m.banded)
+    }
+    self.band(swap.show)
+  }
+
+  # The tiles in view drawn `s` times larger than unzoomed: the materials
+  # that fade faded as far again, and every mesh of the band's kinds judged
+  # anew by it (band)
+  zoomed(s) {
+    return if s == @zoom
+    @zoom = s
+    faded(@mats, s)
+    @judged = nil
+  }
+
+  # Draw each mesh of the band's kinds on screen as city.band_state has it at
+  # its distance from the eye: wholly this side of the band, the outlines in
+  # the material of colours alone and the boxes under them not at all; wholly
+  # past it, the boxes in that material and the outlines not at all; dithered
+  # while the band reaches it. A mesh's vertices are within its radius of
+  # where its node stands. Nothing is made again, and each shows the pixels
+  # its dither would have kept of it. All are judged where the eye is each
+  # time it has moved BAND_SLACK_M from where they last were (choose() asks
+  # every frame; a warp forgets the place), as if each reached that much
+  # farther each way (city.band_state_about), so the answer holds until the
+  # eye has moved as far again; meanwhile only the patches just put on screen
+  # (`shown`, make()'s) are, from the same place, and a frame that puts none
+  # there reads no node.
+  band(shown) {
+    let moved = @judged == nil || apart(@eye, @judged) >= BAND_SLACK_M
+    if moved {
+      @judged = @eye
+    }
+    let (ex, ey, ez) = @judged
+    for m in moved ? @banded : shown.filter(|p| p.banded) {
+      for n in m.nodes {
+        continue if n.fades == nil
+        let (dx, dy) = (n.x - ex, n.y - ey)
+        let d = Math.sqrt(dx * dx + dy * dy + ez * ez)
+        # (as seen: zoomed in, as many times nearer as the meshes in view
+        # are drawn larger, the ones out of view not drawn)
+        let state = city.band_state_about(
+          n.fades,
+          d / @zoom,
+          n.r / @zoom,
+          BAND_SLACK_M / @zoom,
+        )
+        continue if state == n.state
+        n.state = state
+        n.node.material(@mats[state == 'plain' ? n.whole : n.dithered])
+        if state == 'off' {
+          n.node.hide()
+        } else {
+          n.node.show()
+        }
+      }
+    }
+  }
+
+  # how many nodes of lamps hung on the landmarks' members it holds
+  get lamp_nodes() {
+    @landmarks.lamp_nodes
+  }
+
+  # What Scene may draw: each node of every patch on screen and of the
+  # landmarks as {x, y, z, r, tris, part}, its place in the world, the radius
+  # culling takes of it and what it is (part_of; not what band() keeps off).
+  shown() {
+    let out = []
+    for (_, m) in @quad.shown() {
+      for n in m.nodes {
+        continue if n.state == 'off'
+        out.push({x: n.x, y: n.y, z: 0.0, r: n.r, tris: n.tris, part: n.part})
+      }
+    }
+    out + @landmarks.shown()
+  }
+
+  # The holes: each patch drawn with some of its ground under no buildings
+  # yet (render/patches.cul's bare) as {x, y, z, r, d}, its ground's centre,
+  # the radius round it, and its distance from the eye.
+  bare() {
+    @quad.bare().map(disc)
+  }
+
+  # The tiles whose real outlines the screen shows (city.shows_outlines) that
+  # are on screen as boxes or not at all, as bare() gives its holes
+  # (render/patches.cul's behind, less the tiles on screen as other real
+  # outlines, which the eye's move has changed the set of and which look
+  # alike).
+  behind() {
+    @quad
+      .behind()
+      .filter(|p| p.shown == nil ||
+        p.shown.split(',').all(|s| !city.outlines(to_long(s))))
+      .map(disc)
+  }
+}
+
+export {Buildings, Landmarks, materials, read_buildings}

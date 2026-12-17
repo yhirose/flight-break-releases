@@ -1,0 +1,55 @@
+args = []
+culebra = "culebra 0.10.0 (vm+jit)"
+machine = "Linux x86_64"
+rewrites = []
+tool = "tools/landcover.cul"
+
+[cache]
+"raw/nlcd/2021_206521_60603_1000x1000_transparent.png" = "10261e0061abe00d71e9aa20240a31ee89af521a"
+"raw/nlcd/2021_206521_61603_1000x1000_transparent.png" = "acc0ac098836771a673cc7a0e07c3c3875e7a0c5"
+"raw/nlcd/2021_206521_62603_1000x1000_transparent.png" = "6e449b0f977a826f3f8f67d53c639fdfdf706d84"
+"raw/nlcd/2021_206521_63603_1000x1000_transparent.png" = "e4f20f5ef764b3ef25ccba9f661f3a76728b9092"
+"raw/nlcd/2021_206521_64603_1000x1000_transparent.png" = "3f892773b734078da6a185764ee2d643e4306089"
+"raw/nlcd/2021_206521_65603_1000x1000_transparent.png" = "31e3999bdbbeaa05aecdca9bb504948f866925f4"
+"raw/nlcd/2021_206521_66603_1000x860_transparent.png" = "23cb5db75c31bc7eda87b9b6c18b441d06417e42"
+"raw/nlcd/2021_207521_60603_1000x1000_transparent.png" = "7b26c8a2442b0757f4f0a504bff764a4553053da"
+"raw/nlcd/2021_207521_61603_1000x1000_transparent.png" = "5b6a1a3ded979fa27c5e5455f66b6bd13c454fff"
+"raw/nlcd/2021_207521_62603_1000x1000_transparent.png" = "3d6cf6cd6e6954611848585ac8031decffdcaedc"
+"raw/nlcd/2021_207521_63603_1000x1000_transparent.png" = "307242637c36b527b9df16d79673c4ba8f8e68f9"
+"raw/nlcd/2021_207521_64603_1000x1000_transparent.png" = "5b7b095731a2e7f9b9728eb7314fd98a72b3fcfd"
+"raw/nlcd/2021_207521_65603_1000x1000_transparent.png" = "f830cb3497f0006ce31f070982e3fca0323e171b"
+"raw/nlcd/2021_207521_66603_1000x860_transparent.png" = "03be296b6ef24f9db42f1928dce826e6a06a26c0"
+"raw/nlcd/2021_208521_60603_1000x1000_transparent.png" = "8f7fdf1eeec11c1c63eef0efbee9bd5d5a173199"
+"raw/nlcd/2021_208521_61603_1000x1000_transparent.png" = "36685bebad84f747bc38c2068474b012590449e7"
+"raw/nlcd/2021_208521_62603_1000x1000_transparent.png" = "5d368b1d5b7bab34cf08acafc2b67c29f38833c4"
+"raw/nlcd/2021_208521_63603_1000x1000_transparent.png" = "459ed19b23def1e44e9423b8e07e6f74af66f06d"
+"raw/nlcd/2021_208521_64603_1000x1000_transparent.png" = "1bc13afd13874cfe2822bb2a59ab0eb92106ed33"
+"raw/nlcd/2021_208521_65603_1000x1000_transparent.png" = "a22eb36cd950f6a25769a399a25ca8815102f613"
+"raw/nlcd/2021_208521_66603_1000x860_transparent.png" = "722d25b2de56088325ba8ebf6200cd86c5afaab8"
+"raw/nlcd/2021_209521_60603_765x1000_transparent.png" = "404781eb5de5fb02de3ae6a21ba854785e5478bd"
+"raw/nlcd/2021_209521_61603_765x1000_transparent.png" = "7c949c949bc6f8f9ee9359817a976007e41a80fc"
+"raw/nlcd/2021_209521_62603_765x1000_transparent.png" = "d85f2ab8a3fe3f090fb9586287b757f02faf3a88"
+"raw/nlcd/2021_209521_63603_765x1000_transparent.png" = "3bea5ba45acf1a7187ba3ef33a7a3effa8c8e01d"
+"raw/nlcd/2021_209521_64603_765x1000_transparent.png" = "ffb9f2a85cd0de066d79ac0ff8f2e771356431c5"
+"raw/nlcd/2021_209521_65603_765x1000_transparent.png" = "698a6c1a23642ae75633c27e866309dcc38a48c3"
+"raw/nlcd/2021_209521_66603_765x860_transparent.png" = "4f0e3b4b49d8e392eed6b8a2f94b7db032b5c31a"
+
+[code]
+"sim/units.cul" = "081b33347ef3de46fece21f679398de6587c71f2cb2cb616eb79f8c0b26a830e"
+"tools/landcover.cul" = "f37ef5c77fa36660ad037d9a16051d8d40beeb46d1d25893cc184f78f948f191"
+"tools/lib/common.cul" = "3aa5e2f96414b9fabd0523aa2014a57e64ad432d8b33abfd74bdd1e0b541ed3c"
+"tools/lib/nlcd.cul" = "de4ca8d461bb1aa06fa418459e3c6fd777fedeaee0cefe96e37874a7ede6dc80"
+"tools/lib/notes.cul" = "7181eefd8cb37cb6543b99a47ea0f91fb1f196db9546c2e689307428d1d13c17"
+"world/area.cul" = "f42b15aa2a816c48c38f3ef3c82aa6bdd211eb067f7495e75629267843035b1a"
+"world/data_dir.cul" = "69170c276d9239ce34a5e81ad3d810be97bcf7c37116e15e8bac72c1d354e021"
+"world/geo.cul" = "97a95aa9b3d6b72f26295aa52aec1d1d9e09f284e4509e1939ef7a685347b72a"
+"world/polygon.cul" = "47c764ff95ff34c0f81472e995e817e8525d7787cb0a8d063c140da14931d64c"
+"world/runways.cul" = "bcf54c02665a90262e64066e88e994da57f3e1bdc58932d493117b068b19bd0b"
+
+[inputs]
+"world/data/rofa.toml" = "toml cff52f624cf3df4574b10ef7dd39f66e62bbec3012ffbbf9e6cc85085300730d"
+"world/data/runways.toml" = "toml 646a734dd304add4a530e66cca323d71f915235ba2bf51dab7a96b7344790ec0"
+
+[outputs]
+"world/data/landcover.bin" = "b3d4fbb1a6560793bb1284d4c56e2af1234074e2"
+"world/data/landcover.meta.toml" = "toml 8f9a77e2477c5eea207d719f8981dda2138335cbb868fa797fe72f2802d9354f"

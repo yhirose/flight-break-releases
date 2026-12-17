@@ -1,0 +1,328 @@
+# Building outlines and heights of the area outside the five boroughs: the
+# buildings theme of Overture Maps (OpenStreetMap, Microsoft's and Esri's
+# outlines merged; ODbL), in the record layout of buildings.bin, written to
+# world/data/buildings_out.bin.
+#
+#   culebra --jit tools/overture.cul [--refresh]
+#
+# Overture serves GeoParquet on S3, which duckdb reads (`brew install duckdb`;
+# docs/development.md): one query cuts the release to the area's box, drops
+# the buildings in the five boroughs (TIGER's county outlines; the city's own
+# footprints stand there, tools/buildings.cul) and those under ground, and
+# writes each outline part as a line of text, cached. The rest is here, as
+# for the city: outlines simplified to 0.25 m, a building in the tile its
+# vertex average lies in. An outline whose vertex average lies inside one of
+# the City's footprints (buildings.bin; the county lines and the footprints
+# part by a few metres) is the City's building, and is left out.
+#
+# A record is the city's (world/data.cul `building`), filled from what
+# Overture has:
+#   bin      a number of its own, 2^31 and up (the city's are under 10^7):
+#            from the Overture id, the next free one on a clash
+#   code     the City's feature code for a class drawn off the ground
+#            (tools/overture.toml [code]: a canopy's), else 0
+#   year     0, floors Overture's or 0
+#   use, class  MapPLUTO's land use and building class, from Overture's
+#            class (tools/overture.toml): an unclassed outline small enough
+#            is a house, but on the grounds of an airport built
+#            (world/airport_grounds.cul), where it is a shed or a fuel tank
+#   height   Overture's; else 0 (unknown) where it gives the floors, which
+#            the scenery stacks; else the median the data gives buildings of
+#            its size on its land cover (tools/overture.toml [estimate])
+#   ground   0: tools/footings.cul sets it, once the terrain is cut for the
+#            pads of the buildings on slopes (tools/benches.cul)
+
+import area from '../world/area.cul'
+import grounds from '../world/airport_grounds.cul'
+import data from '../world/data.cul'
+import poly from '../world/polygon.cul'
+import common from './lib/common.cul'
+import duckdb from './lib/duckdb.cul'
+import clip from './lib/clip.cul'
+import tiger from './lib/tiger.cul'
+import tiled from './lib/tiled.cul'
+import footprints from './lib/footprints.cul'
+import notes from './lib/notes.cul'
+
+let RELEASE = '2026-11-18.0'
+let SOURCE = "s3://overturemaps-us-west-2/release/{RELEASE}/theme=buildings/type=building/*"
+let TOLERANCE = 0.25
+let ART = TOML.parse(FS.read("{FS.dirname(Sys.script)}/overture.toml"))
+let BIN0 = data.OUT_BIN0
+
+# --- the download ---------------------------------------------------------------
+
+# The outline parts of the release in the area's box, outside the boroughs,
+# as text (cached): id, height, floors, class, then the outer ring as WKT.
+fn download() {
+  let path = "{common.CACHE}/raw/overture/{RELEASE}/buildings.tsv"
+  return path if !common.REFRESH && FS.exists(path)
+  FS.mkdir(FS.dirname(path))
+  let b = area.latlon_box(1000.0)
+  let sql = "
+SET s3_region = 'us-west-2';
+SET geometry_always_xy = true;
+{tiger.boroughs_table()}
+COPY (
+  SELECT id, height, num_floors, class, ST_AsText(ST_ExteriorRing(p.geom))
+  FROM (
+    SELECT id, height, num_floors, class, UNNEST(ST_Dump(geometry)) AS p
+    FROM read_parquet('{SOURCE}', hive_partitioning = 1)
+    WHERE bbox.xmin < {b.east} AND bbox.xmax > {b.west}
+      AND bbox.ymin < {b.north} AND bbox.ymax > {b.south}
+      AND NOT coalesce(is_underground, false)
+      AND NOT ST_Contains((SELECT g FROM boroughs), ST_Centroid(geometry))
+  )
+  ORDER BY 1, 5
+) TO '{path}.part' (FORMAT csv, DELIMITER '\t', HEADER false, QUOTE '', ESCAPE '', NULLSTR '');
+"
+
+  println("duckdb: {SOURCE}")
+  duckdb.run(sql)
+  FS.rename("{path}.part", path)
+  path
+}
+
+# --- one building ------------------------------------------------------------------
+
+# The ring counter-clockwise in the plane, the closing point dropped.
+fn ring_xy(pairs) {
+  poly.ccw(clip.open_ring(pairs))
+}
+
+# the band of sizes an outline of `a` m^2 is in: within a power of two
+fn size_band(a) {
+  to_long(Math.floor(Math.log(Math.max(a, 1.0)) / Math.log(2.0) + 1e-9))
+}
+
+# --- reading the download ----------------------------------------------------------
+
+# the fields of an outline as `outlines` gives it
+let (
+  ID,
+  HEIGHT,
+  FLOORS,
+  CLASS,
+  TILE,
+  AREA,
+  PTS,
+  COVER,
+  MIDDLE,
+) = (0, 1, 2, 3, 4, 5, 6, 7, 8)
+
+# The outlines of one piece of the download's lines, with what the records and
+# the estimate need: [(id, height or -1, floors, class, tile, area (m^2),
+# points (flat, dm about the tile), land cover, middle (x, y))], and how many
+# were left out as degenerate and as outside the area. Each worker reads the
+# land cover for itself.
+fn outlines(text) {
+  let cover = data.landcover(data.load('landcover.bin'))
+  let out = []
+  mut (degenerate, outside) = (0, 0)
+  for line in text.split("\n") {
+    continue if line.empty()
+    let f = line.split("\t")
+    let pts = clip.simplify_ring(ring_xy(duckdb.wkt_pairs(f[4])), TOLERANCE)
+    let n = pts.size() / 2
+    if n < 3 {
+      degenerate += 1
+      continue
+    }
+    let (cx, cy) = clip.centroid(pts)
+    let k = area.tile_of(cx, cy)
+    if k == nil {
+      outside += 1
+      continue
+    }
+    out.push((
+      to_string(f[0]),
+      f[1].empty() ? -1.0 : to_float(f[1]),
+      f[2].empty() ? 0 : to_long(f[2]),
+      to_string(f[3]),
+      k,
+      clip.area2(pts) / 2.0,
+      clip.rel_dm(k, pts),
+      to_long(cover.cell(cx, cy)),
+      (cx, cy),
+    ))
+  }
+  (out, degenerate, outside)
+}
+
+# `text` cut into `count` pieces at line ends.
+fn pieces(text, count) {
+  let out = []
+  mut at = 0
+  for i in 1..=count {
+    let next = i == count ? -1 : text.index_of("\n", text.size() * i / count)
+    let end = next < 0 ? text.size() : next
+    out.push(to_string(text.slice(at, end)))
+    at = Math.min(end + 1, text.size())
+  }
+  out
+}
+
+# --- the heights the data does not give --------------------------------------------
+
+fn median(xs) {
+  let s = xs.sorted()
+  let m = s.size() / 2
+  s.size() % 2 == 1 ? s[m] : (s[m - 1] + s[m]) / 2.0
+}
+
+# The estimate for an outline the data gives no height: a function of the
+# outline, from the medians of the known heights by (size band, land cover)
+# and by size band.
+fn estimator(found, min_known) {
+  let by_both = {}
+  let by_band = {}
+  for b in found {
+    continue if b[HEIGHT] < 0.0
+    let band = size_band(b[AREA])
+    by_both.get_or_put("{band},{b[COVER]}", []).push(b[HEIGHT])
+    by_band.get_or_put("{band}", []).push(b[HEIGHT])
+  }
+  # the median of each group with heights enough
+  let medians = |groups| groups
+    .keys()
+    .filter(|key| groups[key].size() >= min_known)
+    .map(|key| (key, median(groups[key])))
+    .to_object()
+  let both = medians(by_both)
+  let band = medians(by_band)
+  throw "no size band has {min_known} known heights" if band.empty()
+  fn (b) {
+    let s = size_band(b[AREA])
+    let key = "{s},{b[COVER]}"
+    return both[key] if both.has(key)
+    # the nearest band with heights enough, the smaller first
+    for d in 0..64 {
+      for t in [s - d, s + d] {
+        return band["{t}"] if band.has("{t}")
+      }
+    }
+    nil
+  }
+}
+
+# --- the City's own ------------------------------------------------------------------
+
+# Whether an outline's middle lies inside a footprint of the City's
+# (buildings.bin): the boroughs are cut off by TIGER's county lines, which the
+# City's footprints do not follow to the metre, so a building on the line can
+# come from both. The City's stands. `inside(k, x, y)` for the outline's tile.
+fn city_footprints() {
+  let city = data.load('buildings.bin')
+  let by_tile = {}
+  |k, x, y| {
+    let key = "{k}"
+    if !by_tile.has(key) {
+      by_tile[key] = data
+        .buildings(city, k)
+        .map(|b| (poly.extent(b.pts), b.pts))
+    }
+    by_tile[key].any(fn ((e, pts)) {
+      x >= e[0] &&
+        x <= e[1] &&
+        y >= e[2] &&
+        y <= e[3] &&
+        poly.inside([pts], x, y)
+    })
+  }
+}
+
+# --- the records ---------------------------------------------------------------------
+
+fn convert() {
+  let stats = {
+    mut buildings: 0,
+    mut vertices: 0,
+    mut outside_area: 0,
+    mut degenerate_outlines: 0,
+    mut estimated: 0,
+    mut floors_only: 0,
+    mut unclassed_houses: 0,
+    mut unclassed_on_grounds: 0,
+    mut canopies: 0,
+    mut number_clashes: 0,
+    mut inside_city: 0,
+  }
+  let t0 = Time.monotonic()
+  let path = download()
+  let done = Parallel.map(pieces(FS.read(path), 64), outlines)
+  let inside = city_footprints()
+  let found = done.flat_map(|d| d[0]).filter(fn (b) {
+    let (x, y) = b[MIDDLE]
+    let city = inside(b[TILE], x, y)
+    stats.inside_city += 1 if city
+    !city
+  })
+  for d in done {
+    stats.degenerate_outlines += d[1]
+    stats.outside_area += d[2]
+  }
+  println("{found.size()} outlines read in {Time.monotonic() - t0:.0f} s")
+  let estimate = estimator(found, ART.estimate.min_known)
+  let used = Set()
+  let buckets = tiled.empty()
+  for b in found {
+    let classed = ART.class.get(b[CLASS], nil)
+    let small = b[CLASS].empty() && b[AREA] <= ART.unclassed.house_m2
+    # on the grounds as the city asks it, of the corners the record holds
+    let on_grounds = small &&
+      grounds.building_on_grounds(data.plane_points(b[TILE], b[PTS]))
+    let (use, cls) = cond {
+      classed != nil => (classed[0], classed[1]),
+      small && !on_grounds => (1, 'A1'),
+      _ => (0, ''),
+    }
+    stats.unclassed_houses += 1 if classed == nil && use == 1
+    stats.unclassed_on_grounds += 1 if on_grounds
+    # Overture's height; else none where it gives the floors (the scenery
+    # stacks them, render/facade.cul height_of); else the estimate
+    let h = cond {
+      b[HEIGHT] >= 0.0 => Math.max(clip.dm(b[HEIGHT]), 1),
+      b[FLOORS] > 0 => 0,
+      _ => Math.max(clip.dm(estimate(b)), 1),
+    }
+    stats.floors_only += 1 if b[HEIGHT] < 0.0 && b[FLOORS] > 0
+    stats.estimated += 1 if b[HEIGHT] < 0.0 && b[FLOORS] == 0
+    # the id is hex digits and dashes: its first 31 bits, the next free on a
+    # clash
+    mut bin = BIN0 + (to_long(b[ID].slice(0, 8), base: 16) & 0x7FFFFFFF)
+    while used.contains(bin) {
+      stats.number_clashes += 1
+      bin = bin + 1 > 0xFFFFFFFF ? BIN0 : bin + 1
+    }
+    used.add(bin)
+    let code = ART.code.get(b[CLASS], 0)
+    stats.canopies += 1 if code != 0
+    buckets[b[TILE]].push(footprints.record(
+      bin,
+      code,
+      0,
+      0,
+      h,
+      use,
+      b[FLOORS],
+      cls,
+      b[PTS],
+    ))
+    stats.buildings += 1
+    stats.vertices += b[PTS].size() / 2
+  }
+  FS.write("{common.DATA}/buildings_out.bin", tiled.pack(buckets))
+  notes.write(
+    'buildings_out',
+    {
+      source: 'Overture Maps Foundation, buildings theme (OpenStreetMap, Microsoft, Esri)',
+      url: 'https://docs.overturemaps.org/guides/buildings/',
+      licence: 'ODbL 1.0: © OpenStreetMap contributors, Overture Maps Foundation',
+      release: RELEASE,
+      ...stats,
+    },
+  )
+  println("buildings_out: {stats}, {FS.stat("{common.DATA}/buildings_out.bin").size} bytes")
+}
+
+convert()

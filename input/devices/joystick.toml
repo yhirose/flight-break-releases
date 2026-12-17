@@ -1,0 +1,17 @@
+# A joystick or yoke of a model with no file of its own:
+# axis 0 roll, 1 pitch, 2 yaw, 3 throttle, button 0 the
+# brake. Rows as gamepad.toml's, by the device's own numbers (from 0); a
+# `[hat]` row names hat 0's direction ("up", "right", "down", "left").
+
+name = "Joystick"
+
+[axes]
+# pulled back is nose up
+pitch = { axis = 1, dead_zone = 0.05, curve = 1.5 }
+roll = { axis = 0, dead_zone = 0.05, curve = 1.5 }
+rudder = { axis = 2, dead_zone = 0.05, curve = 1.5 }
+# a lever: forward is full
+throttle = { axis = 3, reverse = true, half = true }
+
+[buttons]
+brake = 0

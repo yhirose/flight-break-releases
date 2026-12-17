@@ -1,0 +1,59 @@
+# The Statue of Liberty: Fort Wood's star (the data's outline), the granite
+# foundation and the pedestal to 47 m, the copper figure to its head at 81 m
+# and the raised right arm to the torch at 93 m. She faces south-east, down
+# the harbour: her right is x.
+name = "Statue of Liberty"
+at = [40.6892, -74.0445]
+bins = [1000002]
+angle = -135
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 8]
+look = "granite"
+
+[[part]]
+kind = "loft"
+ring = { square = 28 }
+upper = { square = 24 }
+z = [8, 20]
+look = "granite"
+
+[[part]]
+kind = "prism"
+ring = { square = 19.5 }
+z = [20, 47]
+look = "stone"
+
+[[part]]
+kind = "tapers"
+rings = [
+  { ngon = 8, radius = 5.5, start = 22.5 },
+  { ngon = 8, radius = 4.0, start = 22.5 },
+  { ngon = 8, radius = 2.2, start = 22.5 },
+]
+z = [47, 74, 78]
+look = "copper"
+
+# the head
+[[part]]
+kind = "loft"
+ring = { ngon = 8, radius = 1.9, start = 22.5 }
+upper = { ngon = 8, radius = 1.5, start = 22.5 }
+z = [78, 81]
+look = "copper"
+
+# the raised arm
+[[part]]
+kind = "struts"
+look = "copper"
+members = [{ from = [3, 0, 75], to = [4.4, 0.6, 88], radius = [1.1, 0.8] }]
+
+# the torch
+[[part]]
+kind = "tapers"
+at = [4.4, 0.6]
+rings = [{ ngon = 6, radius = 1.3 }, { ngon = 6, radius = 1.8 }, { ngon = 6, radius = 0.3 }]
+z = [88, 90.5, 93]
+look = "flame"

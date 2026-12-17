@@ -1,0 +1,599 @@
+# The water whose surface is flat: the sea at 0 m, and the lakes
+# and reservoirs MIN_LENGTH_M long or longer (the amphibian lands on them),
+# each at one surface. Written to world/data/surfaces.bin (layout:
+# world/data/README.md), read by world/surfaces.cul: the ground inside one is
+# its surface (tools/heights.cul, world/terrain.cul) and the terrain meshes
+# have its shore as their edges (tools/mesh.cul). A river above the tide is
+# not in it: it comes down its valley (tools/heights.cul).
+#
+#   culebra --jit tools/surfaces.cul
+#
+# water.bin has the water as pieces: one per tile a polygon touches, and one
+# per county where a county line crosses it (TIGER's water is by county). Two
+# pieces are neighbours across a tile's cut when they share two points or
+# more on its border (the cut puts the same points on both sides; water above
+# a dam and below it that cross the border meet there at one point), and
+# they touch when they share a vertex elsewhere (a county line, two of
+# TIGER's polygons meeting).
+#
+# The terrain tiles cannot tell water from low land (0 to 2 m either way), and
+# their pixels of about 30 m blend narrow water with its banks, so a piece's
+# floor -- the lowest of the source's heights (terrain.bin) at the grids' nodes
+# inside it and every LATTICE_M metres -- is at its water or above it.
+#
+# The lakes come first. The pieces of a kind in KINDS across a tile's cut are
+# one lake: the cut is no shore. Pieces that touch are one lake when their own
+# surfaces (below) are JOIN_M or less apart: TIGER draws the water above a dam
+# and below it as two polygons that share vertices. A sliver (nothing of the
+# source inside) has no surface of its own and joins only across a cut. Some
+# of TIGER's polygons run on through a dam, though, and the source has the two
+# surfaces in it (Boyd Corners Reservoir, 164 and 177 m): a lake is parted at
+# a dam, the shortest chord across it, MAX_DAM_M long or shorter, between two
+# vertices of one piece's shore, that parts it into two sides with DAM_NODES
+# clear nodes each (below) whose medians are more than DAM_M apart, over the
+# source's own spread on a lake's water. The two sides are two pieces, which
+# touch at the dam's ends and so join again when their own surfaces are
+# JOIN_M or less apart (a shorter chord can part off an arm of the upper
+# water first); a lake is parted until none has a dam left.
+#
+# A creek TIGER draws as a lake is no lake: one with no clear node (a narrow
+# one) whose lowest source height in each 100 m along its length falls
+# CREEK_SLOPE m a km or more, over CREEK_LENGTH_M or more, no wider than
+# CREEK_WIDTH_M, comes down its valley as the other rivers do (the Peckman
+# River at Verona: 2.9 km, 16 m wide, 12 m a km). A flat reservoir's arm has
+# no such slope (the source's bank in each bin varies, the trend does not).
+#
+# A lake's surface is the median of the source's heights at the nodes inside
+# it CLEAR_M or more from its shore (its clear nodes): the elevation data lay
+# a lake flat, and a node nearer the shore samples the bank too. A lake with
+# fewer than MIN_NODES of them (a narrow one) takes the lowest of the source
+# inside it every LATTICE_M: what the grid has there is the water blended with
+# its banks, and the banks are higher. A piece has a surface of its own the
+# same way, which the touching above compares. A lake's length is its longest
+# extent, its pieces together.
+#
+# The sea is the bays, sounds and ocean (SEA_KINDS) and any water whose floor
+# is SEA_MAX_M or under (a tidal river, a creek), and from them every
+# neighbour whose floor is FLOOD_M or under, and theirs, on: the tide runs up
+# the Hudson and into its coves and the mouths of its creeks, which the source
+# has a few metres up (the Hudson's east side at Hyde Park, 2.8 m; Fishkill
+# Creek's mouth at Beacon, 3.8 m), and a dam holds the water above it higher
+# (the Passaic over Dundee Dam, 6.8 m). A lake is the sea's whole or not at
+# all: its floor is its pieces' lowest. A sliver floods with its neighbours.
+# A lake that is not the sea's has its floor over SEA_MAX_M, and so its
+# surface.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import geo from '../world/geo.cul'
+import surfaces_mod from '../world/surfaces.cul'
+import terrain_mod from '../world/terrain.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import poly from '../world/polygon.cul'
+import clip from './lib/clip.cul'
+import polygons from './lib/polygons.cul'
+import tiled from './lib/tiled.cul'
+
+let MIN_LENGTH_M = 500.0
+# lake or pond, reservoir (Census MTFCC)
+let KINDS = [2030, 2040]
+# bay, estuary, gulf or sound; ocean or sea: the sea whatever the source says
+let SEA_KINDS = [2051, 2053]
+# water the source has this low or lower is the sea's: the source has the sea
+# and the low land anywhere from 0 to 2 m
+let SEA_MAX_M = 2.0
+# the highest floor the sea floods: over the Hudson's coves and creek mouths
+# (4.3 m and under), under the pools the first dams hold up from the tide
+# (5.4 m and over)
+let FLOOD_M = 5.0
+let MIN_NODES = 3
+# metres from its shore a node of a lake samples the water and not its bank:
+# a pixel and a half of the source's tiles (about 30 m at zoom 12), which
+# the grid's samples blend between
+let CLEAR_M = 45.0
+# metres apart two pieces' surfaces may be and be one lake: Greenwood
+# Lake's, on either side of a county line, are 187.1 and 188.0
+let JOIN_M = 2.0
+let LATTICE_M = 10.0
+# a dam: the longest chord looked at (the New Croton Dam is about 700 m), the
+# clear nodes each side needs, and how far apart their medians are: the source
+# has a lake's water 3 m either way (Boyd Corners Reservoir's lower basin,
+# 164 to 170 m)
+let MAX_DAM_M = 800.0
+let DAM_NODES = 6
+let DAM_M = 5.0
+# the vertices of a shore a dam may end at are this far apart along it, at
+# the least: the chords looked at stay few on a shore drawn every metre
+let DAM_STEP_M = 20.0
+# rounds of parting the lakes at their dams: far more than the lakes need
+let DAM_ROUNDS = 10
+# the directions a lake's extent is measured along: within 0.4 % of its
+# longest
+let DIRECTIONS = 36
+# a creek drawn as a lake: see the head of the file
+let CREEK_SLOPE = 4.0
+let CREEK_LENGTH_M = 1000.0
+let CREEK_WIDTH_M = 60.0
+let CREEK_BIN_M = 100.0
+
+let water = data.load('water.bin')
+let grids = data.terrain(data.load('terrain.bin'))
+let source = terrain_mod.Terrain(grids)
+
+# --- the pieces -----------------------------------------------------------------
+
+# the points of `step` lattice `(x0 + step * i, y0 + step * j)` inside rings
+# `rings`, as (i, j, x, y); only those of an `nx` x `ny` grid's nodes when
+# they are given
+fn inside_points(rings, x0, y0, step, *, nx = nil, ny = nil) {
+  let (lo_x, hi_x, lo_y, hi_y) = poly.extent(rings.flat_map(|r| r))
+  let out = []
+  mut (i0, i1) = (to_long(Math.ceil((lo_x - x0) / step)), to_long(Math.floor((hi_x - x0) / step)))
+  mut (j0, j1) = (to_long(Math.ceil((lo_y - y0) / step)), to_long(Math.floor((hi_y - y0) / step)))
+  if nx != nil {
+    (i0, i1) = (Math.max(i0, 0), Math.min(i1, nx - 1))
+    (j0, j1) = (Math.max(j0, 0), Math.min(j1, ny - 1))
+  }
+  for j in j0..=j1 {
+    for i in i0..=i1 {
+      let (x, y) = (x0 + step * to_float(i), y0 + step * to_float(j))
+      out.push((i, j, x, y)) if data.inside(rings, x, y)
+    }
+  }
+  out
+}
+
+# the lowest of `xs`, or nil when there are none
+fn lowest_of(xs) {
+  xs.empty() ? nil : xs.min()
+}
+
+fn median(xs) {
+  let s = xs.sorted()
+  let n = s.size()
+  n % 2 == 1 ? s[n / 2] : (s[n / 2 - 1] + s[n / 2]) / 2.0
+}
+
+# A piece of tile `k`: its kind and rings; its floor (nil with nothing of the
+# source inside); the lowest of the source inside it every LATTICE_M (nil if
+# no point of the lattice is inside), looked at only when the nodes leave the
+# floor over SEA_MAX_M; and its clear nodes, (height, x, y), when it is of a
+# kind in KINDS (world/surfaces.cul's Piece: the edges along its tile's
+# border are no shore). A piece of the sea's kinds needs none of them.
+fn piece(k, kind, rings) {
+  return {k, kind, rings, floor: nil, lattice: nil, clear: []} if SEA_KINDS.contains(kind)
+  let at = grids.flat_map(|g| inside_points(rings, g.x0, g.y0, g.step, nx: g.nx, ny: g.ny)
+    .map(|(i, j, x, y)| (g.values[j * g.nx + i], x, y)))
+  mut clear = []
+  if KINDS.contains(kind) {
+    let shore = surfaces_mod.Piece({body: nil, level: nil, rings}, k)
+    clear = at.filter(|(_, x, y)| shore.shore_distance(x, y, CLEAR_M) == nil)
+  }
+  let low = lowest_of(at.map(|(h, _, _)| h))
+  let lattice = low != nil && low <= SEA_MAX_M
+    ? nil
+    : lowest_of(inside_points(rings, 0.0, 0.0, LATTICE_M).map(|(_, _, x, y)| source.height(x, y)))
+  {k, kind, rings, floor: lowest_of([low, lattice].filter(|h| h != nil)), lattice, clear}
+}
+
+let pieces = []
+for k in area.TILES {
+  for p in data.polygons(water, k) {
+    pieces.push(piece(k, p.kind, p.rings))
+  }
+}
+
+# Whether the decimetres `d` from the grid's origin `o` are on a tile's border.
+fn on_border(d, o) {
+  (d - clip.dm(o)) % clip.dm(area.TILE) == 0
+}
+
+# The key of the vertex (x, y): whole decimetres, the unit water.bin keeps.
+fn key(x, y) {
+  "{clip.dm(x)},{clip.dm(y)}"
+}
+
+fn border_vertex(x, y) {
+  on_border(clip.dm(x), area.X0) || on_border(clip.dm(y), area.Y0)
+}
+
+# The pieces' graph: {owners, touch, cut}, each vertex's pieces, and each
+# piece's neighbours in the order they meet it, those it touches and those
+# across a cut.
+fn graph(pieces) {
+  let touch = pieces.map(|_| [])
+  let cut = pieces.map(|_| [])
+  let owners = {}
+  let on_cut = {}
+  for i, p in pieces.enumerate() {
+    for r in p.rings {
+      for v in 0..r.size() / 2 {
+        let at = key(r[2 * v], r[2 * v + 1])
+        let border = border_vertex(r[2 * v], r[2 * v + 1])
+        for other in owners.get_or_put(at, || []) {
+          continue if other == i
+          if border {
+            let pair = other * 1_000_000 + i
+            on_cut[pair] = on_cut.get(pair, 0) + 1
+          } else {
+            touch[i].push(other)
+            touch[other].push(i)
+          }
+        }
+        owners[at].push(i)
+      }
+    }
+  }
+  for pair, count in on_cut {
+    continue if count < 2
+    let (a, b) = (pair / 1_000_000, pair % 1_000_000)
+    cut[a].push(b)
+    cut[b].push(a)
+  }
+  {owners, touch, cut}
+}
+
+# --- the lakes ------------------------------------------------------------------
+
+# Whether lake `g` (a list of pieces) is a creek: its length (the longest
+# extent, `length`), its width (the area of its lattice points over that) and
+# the trend of the source's lowest height in each CREEK_BIN_M along it.
+fn creek(g) {
+  let pts = g.flat_map(|i| inside_points(pieces[i].rings, 0.0, 0.0, LATTICE_M)
+    .map(|(_, _, x, y)| (x, y, source.height(x, y))))
+  return false if pts.size() < 10
+  mut (long, dir) = (0.0, 0.0)
+  for d in 0..DIRECTIONS {
+    let a = to_float(d) * Math.pi / to_float(DIRECTIONS)
+    let ts = pts.map(|(x, y, _)| x * Math.cos(a) + y * Math.sin(a))
+    if ts.max() - ts.min() > long {
+      long = ts.max() - ts.min()
+      dir = a
+    }
+  }
+  return false if long < CREEK_LENGTH_M || to_float(pts.size()) * LATTICE_M * LATTICE_M / long > CREEK_WIDTH_M
+  let (c, s) = (Math.cos(dir), Math.sin(dir))
+  let t0 = pts.map(|(x, y, _)| x * c + y * s).min()
+  let bins = {}
+  for (x, y, h) in pts {
+    let b = to_long(Math.floor((x * c + y * s - t0) / CREEK_BIN_M))
+    bins[b] = Math.min(bins.get(b, Math.inf), h)
+  }
+  return false if bins.size() < 5
+  let ks = bins.keys().sorted()
+  let n = to_float(ks.size())
+  let (mean_k, mean_h) = (ks.sum() / n, ks.map(|b| bins[b]).sum() / n)
+  let trend = ks.map(|b| (to_float(b) - mean_k) * (bins[b] - mean_h)).sum() /
+    ks.map(|b| (to_float(b) - mean_k) ** 2).sum()
+  # metres a kilometre
+  Math.abs(trend) * 1000.0 / CREEK_BIN_M >= CREEK_SLOPE
+}
+
+# The surface of the water of pieces `g`, and whether it is their clear
+# nodes': with fewer than MIN_NODES of them all, no piece has that many, and
+# the lowest of the lattice is the lowest of the pieces' own (nil for
+# slivers alone).
+fn surface_of(pieces, g) {
+  let all = g.flat_map(|i| pieces[i].clear.map(|(h, _, _)| h))
+  return (median(all), true) if all.size() >= MIN_NODES
+  (lowest_of(g.map(|i| pieces[i].lattice).filter(|m| m != nil)), false)
+}
+
+# The lakes of pieces `pieces` with graph `g`: lists of the pieces of a kind in
+# KINDS, in the order of their first piece. The pieces across a cut are first
+# one polygon each; polygons that touch then join when their surfaces stay
+# JOIN_M or less apart, the lowest and highest of a lake's so far.
+fn lakes_of(pieces, g) {
+  let kind = |i| KINDS.contains(pieces[i].kind)
+  let parent = range(pieces.size()).collect()
+  let root = fn (i) {
+    mut r = i
+    while parent[r] != r {
+      r = parent[r]
+    }
+    r
+  }
+  for i in 0..pieces.size() {
+    for o in g.cut[i] {
+      let (a, b) = (root(i), root(o))
+      parent[a] = b if o < i && kind(i) && kind(o) && a != b
+    }
+  }
+  let lowest = {}
+  let highest = {}
+  for r, polygon in range(pieces.size()).filter(kind).collect().group_by(root) {
+    let (level, _) = surface_of(pieces, polygon)
+    continue if level == nil
+    lowest[r] = level
+    highest[r] = level
+  }
+  for i in 0..pieces.size() {
+    for o in g.touch[i] {
+      continue if o > i || !kind(i) || !kind(o)
+      let (a, b) = (root(i), root(o))
+      continue if a == b || !lowest.has(a) || !lowest.has(b)
+      let lo = Math.min(lowest[a], lowest[b])
+      let hi = Math.max(highest[a], highest[b])
+      continue if hi - lo > JOIN_M
+      parent[a] = b
+      lowest[b] = lo
+      highest[b] = hi
+    }
+  }
+  range(pieces.size()).filter(kind).collect().group_by(root).values().collect()
+}
+
+fn dist(ax, ay, bx, by) {
+  Math.sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by))
+}
+
+fn turn(ax, ay, bx, by, cx, cy) {
+  (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+# Whether the chord a -> b crosses an edge of rings `rings` other than those
+# meeting at a or b.
+fn crosses(rings, ax, ay, bx, by) {
+  for r in rings {
+    let n = r.size() / 2
+    for i in 0..n {
+      let j = (i + 1) % n
+      let (cx, cy, dx, dy) = (r[2 * i], r[2 * i + 1], r[2 * j], r[2 * j + 1])
+      continue if cx == ax && cy == ay || dx == ax && dy == ay || cx == bx && cy == by || dx == bx && dy == by
+      let d1 = turn(ax, ay, bx, by, cx, cy)
+      let d2 = turn(ax, ay, bx, by, dx, dy)
+      let d3 = turn(cx, cy, dx, dy, ax, ay)
+      let d4 = turn(cx, cy, dx, dy, bx, by)
+      return true if (d1 > 0.0) != (d2 > 0.0) && (d3 > 0.0) != (d4 > 0.0)
+    }
+  }
+  false
+}
+
+# Piece `p`'s rings parted by the chord between vertices a < b of ring `ri`:
+# the two sides' rings, each side the part of the ring from one end to the
+# other and the holes inside it.
+fn part(p, ri, a, b) {
+  let r = p.rings[ri]
+  let n = r.size() / 2
+  let one = r.slice(2 * a, 2 * b + 2)
+  let other = r.slice(2 * b, 2 * n) + r.slice(0, 2 * a + 2)
+  let holes = range(p.rings.size()).filter(|h| h != ri).map(|h| p.rings[h]).collect()
+  let side = |ring| [ring] + holes.filter(|h| data.inside([ring], h[0], h[1]))
+  (side(one), side(other))
+}
+
+# The dam of lake `lake` (its pieces' indices) as {i, ri, a, b}: piece i's
+# ring ri parted between its vertices a and b; or nil when it has none.
+fn dam_of(lake, pieces, g) {
+  let heights = lake.flat_map(|i| pieces[i].clear.map(|(h, _, _)| h)).sorted()
+  return nil if heights.size() < 2 * DAM_NODES || heights[-1] - heights[0] <= DAM_M
+  let members = lake.to_set()
+  # the lake's pieces reached from `start`, not crossing piece `skip`
+  let reach = fn (start, skip) {
+    let seen = Set()
+    let queue = start.filter(|i| members.contains(i) && i != skip)
+    for i in queue {
+      seen.add(i)
+    }
+    mut at = 0
+    while at < queue.size() {
+      let i = queue[at]
+      at += 1
+      for o in g.touch[i] + g.cut[i] {
+        continue if !members.contains(o) || o == skip || seen.contains(o)
+        seen.add(o)
+        queue.push(o)
+      }
+    }
+    seen
+  }
+  # the pieces a side of piece i shares a vertex with, but at the chord's ends
+  let next_to = fn (rings, i, ends) {
+    let out = Set()
+    for r in rings {
+      for v in 0..r.size() / 2 {
+        let at = key(r[2 * v], r[2 * v + 1])
+        continue if ends.contains(at)
+        for o in g.owners.get(at, []) {
+          out.add(o) if o != i
+        }
+      }
+    }
+    out.iter().collect()
+  }
+  let chords = []
+  for i in lake {
+    let p = pieces[i]
+    for ri, r in p.rings.enumerate() {
+      # the vertices a dam may end at: on the shore, DAM_STEP_M apart
+      let ends = []
+      for v in 0..r.size() / 2 {
+        let (x, y) = (r[2 * v], r[2 * v + 1])
+        continue if border_vertex(x, y)
+        let last = ends.empty() ? nil : ends[-1]
+        ends.push(v) if last == nil || dist(x, y, r[2 * last], r[2 * last + 1]) >= DAM_STEP_M
+      }
+      for s in 0..ends.size() {
+        for t in s + 1..ends.size() {
+          let (a, b) = (ends[s], ends[t])
+          let length = dist(r[2 * a], r[2 * a + 1], r[2 * b], r[2 * b + 1])
+          chords.push((length, i, ri, a, b)) if length <= MAX_DAM_M && length > 0.0
+        }
+      }
+    }
+  }
+  for (_, i, ri, a, b) in chords.sorted_by(|c| c[0]) {
+    let p = pieces[i]
+    let r = p.rings[ri]
+    let (ax, ay, bx, by) = (r[2 * a], r[2 * a + 1], r[2 * b], r[2 * b + 1])
+    continue if !data.inside(p.rings, (ax + bx) / 2.0, (ay + by) / 2.0)
+    continue if crosses(p.rings, ax, ay, bx, by)
+    let (one, other) = part(p, ri, a, b)
+    let ends = [key(ax, ay), key(bx, by)].to_set()
+    let near_one = reach(next_to(one, i, ends), i)
+    let near_other = reach(next_to(other, i, ends), i)
+    continue if near_one.iter().any(|o| near_other.contains(o))
+    let side = fn (rings, near) {
+      p.clear.filter(|(_, x, y)| data.inside(rings, x, y)).map(|(h, _, _)| h) +
+        near.iter().flat_map(|o| pieces[o].clear.map(|(h, _, _)| h)).collect()
+    }
+    let (lo, hi) = (side(one, near_one), side(other, near_other))
+    continue if lo.size() < DAM_NODES || hi.size() < DAM_NODES
+    continue if Math.abs(median(lo) - median(hi)) <= DAM_M
+    return {i, ri, a, b}
+  }
+  nil
+}
+
+# the lakes parted at their dams, until none has one; each part a piece of
+# its own, made again from its rings
+mut g = graph(pieces)
+mut lakes = lakes_of(pieces, g)
+let dams = []
+for round in 0..=DAM_ROUNDS {
+  let found = lakes.map(|lake| dam_of(lake, pieces, g)).filter(|d| d != nil)
+  break if found.empty()
+  throw "the lakes still have dams after {DAM_ROUNDS} rounds" if round == DAM_ROUNDS
+  for d in found.sorted_by(|d| -d.i) {
+    let p = pieces[d.i]
+    let r = p.rings[d.ri]
+    dams.push(((r[2 * d.a] + r[2 * d.b]) / 2.0, (r[2 * d.a + 1] + r[2 * d.b + 1]) / 2.0))
+    let (one, other) = part(p, d.ri, d.a, d.b)
+    pieces[d.i] = piece(p.k, p.kind, one)
+    pieces.push(piece(p.k, p.kind, other))
+  }
+  g = graph(pieces)
+  lakes = lakes_of(pieces, g)
+}
+
+# --- the sea --------------------------------------------------------------------
+
+# each piece's unit, which floods whole: its lake, or the piece alone
+let unit = range(pieces.size()).collect()
+for lake in lakes {
+  for i in lake {
+    unit[i] = lake[0]
+  }
+}
+let floors = {}
+for i, p in pieces.enumerate() {
+  continue if p.floor == nil
+  let u = unit[i]
+  floors[u] = floors.has(u) ? Math.min(floors[u], p.floor) : p.floor
+}
+let flooded = Set()
+let queue = []
+for i, p in pieces.enumerate() {
+  let u = unit[i]
+  continue if flooded.contains(u)
+  continue if !SEA_KINDS.contains(p.kind) && (p.floor == nil || p.floor > SEA_MAX_M)
+  flooded.add(u)
+  queue.push(u)
+}
+let members = range(pieces.size()).collect().group_by(|i| unit[i])
+mut next = 0
+while next < queue.size() {
+  let u = queue[next]
+  next += 1
+  for i in members[u] {
+    for near in [g.touch[i], g.cut[i]] {
+      for o in near {
+        let v = unit[o]
+        continue if flooded.contains(v) || floors.get(v, nil) != nil && floors[v] > FLOOD_M
+        flooded.add(v)
+        queue.push(v)
+      }
+    }
+  }
+}
+
+# --- out ------------------------------------------------------------------------
+
+fn length(g) {
+  range(DIRECTIONS).map(fn (d) {
+    let a = to_float(d) * Math.pi / to_float(DIRECTIONS)
+    let (c, s) = (Math.cos(a), Math.sin(a))
+    mut (lo, hi) = (Math.inf, -Math.inf)
+    for i in g {
+      for r in pieces[i].rings {
+        for v in 0..r.size() / 2 {
+          let t = r[2 * v] * c + r[2 * v + 1] * s
+          lo = Math.min(lo, t)
+          hi = Math.max(hi, t)
+        }
+      }
+    }
+    hi - lo
+  }).max()
+}
+
+let t0 = Time.monotonic()
+let buckets = tiled.empty()
+let stats = {mut sea: 0, mut lakes: 0, mut creeks: 0, mut pieces: 0, mut vertices: 0, mut narrow: 0}
+let put = fn (i, body, level) {
+  let p = pieces[i]
+  buckets[p.k].push(String.pack('f32', [level]) +
+    String.pack('u16', [body, p.rings.size()]) +
+    polygons.rings(p.k, p.rings))
+  stats.pieces += 1
+  stats.vertices += p.rings.map(|r| r.size() / 2).sum()
+}
+for i in 0..pieces.size() {
+  if flooded.contains(unit[i]) {
+    put(i, surfaces_mod.SEA, 0.0)
+    stats.sea += 1
+  }
+}
+for g in lakes {
+  continue if flooded.contains(unit[g[0]]) || length(g) < MIN_LENGTH_M
+  let (level, from_nodes) = surface_of(pieces, g)
+  throw "a lake {length(g):.0f} m long with no lattice inside" if level == nil
+  throw "a lake at {level} m, not the sea's" if level <= SEA_MAX_M
+  if !from_nodes && creek(g) {
+    stats.creeks += 1
+    continue
+  }
+  stats.lakes += 1
+  stats.narrow += 1 if !from_nodes
+  for i in g {
+    put(i, surfaces_mod.SEA + stats.lakes, level)
+  }
+}
+throw "{stats.lakes} lakes: a body's number is a u16" if surfaces_mod.SEA + stats.lakes > 65535
+
+FS.write("{common.DATA}/surfaces.bin", tiled.pack(buckets))
+notes.write(
+  'surfaces',
+  {
+    source: 'the water of water.bin whose surface is flat, the sea and the lakes and reservoirs, their surfaces from terrain.bin',
+    sea_kinds: SEA_KINDS,
+    sea_max_m: SEA_MAX_M,
+    flood_m: FLOOD_M,
+    sea_pieces: stats.sea,
+    kinds: KINDS,
+    min_length_m: MIN_LENGTH_M,
+    min_nodes: MIN_NODES,
+    clear_m: CLEAR_M,
+    lattice_m: LATTICE_M,
+    join_m: JOIN_M,
+    max_dam_m: MAX_DAM_M,
+    dam_nodes: DAM_NODES,
+    dam_m: DAM_M,
+    dam_step_m: DAM_STEP_M,
+    dams: dams.size(),
+    creek_slope: CREEK_SLOPE,
+    creek_length_m: CREEK_LENGTH_M,
+    creek_width_m: CREEK_WIDTH_M,
+    creeks: stats.creeks,
+    lakes: stats.lakes,
+    narrow_lakes: stats.narrow,
+    pieces: stats.pieces,
+    vertices: stats.vertices,
+  },
+)
+println("surfaces.bin: {stats}, {dams.size()} dams, {FS.stat("{common.DATA}/surfaces.bin").size} bytes, {Time.monotonic() - t0:.1f} s")
+for (x, y) in dams {
+  println("  a dam at {geo.to_latlon(x, y)}")
+}

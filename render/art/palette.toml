@@ -1,0 +1,20 @@
+# The 32 colours the scenery draws from, by index, as
+# hex. Facade patterns, far colours,
+# the runways, the sky and haze (render/sky.cul) and the baked ground
+# (render/art/ground.toml) name a colour by its index here.
+colours = [
+  # 0-6: shadows and violets, the stone's shade end, road grey
+  '373950', '444764', '545778', '737797', '7a7d8a', '989bb1', 'bab8c9',
+  # 7-15: glass, water, sky
+  '4a688c', '6181a4', '469cac', '6dbfca', '5993d5', '92c0e7', 'e2e6df', 'c8d3d5', '8fb2cc',
+  # 16-18: grass, light to shade
+  'afce68', '77ac57', '497869',
+  # 19-20: stone and sand
+  'e8ddc5', 'e0cca9',
+  # 21-26: bricks and warms
+  'e79b8e', '946070', 'd17a59', 'ebbc66', 'f3ab7a', 'f9e2ad',
+  # 27: white
+  'f6f2e9',
+  # 28-31: instruments and HUD (green, amber, red, magenta)
+  '3fbf9a', 'e3b341', 'd9483b', 'c86ac8',
+]

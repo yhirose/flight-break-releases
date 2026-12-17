@@ -1,0 +1,171 @@
+# Building outlines and heights of New York City (NYC Building Footprints),
+# joined to their tax lot's use, floors and year (MapPLUTO), written to
+# world/data/buildings.bin.
+#
+#   culebra --jit tools/buildings.cul [--refresh]
+#
+# Outlines are simplified to 0.25 m (the source is good to about 0.3 m).
+# Footprints are not cut: a building belongs to the tile (world/area.cul) its
+# vertex average lies in. Layout: world/data/README.md. A record's ground is
+# 0: tools/footings.cul sets it from the game's terrain, cut for the pads of
+# the buildings on slopes (tools/benches.cul), so a building stands on the
+# ground that is drawn (the City's ground_elevation is asked for all the same,
+# so the pages cached for the query serve it).
+# The rest of the area outside the five boroughs is tools/overture.cul's.
+
+import units from '../sim/units.cul'
+import area from '../world/area.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import socrata from './lib/socrata.cul'
+import clip from './lib/clip.cul'
+import tiled from './lib/tiled.cul'
+import footprints from './lib/footprints.cul'
+
+let FOOTPRINTS = '5zhs-2jue'
+let MARGIN = 300.0
+# outlines are simplified to this, m (the source is good to about 0.3 m)
+let TOLERANCE = 0.25
+let ARCGIS = 'https://services5.arcgis.com/GfwWNkhOj9bNBqoJ/ArcGIS/rest/services/MAPPLUTO/FeatureServer/0'
+
+# A numeric attribute, 0 when it is missing.
+fn num(v) {
+  v == nil || v == '' ? 0.0 : to_float(v)
+}
+
+# --- MapPLUTO: tax lot attributes by BBL --------------------------------------
+
+# The attribute table of every lot of the city (the service's spatial filter
+# is too slow to page through; lots outside the area cost only memory), paged
+# by OBJECTID: BBL -> (landuse, floors, year, class char 1, class char 2),
+# and the version name the lots carry.
+fn pluto() {
+  let dir = "{common.CACHE}/raw/mappluto/all"
+  mut lots = {}
+  mut versions = {}
+  mut paths = []
+  mut last = 0
+  while true {
+    let path = "{dir}/{paths.size()}.json"
+    let body = common.fetch(
+      "{ARCGIS}/query",
+      path,
+      params: {
+        'where': "OBJECTID>{last}",
+        'outFields': 'OBJECTID,BBL,LandUse,NumFloors,YearBuilt,BldgClass,Version',
+        'returnGeometry': 'false',
+        'orderByFields': 'OBJECTID',
+        'resultRecordCount': '2000',
+        'f': 'json',
+      },
+      valid: common.json_ok,
+    )
+    let page = JSON.parse(body)
+    throw "MapPLUTO page {paths.size()}: {page.error}" if page.has('error')
+    paths.push(path)
+    for f in page.features {
+      let a = f.attributes
+      last = a.OBJECTID
+      continue if a.BBL == nil
+      let cls = to_string(a.BldgClass ?? '').bytes().collect()
+      lots[to_string(to_long(a.BBL))] = (
+        to_long(num(a.LandUse)),
+        Math.min(to_long(num(a.NumFloors) + 0.5), 255),
+        to_long(num(a.YearBuilt)),
+        !cls.empty() ? cls[0] : 0,
+        cls.size() > 1 ? cls[1] : 0,
+      )
+      versions[to_string(a.Version)] = true
+    }
+    break if !page.get('exceededTransferLimit', false)
+  }
+  let names = versions.keys().sorted()
+  println("MapPLUTO: {lots.size()} lots in {paths.size()} pages, version {names}")
+  (lots, names)
+}
+
+# --- footprints ---------------------------------------------------------------
+
+# GeoJSON [lon, lat] ring -> flat counter-clockwise [x, y, ...] in the
+# plane, the closing point dropped.
+fn ring_xy(ring) {
+  let pts = clip.open_ring(ring)
+  return pts if clip.area2(pts) >= 0.0
+  let n = pts.size() / 2
+  range(n)
+    .flat_map(|i| [pts[2 * (n - 1 - i)], pts[2 * (n - 1 - i) + 1]])
+    .collect()
+}
+
+let (lots, pluto_versions) = pluto()
+let buckets = tiled.empty()
+let stats = {
+  mut footprints: 0,
+  mut vertices: 0,
+  mut no_height: 0,
+  mut no_lot: 0,
+  mut outside: 0,
+  mut degenerate: 0,
+}
+
+let footprints_version = socrata.each_page(FOOTPRINTS, 'the_geom,bin,base_bbl,height_roof,ground_elevation,feature_code,construction_year', 'the_geom', MARGIN, fn (feats) {
+  for f in feats {
+    let g = f.geometry
+    continue if g == nil
+    let p = f.properties
+    let lot = lots.get(to_string(to_long(num(p.base_bbl))), nil)
+    let polys = g.type == 'MultiPolygon' ? g.coordinates : [g.coordinates]
+    for poly in polys {
+      let pts = clip.simplify_ring(ring_xy(poly[0]), TOLERANCE)
+      let n = pts.size() / 2
+      if n < 3 {
+        stats.degenerate += 1
+        continue
+      }
+      let (cx, cy) = clip.centroid(pts)
+      let k = area.tile_of(cx, cy)
+      if k == nil {
+        stats.outside += 1
+        continue
+      }
+      let h = clip.dm(num(p.height_roof) * units.FT)
+      stats.no_height += 1 if h <= 0
+      stats.no_lot += 1 if lot == nil
+      let (use, floors, lot_year, c1, c2) = lot ?? (0, 0, 0, 0, 0)
+      let year = to_long(num(p.construction_year))
+      buckets[k].push(footprints.record(
+        to_long(num(p.bin)),
+        to_long(num(p.feature_code)),
+        year > 0 ? year : lot_year,
+        0,
+        h > 0 ? h : 0,
+        use,
+        floors,
+        String.from_bytes([c1, c2].filter(|x| x != 0)),
+        clip.rel_dm(k, pts),
+      ))
+      stats.footprints += 1
+      stats.vertices += n
+    }
+  }
+  println("  {stats.footprints} footprints so far")
+})
+
+FS.write("{common.DATA}/buildings.bin", tiled.pack(buckets))
+notes.write(
+  'buildings',
+  {
+    source: 'NYC Building Footprints (OTI) joined to MapPLUTO (DCP)',
+    url: "https://data.cityofnewyork.us/d/{FOOTPRINTS}",
+    footprints_version,
+    mappluto_url: 'https://www.arcgis.com/home/item.html?id=1564ace0b4f44318ac39920737f9bd07',
+    mappluto_version: pluto_versions.join(' '),
+    footprints: stats.footprints,
+    vertices: stats.vertices,
+    without_roof_height: stats.no_height,
+    without_lot: stats.no_lot,
+    outside_area: stats.outside,
+    degenerate_outlines: stats.degenerate,
+  },
+)
+println("buildings: {stats}, {FS.stat("{common.DATA}/buildings.bin").size} bytes")

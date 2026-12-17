@@ -1,0 +1,54 @@
+# An image as an indexed PNG (colour type 3, 8 bits a pixel): a palette of
+# its colours, sorted, and one byte a pixel, and with `alpha` the colours'
+# alphas (tRNS). An image of few colours packs several times smaller than as
+# the RGBA PNG Scene.Image.to_png writes, and reads back the same through
+# Scene.Image.from_png. The same image gives the same bytes.
+
+import pngw from '../../render/png.cul'
+
+# The PNG's bytes of `img`, of at most 256 colours (raises otherwise: a
+# ground image of more has lost its palette), and opaque unless `alpha`
+# (raises otherwise: a pixel see-through by mistake would ship silently).
+# With `alpha`, a tRNS chunk carries every colour's alpha, opaque or not, so
+# the file says it has them (render/terrain.cul's near images).
+fn indexed(img, *, alpha = false) {
+  let (w, h) = (to_long(img.width()), to_long(img.height()))
+  let pixels = range(h)
+    .flat_map(|y| range(w).map(|x| img.get(x, y)).collect())
+    .collect()
+  let colours = Set()
+  for p in pixels {
+    colours.add(p)
+  }
+  let palette = colours.to_array().sorted()
+  throw "png.indexed: {palette.size()} colours, at most 256" if palette.size() >
+    256
+  throw "png.indexed: a pixel is not opaque" if !alpha &&
+    palette.any(|p| p & 0xff != 255)
+  let index = {}
+  for i in 0..palette.size() {
+    index[palette[i]] = i
+  }
+  # each row its filter byte (0, none: the one PNG advises for a palette)
+  # and its indices
+  let raw = range(h).map(fn (y) {
+    let row = repeat(w + 1, 0)
+    for x in 0..w {
+      row[x + 1] = index[pixels[y * w + x]]
+    }
+    String.pack('u8', row)
+  }).collect().join('')
+  let plte = String.pack(
+    'u8',
+    palette.flat_map(|p| [p >> 24 & 0xff, p >> 16 & 0xff, p >> 8 & 0xff]),
+  )
+  let trns = alpha ? String.pack('u8', palette.map(|p| p & 0xff)) : nil
+  pngw.encode(w, h, pngw.INDEXED, raw, plte:, trns:, level: 9)
+}
+
+# Whether the PNG `bytes` is indexed: its IHDR's colour type (byte 25) is 3.
+fn is_indexed(bytes) {
+  String.unpack('u8', bytes, at: 25, count: 1)[0] == 3
+}
+
+export {indexed, is_indexed}

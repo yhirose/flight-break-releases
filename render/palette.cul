@@ -1,0 +1,61 @@
+# The 32 colours the scenery draws from:
+# render/art/palette.toml, read once. The facades, the sky and the haze name a
+# colour by its index here; the ground tool (tools/ground.cul) bakes the ground
+# from the same file.
+# Makes values only: nothing here draws.
+
+# (r, g, b) of a colour written as hex, 'rrggbb'
+fn hex(h) {
+  (
+    to_long(h.slice(0, 2), base: 16),
+    to_long(h.slice(2, 4), base: 16),
+    to_long(h.slice(4, 6), base: 16),
+  )
+}
+
+let PAL = TOML.parse(Dir.embedded('art').read('palette.toml')).colours.map(hex)
+# how many colours there are: an index is from 0 to one under it
+let COUNT = PAL.size()
+
+# (r, g, b) of palette colour `i`
+fn rgb(i) {
+  PAL[i]
+}
+
+# sRGB byte -> linear light 0..1, and back to the nearest byte
+fn to_linear(c) {
+  let s = c / 255.0
+  s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+}
+
+fn from_linear(l) {
+  let s = l <= 0.0031308 ? l * 12.92 : 1.055 * l ** (1.0 / 2.4) - 0.055
+  Math.clamp(to_long(Math.round(s * 255.0)), 0, 255)
+}
+
+# The colour a share `t` (0..1) of the way from `a` to `b`, both (r, g, b),
+# mixed in linear light as the air and the sun mix (render/runways.cul's own
+# mix is in the bytes' own space).
+fn mix(a, b, t) {
+  let ch = |i| {
+    let la = to_linear(a[i])
+    from_linear(la + (to_linear(b[i]) - la) * t)
+  }
+  (ch(0), ch(1), ch(2))
+}
+
+# A colour as render/art/ground.toml names it: a palette index, or `{mix = [a, b],
+# t = 0.3}`, the colour a share `t` of the way from palette colour `a` to `b`
+# (a shade inside a family, as the palette allows).
+fn colour(spec) {
+  spec is Long ? rgb(spec) : mix(rgb(spec.mix[0]), rgb(spec.mix[1]), spec.t)
+}
+
+# The lightness of a colour (r, g, b) as the eye sees it, CIE L*: 0 black to
+# 100 white, a step of it the same step anywhere on the way.
+fn lightness((r, g, b)) {
+  let y = 0.2126 * to_linear(r) + 0.7152 * to_linear(g) + 0.0722 * to_linear(b)
+  y > 216.0 / 24389.0 ? 116.0 * y ** (1.0 / 3.0) - 16.0 : y * 24389.0 / 27.0
+}
+
+export {COUNT, rgb, hex, to_linear, from_linear, mix, colour, lightness}

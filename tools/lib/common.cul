@@ -1,0 +1,115 @@
+# What every tool under tools/ shares: where the raw downloads are cached,
+# the one way to download (GET only, cached, retried), and where the converted
+# assets go. Raw data lives outside the repository so that every worktree
+# shares it; `--refresh` on any tool downloads its sources again. The
+# exception is a source whose editions leave its server soon (the FAA's
+# airport diagrams, tools/faa/): it is kept in git and not downloaded again.
+
+# path `p` as it is when there is no link in it, when it is there
+fn real(p) {
+  FS.exists(p) ? FS.realpath(p) : p
+}
+
+# the folder every worktree and session of this machine shares: FLIGHT_CACHE,
+# by default as dev/lib/cache.sh has it for the shell
+let CACHE = Sys.env('FLIGHT_CACHE').presence() ??
+  "{Sys.env('HOME')}/Projects/.cache/flight-break"
+# the bakes git does not keep, every worktree's (tools/lib/bakes.cul), and
+# what a bake keeps there for itself (the ground's tiles' bases)
+let STORE = real(Sys.env('FLIGHT_BAKE_STORE').presence() ?? "{CACHE}/store")
+let REFRESH = Sys.argv.contains('--refresh')
+# the checkout the tool is run from (the tools sit one level below the root,
+# in tools/<name>.cul), and its assets
+let ROOT = FS.dirname(FS.dirname(FS.realpath(Sys.script)))
+let DATA = "{ROOT}/world/data"
+
+# Download `url` (with `params`) to `path` unless it is cached already, and
+# return the bytes. `refresh: false` keeps the file under `--refresh`: a
+# file kept in git (above). Http.get raises when a response repeats a header
+# (the census server's Cloudflare front sometimes sends two Set-Cookie
+# lines), and the public servers drop a request now and then: try again.
+fn fetch(
+  url,
+  path,
+  *,
+  params = nil,
+  attempts = 6,
+  valid = nil,
+  refresh = REFRESH,
+) {
+  if refresh || !FS.exists(path) {
+    FS.mkdir(FS.dirname(path))
+    let r = retried(
+      url,
+      attempts,
+      valid,
+      || Http.get(url, params:, timeout: 600),
+    )
+    # a partial file must never look cached
+    FS.write("{path}.part", r.body)
+    FS.rename("{path}.part", path)
+    return r.body
+  }
+  FS.read(path)
+}
+
+# Download `url` to the file `path`, streamed rather than held (a state's
+# OpenStreetMap extract is hundreds of MB), and return the response's
+# headers, their names lower case. The caller decides when to download.
+fn fetch_file(url, path, *, attempts = 6) {
+  FS.mkdir(FS.dirname(path))
+  let r = retried(
+    url,
+    attempts,
+    nil,
+    || Http.get(url, into: "{path}.part", timeout: 3600),
+  )
+  FS.rename("{path}.part", path)
+  r.headers.keys().map(|k| (k.lower(), r.headers[k])).to_object()
+}
+
+# The first good response `get` gives in `attempts` tries, waiting longer
+# between each.
+fn retried(url, attempts, valid, get) {
+  for attempt in range(attempts) {
+    Time.sleep(to_float(2 ** attempt - 1))  # 0, 1, 3, 7 ... s between tries
+    let r = try {
+      get()
+    } catch e {
+      println("GET {url}: {e}, attempt {attempt + 1}")
+      nil
+    }
+    if r != nil {
+      # some services answer an error with 200 and a body that is not the
+      # data: such a body must never be cached
+      return r if r.ok && (valid == nil || valid(r.body))
+      println("GET {url} -> {r.status}{r.ok ? ', not the data' : ''}, attempt {attempt + 1}")
+    }
+  }
+  throw "GET {url} failed"
+}
+
+# `valid` checks for `fetch`: the body is JSON without an "error" member, a
+# PNG, a ZIP, a PDF.
+fn json_ok(body) {
+  let v = try {
+    JSON.parse(body)
+  } catch e {
+    nil
+  }
+  v != nil && !(type_of(v) == 'Object' && v.has('error'))
+}
+
+fn png_ok(body) {
+  body.slice(1, 4) == 'PNG'
+}
+
+fn zip_ok(body) {
+  body.slice(0, 2) == 'PK'
+}
+
+fn pdf_ok(body) {
+  body.slice(0, 5) == '%PDF-'
+}
+
+export {real, CACHE, STORE, REFRESH, ROOT, DATA, fetch, fetch_file, json_ok, png_ok, zip_ok, pdf_ok}

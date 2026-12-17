@@ -1,0 +1,168 @@
+# The landmarks and the bridges as the aircraft meets them: the pieces
+# world/solids.cul holds of a landmark's shape (render/landmark.cul's
+# Landmark.solids, in the world), each a box fitted to an outline as a
+# building's is (solids.pieces), from a floor to a roof. What a shape gives is
+# cut until each piece is true to it within about STEP_M:
+#
+#   loft     in bands of height over which its rings move no more than
+#            STEP_M, each the hull of the rings at its bottom and its top
+#            (the ring itself where they are one): a tower that narrows or
+#            turns claims no air beside its top
+#   ramp     along its path until its top and its underside rise no more
+#            than STEP_M a piece, each from its underside to its top: an
+#            approach, and a truss's outline between its chords (the air
+#            under either is open)
+#   lattice  members put together (a steel tower, a tower's post): in bands
+#            STEP_M high, each the hull of what of the members the band
+#            holds, so the members and the gaps between them are met as one
+#
+# A piece is (cell (i, j), (floor, roof, x, y, half along, half across, way,
+# flags)), floor and roof in dm above sea level, the rest a building's
+# piece's record (solids.pieces), flags solids.BRIDGE and solids.LEE. A
+# piece the band over it continues, the same in plan, is that one made
+# taller. tools/solids_landmarks.cul makes the built-in landmarks' pieces
+# with this, and a package's are made with it as it is read.
+
+import poly from './polygon.cul'
+import solids from './solids.cul'
+
+# how far a shape may stray from a piece's outline from its floor to its
+# roof, m
+let STEP_M = 1.0
+
+# The pieces of the shapes `shapes` (Landmark.solids's) of a landmark,
+# a bridge's if `bridge`: of a bridge the lee counts only what stands on
+# its own ground (a loft `standing`: its towers' legs, its piers), not what
+# it holds up (its deck, its trusses, its approaches, the posts on them).
+fn pieces(shapes, *, bridge) {
+  shapes.flat_map(|s| {
+    let standing = !bridge || s.get('standing', false)
+    let flags = (bridge ? solids.BRIDGE : 0) | (standing ? solids.LEE : 0)
+    let bands = match s.kind {
+      'loft' => loft(s),
+      'ramp' => ramp(s),
+      'lattice' => lattice(s),
+    }
+    stacked(bands, flags)
+  })
+}
+
+# The pieces of `bands` [(outline [x, y, ...], floor m, roof m)], bottom up
+# where they stack, with `flags`: a piece of a band the same in plan as one
+# of the band under it, which reaches up to it, is that one made taller.
+# A floor is kept in solids.ROOF_STEP as a roof is (solids.pieces), down.
+fn stacked(bands, flags) {
+  let out = []
+  # the plan of each piece of out, by its index there
+  let at = {}
+  for (outline, floor, roof) in bands {
+    continue if roof <= floor || outline.size() < 6
+    let low = Math.clamp(
+      to_long(Math.floor(floor / solids.ROOF_STEP)),
+      0,
+      solids.TOP_STEPS,
+    )
+    for ((i, j), (top, x, y, hu, hv, w)) in solids.pieces(outline, roof) {
+      let plan = (i, j, x, y, hu, hv, w)
+      let k = at.get(plan, -1)
+      if k >= 0 && low <= out[k][1][1] {
+        let (b, t, _, _, _, _, _, _) = out[k][1]
+        out[k] = ((i, j), (b, Math.max(t, top), x, y, hu, hv, w, flags))
+      } else {
+        at[plan] = out.size()
+        out.push(((i, j), (low, top, x, y, hu, hv, w, flags)))
+      }
+    }
+  }
+  out
+}
+
+# A loft {lower, upper, z0, z1} in bands (`pieces`): its corners paired,
+# lower[k] to upper[k], as its walls join them.
+fn loft(s) {
+  let (lower, upper) = (s.lower, s.upper)
+  let n = lower.size()
+  let moves = iota(n).map(|k| Math.sqrt((upper[k][0] - lower[k][0]) ** 2 +
+    (upper[k][1] - lower[k][1]) ** 2))
+  let m = Math.max(1, to_long(Math.ceil(moves.max() / STEP_M)))
+  let flat = |ring| ring.flat_map(|(x, y)| [x, y])
+  # the ring a share t of the way up
+  let at = |t| iota(n).map(|k| (
+    lower[k][0] + (upper[k][0] - lower[k][0]) * t,
+    lower[k][1] + (upper[k][1] - lower[k][1]) * t,
+  ))
+  let still = moves.max() == 0.0
+  iota(m).map(|b| {
+    let (ta, tb) = (to_float(b) / m, to_float(b + 1) / m)
+    let outline = still ? flat(lower) : poly.hull(flat(at(ta) + at(tb)))
+    (outline, s.z0 + (s.z1 - s.z0) * ta, s.z0 + (s.z1 - s.z0) * tb)
+  })
+}
+
+# A ramp {ring, tops, bottoms} in pieces along its path (`pieces`): its
+# ring's right side from the start to the end, then its left side back,
+# each corner's top and underside.
+fn ramp(s) {
+  let ring = s.ring
+  let n = ring.size() / 2
+  let out = []
+  let on = |(ax, ay), (bx, by), t| [ax + (bx - ax) * t, ay + (by - ay) * t]
+  for k in 0..n - 1 {
+    # this segment's right corners, left corners, tops and undersides
+    let (r0, r1) = (ring[k], ring[k + 1])
+    let (l0, l1) = (ring[2 * n - 1 - k], ring[2 * n - 2 - k])
+    let (t0, t1) = (s.tops[k], s.tops[k + 1])
+    let (u0, u1) = (s.bottoms[k], s.bottoms[k + 1])
+    let rise = Math.max(Math.abs(t1 - t0), Math.abs(u1 - u0))
+    let m = Math.max(1, to_long(Math.ceil(rise / STEP_M)))
+    for b in 0..m {
+      let (ta, tb) = (to_float(b) / m, to_float(b + 1) / m)
+      let outline = on(r0, r1, ta) +
+        on(r0, r1, tb) +
+        on(l0, l1, tb) +
+        on(l0, l1, ta)
+      let floor = Math.min(u0 + (u1 - u0) * ta, u0 + (u1 - u0) * tb)
+      let roof = Math.max(t0 + (t1 - t0) * ta, t0 + (t1 - t0) * tb)
+      out.push((outline, floor, roof))
+    }
+  }
+  out
+}
+
+# A lattice {members: [(a, b, r)]} in bands (`pieces`): each band holds of
+# each member what of it is within its height, a member r thick either way.
+fn lattice(s) {
+  let ms = s.members
+  let low = ms.map(|((_, _, az), (_, _, bz), r)| Math.min(az, bz) - r).min()
+  let high = ms.map(|((_, _, az), (_, _, bz), r)| Math.max(az, bz) + r).max()
+  let m = Math.max(1, to_long(Math.ceil((high - low) / STEP_M)))
+  let h = (high - low) / m
+  iota(m).map(|b| {
+    let (za, zb) = (low + h * b, low + h * (b + 1))
+    let pts = ms.flat_map(|(a, c, r)| held(a, c, r, za, zb))
+    (pts.empty() ? [] : poly.hull(pts), za, zb)
+  })
+}
+
+# What of the member from `a` to `c`, `r` thick, band za..zb holds: the
+# corners of a square r out from each end of its axis within za - r to
+# zb + r, as [x, y, ...] (none when it passes the band by).
+fn held((ax, ay, az), (cx, cy, cz), r, za, zb) {
+  let (lo, hi) = (za - r, zb + r)
+  # a level member is held whole, or not at all
+  return [] if az == cz && (az < lo || az > hi)
+  # the share of the way from a to c where its axis is at lo and at hi
+  let (
+    ta,
+    tb,
+  ) = az == cz ? (0.0, 1.0) : ((lo - az) / (cz - az), (hi - az) / (cz - az))
+  let t0 = Math.max(0.0, Math.min(ta, tb))
+  let t1 = Math.min(1.0, Math.max(ta, tb))
+  return [] if t0 > t1
+  [t0, t1].flat_map(|t| {
+    let (x, y) = (ax + (cx - ax) * t, ay + (cy - ay) * t)
+    [x - r, y - r, x + r, y - r, x + r, y + r, x - r, y + r]
+  })
+}
+
+export {STEP_M, pieces}

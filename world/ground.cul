@@ -1,0 +1,165 @@
+# The kind of the ground at a point, the one answer
+# the tyres (sim/fdm.cul), the judge of a landing (sim/judge.cul) and the
+# hull all read (world/terrain.cul's `kind`). It comes from the data, in
+# this order:
+#
+#   PAVED     a runway (each end of data/runways.toml, its whole length and
+#             width) or a taxiway or apron (pavement.bin)
+#   WATER     inside a water polygon (water.bin, filed by tools/
+#             water_strips.cul), as the ground image paints the water
+#   OBSTACLE  a cell of the land cover that is the woods or built-up land
+#             (cover.bin, the classes tools/cover.toml names)
+#   OPEN      anywhere else: grass and dirt, where an aircraft may land
+#
+# Nothing here says how long or level a place to land must be: that is the
+# physics' (an aircraft that cannot stop runs into the obstacle beyond).
+# Everything is read when it is loaded (`load`, which world/terrain.cul's
+# load calls): asking allocates nothing and changes nothing, so the flight
+# model asks inside its step. The kinds are world/kinds.cul's numbers.
+
+import area from './area.cul'
+import data from './data.cul'
+import kinds from './kinds.cul'
+import poly from './polygon.cul'
+import runways from './runways.cul'
+
+# cover.bin (tools/cover.cul): a bit a 30 m cell of landcover.bin's grid,
+# set for an obstacle.
+class Cover {
+  new(@bytes) {
+    (@grid, @at) = data.cover(bytes)
+    # the byte a lookup reads, into one Array kept for it
+    @byte = [0]
+  }
+
+  # whether the cell (x, y) is in is an obstacle; the edge cell for a point
+  # outside the grid. Read from the file's bytes as they are: unpacked, its
+  # bits would be eight times the memory.
+  obstacle(x, y) {
+    let k = @grid.index(x, y)
+    String.unpack('u8', @bytes, at: @at + (k >> 3), into: @byte)
+    @byte[0] >> (k & 7) & 1 == 1
+  }
+}
+
+# The water polygons of water.bin, as water_strips.bin (tools/water_strips.cul)
+# files them: each tile's edges by the strip of STRIP_M they cross, a word
+# an edge, each polygon's run of them together, for the even-odd rule on the
+# few edges of a point's strip. A point is in the water when it is inside
+# any polygon (some overlap, so the rule is each polygon's own).
+class Water {
+  new(bytes) {
+    let w = data.water_strips(bytes)
+    (
+      @strips,
+      @strip_m,
+      @base,
+      @starts,
+      @words,
+    ) = (w.strips, w.strip_m, w.base, w.starts, w.words)
+  }
+
+  # whether (x, y) is inside a water polygon
+  holds(x, y) {
+    let k = area.tile_of(x, y)
+    return false if k == nil || @base[k] < 0
+    # the ends are put back from the tile's corner as data.points does
+    let ox = area.tile_x0(k)
+    let oy = area.tile_y0(k)
+    let s = @base[k] +
+      Math.clamp(to_long(Math.floor((y - oy) / @strip_m)), 0, @strips - 1)
+    # poly.inside_ring's even-odd rule on each polygon's run of edges, from
+    # the words as they are (a ring of them would be made a step)
+    mut odd = false
+    for at in @starts[s]..@starts[s + 1] {
+      let w = @words[at]
+      if w >> 60 & 1 == 1 {
+        return true if odd
+      }
+      let yi = oy + to_float(w >> 15 & 0x7FFF) * data.DM
+      let yj = oy + to_float(w >> 45 & 0x7FFF) * data.DM
+      if (yi > y) != (yj > y) {
+        let xi = ox + to_float(w & 0x7FFF) * data.DM
+        let xj = ox + to_float(w >> 30 & 0x7FFF) * data.DM
+        odd = !odd if x < xi + (y - yi) * (xj - xi) / (yj - yi)
+      }
+    }
+    odd
+  }
+}
+
+# The pavement: each runway (RunwayEnd.covers, its own rectangle) and
+# every taxiway and apron piece of pavement.bin, grouped by airport with the
+# box round them all, each piece with its box.
+class Pavement {
+  new(ends, pieces_by_airport) {
+    let by = {}
+    for e in ends {
+      by.get_or_put(e.airport, {ends: [], rings: []}).ends.push(e)
+    }
+    for airport, pieces in pieces_by_airport {
+      by
+        .get_or_put(airport, {ends: [], rings: []})
+        .rings
+        .extend(pieces.map(|p| p.ring))
+    }
+    @airports = by
+      .values()
+      .map(|a| (
+        poly.extent(a.ends.flat_map(|e| e.ring()) + a.rings.flat_map(|r| r)),
+        a.ends,
+        a.rings,
+        a.rings.map(|r| poly.extent(r)),
+      ))
+      .collect()
+  }
+
+  contains(x, y) {
+    for (box, ends, rings, boxes) in @airports {
+      continue unless in_box(box, x, y)
+      for e in ends {
+        return true if e.covers(x, y)
+      }
+      for i in range(rings.size()) {
+        return true if in_box(boxes[i], x, y) &&
+          poly.inside_ring(rings[i], x, y)
+      }
+    }
+    false
+  }
+}
+
+fn in_box(b, x, y) {
+  x >= b[0] && x <= b[1] && y >= b[2] && y <= b[3]
+}
+
+class Ground {
+  # `cover`: a Cover; `water`: a Water; `pavement`: a Pavement (anything
+  # with `contains(x, y)`)
+  new(@cover, @water, @pavement) {}
+
+  # The kind of the ground at plane point (x, y): world/kinds.cul's PAVED,
+  # WATER, OBSTACLE or OPEN.
+  kind(x, y) {
+    cond {
+      @pavement.contains(x, y) => kinds.PAVED,
+      @water.holds(x, y) => kinds.WATER,
+      @cover.obstacle(x, y) => kinds.OBSTACLE,
+      _ => kinds.OPEN,
+    }
+  }
+}
+
+# The kind of the ground of the whole area, from the data.
+fn load() {
+  Ground(
+    Cover(data.load('cover.bin')),
+    Water(data.load('water_strips.bin')),
+    Pavement(
+      runways.ENDS.values().collect(),
+      data.pavement(data.load('pavement.bin')),
+    ),
+  )
+}
+
+export {Cover, Water, Pavement, Ground, load}

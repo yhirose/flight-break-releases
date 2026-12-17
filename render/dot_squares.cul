@@ -1,0 +1,363 @@
+# Points of light by squares of tiles, kept by distance: the
+# street lamps (render/street_lamps.cul) and the lit windows afar
+# (render/window_lights.cul). A dot is Scene's line of no length, its level's
+# width of `unit`s across: pixels of the standard's frame however far, or with
+# `world` metres, so that it narrows with distance as a patch of light that
+# size does (Scene's lines' world widths), at most `widest` pixels of the
+# standard's frame then (0: no most). It is in its own colour with the
+# haze laid over it (the material's fog); the frame's supersample averages a
+# dot down to one pixel's worth, so it neither breaks up nor flickers as it
+# moves. A dot on a wall faces out of it (Scene's lines.facing), so from
+# behind the wall it is gone rather than showing past its edge as the eye
+# goes by.
+#
+# Each square within reach is one node, keeping the share of its dots its
+# distance calls for (the levels, by render/detail.cul's rule: finer at once,
+# coarser only past a margin), so what is held and drawn follows the
+# distance the eye sees. A square is made again, a few things at a time in
+# its share of render/budget.cul's time a frame, when the level it calls for
+# or the tiles its source leaves out change, the nearest first; what is on
+# screen stays until what replaces it is whole.
+#
+#   let dots = DotSquares(view, root, squares(tiles, size), size, levels,
+#                         unit, colours, source, step, fade: (gone, whole),
+#                         twinkle: 'street', world: false)
+#   dots.twinkle(t)   # every frame, t seconds of the caller's clock
+#
+# `source` gives what the dots stand on: read(t, keep) the things of tile t
+# for a level that keeps `keep` (a list, or a reader handing them out as they
+# are asked for: render/listed.cul), or nil while they are being made
+# elsewhere, and then wait(t, keep) the same, waited for (a shot makes all);
+# dots(things, keep) [x, y, z, colour, nx, ny, ...] (DOT numbers a dot) in
+# world metres of those `keep` keeps (`colour` an index of `colours`, (nx,
+# ny) the way the wall it is on faces, (0, 0) none), left_out(t) whether tile t is
+# shown some other way and has no dots (at most 62 tiles a square), and
+# `moved` a number that changes whenever any tile's left_out may have. A
+# square is looked at again only when its level or `moved` changes, so a
+# frame with nothing to make asks its source nothing: asking it of every
+# square's tiles is some 0.7 ms a frame for the lit windows on the outlines
+# (--jit, all made, the eye over Midtown). A step
+# adds the dots of `step` things. `fade`: the distances the dots are dithered
+# away between, as Scene's distance_fade (nil: none), for dots that stand on
+# what the screen dithers so (render/city.cul's FADES). `bias`: the depth
+# bias (slope, units) they are drawn in front by (lamps.BIAS unless given:
+# the airports' taxiway lights are in front of their pavement). `twinkle`:
+# the name of the lights the dots are (render/twinkle.cul's kind), whose
+# squares past the near level twinkle by their phase groups, or nil for
+# steady dots. A group is a material of its own, its colour set by
+# twinkle(t): a frame sets at most a colour a group, whatever the dots.
+# Until the first twinkle every dot shows all its light, so a picture kept
+# (a fixed view, the same bytes every time) does not twinkle them. `fov()`:
+# the frame's field now, a square in view zoomed in keeping the share of the
+# distance it is seen at (render/detail.cul's scales; nil: of its distance).
+
+import area from '../world/area.cul'
+import budget from './budget.cul'
+import detail from './detail.cul'
+import lamps from './lamps.cul'
+import listed from './listed.cul'
+import space from './space.cul'
+import tw from './twinkle.cul'
+
+# the numbers of a dot in what a source's dots() gives: x, y, z, colour, nx, ny
+let DOT = 6
+
+# The squares of `size` metres a side that tiles `tiles` ({x0, y0}: their
+# south-west corners) fall in: {x0, y0 (its south-west corner), ts (indices
+# of its tiles)}
+fn squares(tiles, size) {
+  let out = []
+  let at = {}
+  for t, tile in tiles.enumerate() {
+    let i = to_long(Math.floor((tile.x0 - area.X0) / size))
+    let j = to_long(Math.floor((tile.y0 - area.Y0) / size))
+    let key = "{i},{j}"
+    if !at.has(key) {
+      at[key] = out.size()
+      out.push({x0: area.X0 + i * size, y0: area.Y0 + j * size, ts: []})
+    }
+    out[at[key]].ts.push(t)
+  }
+  out
+}
+
+# A square being made: `c` its index, `level` and `out` what it is made as
+# (its level, and the bits of its tiles left out), `node` its lines (nil at a
+# level with none), `ts` the tiles it draws, `next` the next of them,
+# `things` that tile's reader once opened, and `count` its dots so far
+class Job {
+  new(@c, @level, @out, @node, @ts) {
+    @next = 0
+    @things = nil
+    @count = 0
+    # the facing (nx, ny) the node gives the dots added next, as Scene's
+    # facing is: none until set, so a node of dots that face no way never
+    # calls it
+    @nx = 0.0
+    @ny = 0.0
+  }
+}
+
+class DotSquares {
+  new(
+    view,
+    root,
+    @squares,
+    @size,
+    @levels,
+    @unit,
+    @colours,
+    @source,
+    @step,
+    *,
+    fade = nil,
+    bias = lamps.BIAS,
+    shine = 1.0,
+    twinkle = nil,
+    @fov = nil,
+    @world = false,
+    @widest = 0.0,
+  ) {
+    let n = @squares.size()
+    if @squares.any(|c| c.ts.size() > 62) {
+      throw 'dot_squares: a square of more than 62 tiles'
+    }
+    # a source that says nothing of what it leaves out would have its tiles
+    # drawn as though none were
+    throw 'dot_squares: a source with no `moved`' if @source.moved == nil
+    # its squares' nodes, under one of its own made now: Scene draws
+    # transparent nodes at the same distance from the eye in the order they
+    # hang in, and another's square centred where one of these is (the lit
+    # windows' two kinds of dots share their squares) would otherwise fall
+    # before or after it by which was made last
+    @root = root.add_node()
+    # by square: its distance, the level it calls for (an index of levels;
+    # -1 none yet), the bits of its tiles its source leaves out, what is on
+    # screen (its level, -1 none yet, and those bits), and its node
+    @dist = repeat(n, 0.0)
+    @wanted = repeat(n, -1)
+    @out = repeat(n, 0)
+    @shown = repeat(n, -1)
+    @shown_out = repeat(n, 0)
+    @nodes = repeat(n, nil)
+    @warped = true
+    # the source's `moved` the bits were taken at (nil: not yet), and
+    # whether a square may be other than it calls for
+    @moved = nil
+    @pending = true
+    # the square being made (a Job), or nil
+    @job = nil
+    let material = || lamps.material(view, bias:, shine:)
+    # the steady dots' material, and the twinkling ones' of each phase group
+    # (render/twinkle.cul), with the share of their light each shows as a
+    # colour's byte, and each square's group
+    @mat = material()
+    @kind = twinkle
+    let groups = @kind == nil ? 0 : tw.art().groups
+    @phases = iota(groups).map(|_| material())
+    @shades = repeat(groups, tw.shade(1.0))
+    @group = @kind == nil
+      ? []
+      : @squares.map(|c| tw.group_of(@kind, c.x0, c.y0))
+    self.fade(fade) if fade != nil
+  }
+
+  # Show the twinkling dots as they are at `t` seconds of the caller's clock
+  # (render/twinkle.cul's brightness): each group's material in the share of
+  # its light it shows, set only when that changes
+  twinkle(t) {
+    for g, m in @phases.enumerate() {
+      let v = tw.shade(tw.brightness(t, g))
+      continue if v == @shades[g]
+      m.rgb(v, v, v)
+      @shades[g] = v
+    }
+  }
+
+  # Dither the dots away between `gone` and `whole` metres from the eye
+  # (distance_fade's) from now on: what `fade` was made with, moved
+  fade((gone, whole)) {
+    for m in [@mat] + @phases {
+      m.distance_fade(gone, whole)
+    }
+  }
+
+  # what square `c`'s dots at level `level` are drawn with
+  material_of(c, level) {
+    @kind != nil && tw.twinkles(level) ? @phases[@group[c]] : @mat
+  }
+
+  warp() {
+    @warped = true
+  }
+
+  choose(eye, fwd) {
+    let fov = @fov == nil ? nil : @fov()
+    let scale = fov == nil
+      ? nil
+      : detail.scales(eye, fwd, fov, detail.zoom(fwd, fov), @size)
+    @pending = true if detail.choose_each(
+      @levels,
+      @squares,
+      eye,
+      @wanted,
+      @dist,
+      @warped,
+      @size,
+      scale:,
+    )
+    @warped = false
+    let moved = @source.moved
+    if moved != @moved {
+      @moved = moved
+      @out = @squares.map(|c| self.left_bits(c))
+      @pending = true
+    }
+  }
+
+  # the source's `moved` every square is made as it calls for at, or nil
+  # while one is not
+  get made_to() {
+    @pending || @job != nil ? nil : @moved
+  }
+
+  # nothing missing is a hole: the dots only make the screen finer, after
+  # the ground and the city (render/budget.cul's rank)
+  wrong() {
+    budget.FINER
+  }
+
+  # Make what the eye calls for until `until` (Time.monotonic() seconds): a
+  # step opens a tile's things, or adds the dots of `step` of them
+  make(until) {
+    while Time.monotonic() < until {
+      if @job == nil {
+        return unless @pending
+        @job = self.next_job()
+        if @job == nil {
+          @pending = false
+          return
+        }
+      }
+      let j = @job
+      if j.next == j.ts.size() {
+        self.finish(j)
+        @job = nil
+      } else if j.things == nil {
+        let (t, keep) = (j.ts[j.next], @levels[j.level].keep)
+        let things = @source.read(t, keep) ??
+          (until == Math.inf ? @source.wait(t, keep) : nil)
+        # not made yet: the square waits for it, and the next part makes
+        return if things == nil
+        j.things = listed.reader(things)
+      } else if j.things.left > 0 {
+        self.add(j, j.things.read(@step))
+      } else {
+        j.next += 1
+        j.things = nil
+      }
+    }
+  }
+
+  # the bits of square `c`'s tiles its source leaves out
+  left_bits(c) {
+    mut bits = 0
+    for k, t in c.ts.enumerate() {
+      bits |= 1 << k if @source.left_out(t)
+    }
+    bits
+  }
+
+  # The nearest square whose dots on screen are not what it calls for, as a
+  # job, or nil
+  next_job() {
+    mut best = -1
+    for i in 0..@squares.size() {
+      continue if best >= 0 && @dist[i] >= @dist[best]
+      continue if @shown[i] == @wanted[i] && @shown_out[i] == @out[i]
+      best = i
+    }
+    return nil if best < 0
+    let best_out = @out[best]
+    let level = @levels[@wanted[best]]
+    let c = @squares[best]
+    let ts = []
+    if level.keep > 0.0 {
+      for k, t in c.ts.enumerate() {
+        ts.push(t) if best_out & 1 << k == 0
+      }
+    }
+    let node = ts.empty() ? nil : @root.add_lines(
+      @unit * level.width,
+      world: @world,
+      widest: @widest,
+    )
+    if node != nil {
+      let (
+        sx,
+        sy,
+        sz,
+      ) = space.scene(c.x0 + @size / 2.0, c.y0 + @size / 2.0, 0.0)
+      node
+        .material(self.material_of(best, @wanted[best]))
+        .move(sx, sy, sz)
+        .hide()
+    }
+    Job(best, @wanted[best], best_out, node, ts)
+  }
+
+  # The dots of `things` the job's level keeps, into its node
+  add(j, things) {
+    let c = @squares[j.c]
+    let (cx, cy) = (c.x0 + @size / 2.0, c.y0 + @size / 2.0)
+    let pts = @source.dots(things, @levels[j.level].keep)
+    mut last = -1
+    for i in 0..pts.size() / DOT {
+      let at = DOT * i
+      let colour = pts[at + 3]
+      if colour != last {
+        let (r, g, b) = @colours[colour]
+        j.node.color(r, g, b)
+        last = colour
+      }
+      let (nx, ny) = (pts[at + 4], pts[at + 5])
+      if nx != j.nx || ny != j.ny {
+        let (ex, ey, ez) = space.scene(nx, ny, 0.0)
+        j.node.facing(ex, ey, ez)
+        j.nx = nx
+        j.ny = ny
+      }
+      let (
+        sx,
+        sy,
+        sz,
+      ) = space.scene(pts[at] - cx, pts[at + 1] - cy, pts[at + 2])
+      j.node.segment(sx, sy, sz, sx, sy, sz)
+    }
+    j.count += pts.size() / DOT
+  }
+
+  # The job's square whole: on screen in place of what was
+  finish(j) {
+    if j.node != nil && j.count == 0 {
+      # a square with no dot at its level: nothing to draw
+      j.node.remove()
+      j.node = nil
+    }
+    if j.node != nil {
+      j.node.build()
+      j.node.show()
+    }
+    @nodes[j.c].remove() if @nodes[j.c] != nil
+    @nodes[j.c] = j.node
+    @shown[j.c] = j.level
+    @shown_out[j.c] = j.out
+  }
+
+  # how many nodes it shows
+  get node_count() {
+    @nodes.filter(|n| n != nil).size()
+  }
+}
+
+export {DotSquares, squares, DOT}

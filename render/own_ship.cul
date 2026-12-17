@@ -1,0 +1,248 @@
+# The aircraft on screen: its model (render/aircraft.cul)
+# as Scene meshes under one node and the propeller's disc, seen from
+# outside, and its shadow on the ground, seen from either view (the
+# cockpit's eye is inside the aircraft: its shadow alone).
+#
+#   let ship = OwnShip(view, aircraft.builtin('trainer'), light,
+#                      scenery.on_ground_bias)
+#   ship.place(s, ground)    # every frame before drawing: where it is, its
+#                            # faces lit for its attitude, its shadow
+#   ship.relight(light)      # another time of day (facade.Light)
+#   ship.flash(t)            # every frame before place(), t seconds of the
+#                            # caller's clock: its flashing lights
+#   ship.show()              # the aircraft and its shadow (outside)
+#   ship.show(body: false)   # the shadow alone (the cockpit)
+#   ship.unload()            # off the view for good (the flight's end)
+#
+# Its faces are coloured as the landmarks' are, unlit, in the haze. The
+# shadow multiplies the ground by what the ground under it keeps in shade
+# (facade.Light.shadowed for its slope), so it darkens as the scenery's own
+# shade does, by the share of it the aircraft's top view covers (its
+# texture, top_texture: an outline straight at any angle, a little soft as a
+# shadow's is in a sun half a degree across),
+# drawn in front of the ground by `bias` (render/scenery.cul's
+# on_ground_bias: in front of a runway's pavement too). A frame whose state
+# and light are the last one's changes nothing (a stop, a pause).
+#
+# At a time with lamps its own lights (the model's, render/aircraft.cul's
+# lights) are drawn as the scenery's are (render/lamps.cul's material: Scene's
+# lines, a dot a segment of no length, in their own colours, the haze laid
+# over them), a node of them a key and width, under its node so they turn
+# with it; those that face a way are one-sided (Scene's lines.facing), seen
+# from their sector's side alone. The beacon's and the strobes' nodes are
+# shown while they are lit at `flash(t)`; until the first flash every light
+# is on, so a picture kept (a fixed view, the same bytes every time) does
+# not flash them. Its faces take, besides the time's light, the city's from
+# below (render/city_glow.cul) and their own lights' glow (aircraft.Night).
+
+import aircraft from './aircraft.cul'
+import cgm from './city_glow.cul'
+import lamps from './lamps.cul'
+import space from './space.cul'
+import partm from './part_mesh.cul'
+import shadowm from './shadow.cul'
+
+# The top view is drawn DRAW_M a pixel, then shrunk SHRINK times: each
+# texel the share of it the aircraft covers, so its outline lies between the
+# texels at any angle, not on their steps, blurred over about a texel (2.5
+# cm: a shadow's own edge is about as soft, the sun half a degree across,
+# some 2 cm at 2 m). An aircraft so large that DRAW_M would draw it more
+# than MOST_PX across is drawn coarser
+let DRAW_M = 0.01
+let SHRINK = 2.5
+let MOST_PX = 1280.0
+
+# The texture of the model's top view `top` (render/aircraft.cul's
+# top_view): white where the aircraft covers it, clear white round it (so
+# its edges blend in coverage alone, not towards black), spanning its
+# rectangle as the shadow's corners read it (u along x, v along y). The
+# Image's triangles leave a pixel's gap where two meet, so their edges are
+# drawn too, two pixels wide, about the pixels' middles: the outline within
+# a centimetre of the aircraft's
+fn top_texture(view, top) {
+  let (w, h) = (top.x1 - top.x0, top.y1 - top.y0)
+  let px = Math.max(DRAW_M, Math.max(w, h) / MOST_PX)
+  let (nw, nh) = (to_long(Math.round(w / px)), to_long(Math.round(h / px)))
+  let (kx, ky) = (to_float(nw) / w, to_float(nh) / h)
+  let img = Scene.Image.new(nw, nh).fill(255, 255, 255, 0)
+  # a pixel's middle at its whole coordinates: the triangles take the
+  # pixels at both ends of a span, the lines widen to one side
+  let at = |x, y| ((x - top.x0) * kx - 0.5, (y - top.y0) * ky - 0.5)
+  for (ax, ay, bx, by, cx, cy) in top.tris {
+    let p = [at(ax, ay), at(bx, by), at(cx, cy)]
+    img.triangle(
+      p[0][0],
+      p[0][1],
+      p[1][0],
+      p[1][1],
+      p[2][0],
+      p[2][1],
+      255,
+      255,
+      255,
+    )
+    for k in 0..3 {
+      let (a, b) = (p[k], p[(k + 1) % 3])
+      img.line(a[0], a[1], b[0], b[1], 2, 255, 255, 255)
+    }
+  }
+  img.resize(
+    to_long(Math.round(to_float(nw) / SHRINK)),
+    to_long(Math.round(to_float(nh) / SHRINK)),
+  )
+  shadowm.texture(view, img)
+}
+
+class OwnShip {
+  new(@view, @model, light, bias) {
+    # its own root, all it adds under it, taken off whole by unload()
+    @root = view.add_node()
+    let faces = view
+      .add_material()
+      .rgb(255, 255, 255)
+      .unlit()
+      .fog(true)
+      .casts_shadow(false)
+    @node = @root.add_node()
+    @parts = @model.groups.map(|g| partm.PartMesh(
+      g,
+      @node.add_mesh().material(faces),
+    ))
+    let d = @model.disc
+    if d != nil {
+      let (r, g, b) = d.rgb
+      let mat = view
+        .add_material()
+        .rgb(r, g, b)
+        .opacity(d.opacity)
+        .unlit()
+        .fog(true)
+        .double_sided()
+        .depth_write(false)
+        .casts_shadow(false)
+      @node.add_mesh().material(mat).load(d.positions, d.indices)
+    }
+    @shade = shadowm.material(view, top_texture(view, @model.top), bias)
+    @shadow = @root.add_mesh().material(@shade)
+    # the aircraft in the picture with its shadow
+    @body = true
+    # the state last placed, (px, py, pz, qw, qx, qy, qz, flap, gear)
+    @last = nil
+    # its own lights, [(key, node)], and the city's light from below: made
+    # at the first light with lamps; the keys of its lights lit (all until
+    # the first flash)
+    @lamps = nil
+    @lamp_mat = nil
+    @city = nil
+    @lit = @model.lit(nil)
+    self.relight(light)
+  }
+
+  # The light its faces and its shadow take (facade.Light): another time
+  # of day; its own lights shown at a time with lamps, at its share of
+  # their light
+  relight(light) {
+    @light = light
+    @last = nil
+    if light.lamps && @lamps == nil {
+      @lamp_mat = lamps.material(@view)
+      @lamps = self.lamps_of()
+      @city = cgm.CityGlow()
+    }
+    @lamp_mat?.opacity(lamps.opacity(light.shine))
+    for (key, node) in @lamps ?? [] {
+      light.lamps && @lit.contains(key) ? node.show() : node.hide()
+    }
+  }
+
+  # Its own lights as Scene's lines under its node, in the body's axes: a
+  # node a key and width, [(key, node)]
+  lamps_of() {
+    let mat = @lamp_mat
+    let by = @model.lights.group_by(|l| "{l.key} {l.width}")
+    by.keys().sorted().map(|k| {
+      let ls = by[k]
+      let node = @node.add_lines(ls[0].width)
+      node.material(mat)
+      for l in ls {
+        let (r, g, b) = l.rgb
+        let (fx, fy, fz) = l.faces ?? (0.0, 0.0, 0.0)
+        let (x, y, z) = l.at
+        node.color(r, g, b)
+        node.facing(fx, fy, fz)
+        node.segment(x, y, z, x, y, z)
+      }
+      node.build()
+      (ls[0].key, node)
+    })
+  }
+
+  # Its flashing lights as they are at `t` seconds of the caller's clock
+  # (aircraft.Model.lit), every frame before place(): the nodes and the
+  # faces' glow changed only when which are lit changes
+  flash(t) {
+    return unless @light.lamps
+    let lit = @model.lit(t)
+    return if lit == @lit
+    @lit = lit
+    for (key, node) in @lamps {
+      lit.contains(key) ? node.show() : node.hide()
+    }
+    @last = nil
+  }
+
+  # Where the aircraft of state `s` is, and how it looks there, every frame
+  # before drawing: its shadow on `ground` (world/terrain.cul's Terrain:
+  # height(x, y), normal(x, y, h))
+  place(s, ground) {
+    let now = (s.px, s.py, s.pz, s.qw, s.qx, s.qy, s.qz, s.flap, s.gear)
+    return if now == @last
+    @last = now
+    if @body {
+      let (x, y, z) = space.scene(s.px, s.py, s.pz)
+      let (qx, qy, qz, qw) = space.turn(s)
+      @node.move(x, y, z).quat(qx, qy, qz, qw)
+      let night = @light.lamps
+        ? aircraft.Night(@city.below(s.px, s.py), @lit)
+        : nil
+      for part in @parts {
+        part.send(s, @light, night)
+      }
+    }
+    let sh = @model.shadow(s, @light, ground)
+    if sh == nil {
+      @shadow.hide()
+    } else {
+      let (ax, ay, az) = sh.at
+      let (nx, ny, nz) = ground.normal(ax, ay, ground.height(ax, ay))
+      let (r, g, b) = @light.shadowed(nx, ny, nz)
+      @shade.rgb(r, g, b)
+      let (gx, gy, gz) = space.scene(ax, ay, az)
+      @shadow
+        .show()
+        .move(gx, gy, gz)
+        .load(sh.positions, sh.indices, uvs: @model.shadow_uvs)
+    }
+  }
+
+  # The shadow, and the aircraft unless `body` is false (the cockpit's
+  # view, its eye inside it); placed again by the next place(). Every frame
+  # of a view: only a change does anything
+  show(body = true) {
+    return if @body == body
+    @body = body
+    @last = nil
+    if body {
+      @node.show()
+    } else {
+      @node.hide()
+    }
+  }
+
+  # Off the view for good: the screen it was on is done (as Scenery.unload)
+  unload() {
+    @view.remove(@root)
+  }
+}
+
+export {OwnShip}

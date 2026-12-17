@@ -1,0 +1,197 @@
+# The time of day of a flight, as values: where the sun
+# is (render/art/daytime.toml's clock times, world/sun.cul), and from its
+# elevation the light the scenery is baked with (render/facade.cul's Light),
+# the sky's colours and the haze's (render/sky.cul). A flight's time is chosen
+# when it starts and does not move (the scenery is made in its light once), so
+# nothing here is worked out a frame. Makes values only:
+# nothing here draws.
+#
+#   let t = of('evening')   # {name, azimuth, elevation, light, sky, overlay}
+#   t.light                 # facade.Light: the sun's way, its light, the sky's
+#   t.sky                   # render/sky.cul's: {stops, glow, azimuth}
+#   t.overlay               # {ink, ground, map}: what the HUD's colours, and
+#                           # its grounds' colour and opacity besides, are
+#                           # multiplied by, each (0 to 1]; the share of the
+#                           # map's night colours, 0 to 1
+#   pick(seed)              # a drawn time's name, by the times' weights
+#   DRAWN                   # the times the scenery draws, in the table's order
+
+import facade from './facade.cul'
+import pal from './palette.cul'
+import sky from './sky.cul'
+import geo from '../world/geo.cul'
+import sun from '../world/sun.cul'
+import counter from '../sim/counter.cul'
+
+let ART = TOML.parse(Dir.embedded('art').read('daytime.toml'))
+let TIMES = ART.time
+let NAMES = TIMES.map(|t| t.name)
+let DRAWN_TIMES = TIMES.filter(|t| t.drawn)
+let DRAWN = DRAWN_TIMES.map(|t| t.name)
+# the time a flight and the tools take when none is named: the table's first
+let DEFAULT = TIMES[0].name
+let STOP_ELEVATIONS = sky.STOP_ELEVATIONS
+
+# the rows of the light whose sun gives none, each with its `shine`
+let DARK_ROWS = ART.light.filter(|r| r.has('shine'))
+for r in ART.light {
+  let dark = r.sun.strength <= 0.0 || pal.hex(r.sun.colour) == (0, 0, 0)
+  throw "daytime: the light at {r.elevation} degrees has a shine, its sun giving light" if !dark &&
+    r.has('shine')
+  throw "daytime: the light at {r.elevation} degrees has no shine, its sun giving none" if dark &&
+    !r.has('shine')
+}
+for rows in [ART.light, ART.sky] {
+  for k in 1..rows.size() {
+    throw "daytime: a row at {rows[k].elevation} degrees after one at {rows[k - 1].elevation}" if rows[k].elevation <=
+      rows[k - 1].elevation
+  }
+}
+for t in TIMES {
+  for part in ['ink', 'ground'] {
+    let k = t.overlay[part]
+    throw "daytime: {t.name}'s overlay {part} is {k}, not a Float more than 0 and at most 1.0" unless k is Float &&
+      k > 0.0 &&
+      k <= 1.0
+  }
+  let m = t.overlay.map
+  throw "daytime: {t.name}'s overlay map is {m}, not a Float from 0 to 1.0" unless m is Float &&
+    m >= 0.0 &&
+    m <= 1.0
+}
+for r in ART.sky {
+  throw "daytime: the sky at {r.elevation} degrees has {r.stops.size()} stops, not {STOP_ELEVATIONS.size()}" if r.stops.size() !=
+    STOP_ELEVATIONS.size()
+}
+
+# time `name`'s row of the table
+fn time_of(name) {
+  TIMES.find(|t| t.name == name) ?? (throw "daytime: no time {name}")
+}
+
+# The sun at time `name`, seen from the plane's origin: {azimuth (degrees
+# clockwise from grid north, which is true north there), elevation
+# (degrees)}.
+fn sun_of(name) {
+  let t = time_of(name)
+  let (y, m, d) = (ART.date[0], ART.date[1], ART.date[2])
+  sun.position(y, m, d, t.at[0], t.at[1], ART.utc_offset_h, geo.LAT0, geo.LON0)
+}
+
+# The rows of `rows` (rising by elevation) the elevation `e` lies between,
+# and how far from the first to the second: (a, b, t), the end's twice past
+# either end.
+fn bracket(rows, e) {
+  return (rows[0], rows[0], 0.0) if e <= rows[0].elevation
+  return (rows[-1], rows[-1], 0.0) if e >= rows[-1].elevation
+  mut k = 1
+  while rows[k].elevation < e {
+    k += 1
+  }
+  let (a, b) = (rows[k - 1], rows[k])
+  (a, b, (e - a.elevation) / (b.elevation - a.elevation))
+}
+
+# A light of the table ({colour, strength}) as what a colour is multiplied
+# by: (r, g, b), 0 to 1.
+fn multiplier(l) {
+  let (r, g, b) = pal.hex(l.colour)
+  let ch = |c| c / 255.0 * l.strength
+  (ch(r), ch(g), ch(b))
+}
+
+fn lerp(a, b, t) {
+  a + (b - a) * t
+}
+
+# (r, g, b) multipliers `a` taken `t` of the way to `b` (`a` itself at 0, to
+# the bit)
+fn lerp3(a, b, t) {
+  (lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t))
+}
+
+# The light of a sun at `azimuth`, `elevation` (degrees): its lamps are on
+# when its sun gives no light (facade.Light's `lamps`), drawn at the share
+# of their light the rows with no sun give there (`shine`; all of it with
+# the sun up, when only the PAPI shows, as bright as by day it is)
+fn light_at(azimuth, elevation) {
+  let (a, b, t) = bracket(ART.light, elevation)
+  let sun = lerp3(multiplier(a.sun), multiplier(b.sun), t)
+  let dark = sun == (0.0, 0.0, 0.0)
+  let (da, db, dt) = bracket(DARK_ROWS, elevation)
+  facade.Light(
+    azimuth,
+    elevation,
+    sun:,
+    sky: lerp3(multiplier(a.sky), multiplier(b.sky), t),
+    shine: dark ? lerp(da.shine, db.shine, dt) : 1.0,
+  )
+}
+
+# The colour `a` taken `t` of the way to `b` in linear light, `a` itself at 0
+fn mixed(a, b, t) {
+  t == 0.0 ? a : pal.mix(a, b, t)
+}
+
+# A stop of the sky's table: a colour as render/palette.cul's colour names
+# it, a mix of which may add `light = 0.2`, the colour in that share of its
+# light (mixed to black in linear light): the night's sky, darker than any
+# colour of the palette and still its hue
+fn stop_colour(spec) {
+  let c = pal.colour(spec)
+  spec is Long ? c : mixed(c, (0, 0, 0), 1.0 - spec.get('light', 1.0))
+}
+
+# The sky of a sun at `azimuth`, `elevation` (degrees): {stops: [(degrees
+# up, (r, g, b))], curve (render/sky.cul's, through the stops), glow:
+# {colour, t, power, height}, azimuth} (render/sky.cul reads it).
+fn sky_at(azimuth, elevation) {
+  let (a, b, t) = bracket(ART.sky, elevation)
+  let stop = |row, k| stop_colour(row.stops[k])
+  let stops = STOP_ELEVATIONS
+    .enumerate()
+    .map(|(k, e)| (e, mixed(stop(a, k), stop(b, k), t)))
+    .collect()
+  let (ga, gb) = (a.glow, b.glow)
+  {
+    stops,
+    curve: sky.curve(stops),
+    glow: {
+      colour: mixed(pal.colour(ga.colour), pal.colour(gb.colour), t),
+      t: lerp(ga.t, gb.t, t),
+      power: lerp(ga.power, gb.power, t),
+      height: lerp(ga.height, gb.height, t),
+    },
+    azimuth,
+  }
+}
+
+# Time `name`: {name, azimuth, elevation (the sun's, degrees), light
+# (facade.Light, its `lamps` whether the lights are on), sky (sky_at's),
+# overlay (how what is drawn over the view in flight is drawn, {ink,
+# ground}, the table's)}.
+fn of(name) {
+  let s = sun_of(name)
+  {
+    name,
+    azimuth: s.azimuth,
+    elevation: s.elevation,
+    light: light_at(s.azimuth, s.elevation),
+    sky: sky_at(s.azimuth, s.elevation),
+    overlay: time_of(name).overlay,
+  }
+}
+
+# The time of a flight with `seed`, set to 'random': a name of DRAWN, by
+# the times' weights.
+fn pick(seed) {
+  counter.weighted(counter.draw(seed, 103), DRAWN_TIMES, |t| t.weight).name
+}
+
+# Time `name` of a flight's settings for a flight with `seed`: a name of
+# DRAWN, as it is, or 'random' drawn by pick.
+fn chosen(name, seed) {
+  name == 'random' ? pick(seed) : name
+}
+
+export {ART, TIMES, NAMES, DRAWN, DRAWN_TIMES, DEFAULT, sun_of, light_at, of, pick, chosen}

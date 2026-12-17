@@ -1,0 +1,319 @@
+# The part of some modules that programs reach, by their parses (parses): what
+# a bake's ledger keeps (tools/lib/bakes.cul) so that a change to a
+# definition the tool does not use leaves it as it was (tree shaking, by
+# names). Here so a test reads it (tests/dev/test_reach.cul).
+#
+# Only what is plainly a definition can be left out: a top level `let name`,
+# `fn name` or `class Name`, with no decorator and no type parameters. It is
+# kept only if its name is reached. Every other top level statement runs on
+# import, or is of a shape this does not know, and is always kept; `import`
+# and `export` do nothing by themselves. From the kept statements, a name
+# reaches
+#   - the definitions of that name in the same module, wherever it stands (a
+#     value, a field after a dot, which UFCS may call, a string);
+#   - after an import's name, the member after the dot in the module imported,
+#     or all of that module, if no member follows (it is passed as a value) or
+#     the module defines no such name. So does an import's name in an
+#     `export`.
+# A module's text holds the imports it reached through, so that two names
+# swapping their modules is a change, and for each member taken whether that
+# module exports it (a name no longer exported reads as nil).
+#
+# A program is taken as run from source, as every bake's tool is: of a test
+# `Sys.script == nil ? built : source`, the arm only a built game takes is not
+# reached (from_source), so the package a built game checks is none of what
+# made an asset.
+#
+# All of this errs by keeping too much. What it can miss is a definition that
+# nothing names but whose initializer changes something as it runs
+# (`let unused = register(x)`): write that as a statement.
+
+# Each module's parse by its path from `root`, from culebra --ast of
+# `programs` (relative to `root`), which prints every module a program
+# imports, each after a `// <path>` line: a change to a comment or a blank
+# line is no change.
+fn parses(programs, root) {
+  let base = FS.realpath(root)
+  let out = {}
+  for p in programs {
+    let r = Proc.run([Sys.executable, '--ast', "{base}/{p}"])
+    throw "culebra --ast {p} exited {r.code} ({r.signal}): {r.stderr}" unless r.ok
+    mut path = nil
+    mut lines = []
+    let flush = fn () {
+      out[path] = lines.join("\n") if path != nil
+    }
+    for l in r.stdout.lines() {
+      if l.starts_with('// ') {
+        flush()
+        path = FS.realpath(l.strip_prefix('// ')).strip_prefix("{base}/")
+        lines = []
+      } else {
+        lines.push(l)
+      }
+    }
+    flush()
+  }
+  out
+}
+
+# The value in parentheses of a line of a parse that ends with one.
+fn value(line) {
+  line.split(' (')[-1].strip_suffix(')')
+}
+
+# The member the name on `lines[i]` is followed by (`<name>.<member>`), or nil
+# if it stands any other way.
+fn member_after(lines, i) {
+  let t = lines[i].trim()
+  return nil unless t.starts_with('- PRIMARY') && i + 1 < lines.size()
+  # the dot is the name's sibling: at its depth, not an outer call's
+  let d = depth(lines[i])
+  let next = lines[i + 1]
+  let dot = next.trim()
+  depth(next) == d && dot.starts_with('- DOT[IDENTIFIER] (') ? value(dot) : nil
+}
+
+# The name on `lines[i]` and the member it reads (`<name>.<member>`; nil if
+# none). The loader binds a member a module reads of an import as a name of
+# its own, spelled `<name>.<member>` (culebra's frontend/module_members.h);
+# a member it does not bind (one written, or one the module does not export)
+# follows the name as its sibling.
+fn name_member(lines, i) {
+  let t = lines[i].trim()
+  let v = value(t)
+  let parts = v.split('.')
+  t.contains('IDENTIFIER') && parts.size() == 2 && parts.all(|p| NAME.test(p))
+    ? (parts[0], parts[1])
+    : (v, member_after(lines, i))
+}
+
+# The names of the statement `lines`, each with the member it reads (nil if
+# none).
+fn names(lines) {
+  let out = []
+  for i in 0..lines.size() {
+    let t = lines[i].trim()
+    continue unless t.ends_with(')') && t.contains(' (')
+    out.push(name_member(lines, i))
+  }
+  out
+}
+
+let NAME = Regex.compile('^[A-Za-z_]\w*$')
+
+# The name a top level statement `lines` defines, or nil for one to keep
+# whatever is reached.
+fn defines(lines) {
+  let head = lines[0].trim()
+  let at = |i| i < lines.size() ? lines[i].trim() : ''
+  let name = if head.ends_with('[MULTIFN_DECL]') ||
+      head.ends_with('[CLASS_DECL]') {
+    # a decorator comes before the name, and runs
+    at(1).starts_with('- CLASS_HEAD (') ? value(at(1)) : nil
+  } else if head.ends_with('[ASSIGNMENT]') &&
+      at(1) == '- LET (let)' &&
+      at(3).starts_with('- PRIMARY') {
+    value(at(3))
+  } else {
+    nil
+  }
+  # `_` is there to run; `pick<T>` is not the name its callers write
+  name != nil && name != '_' && NAME.test(name) ? name : nil
+}
+
+# The node kinds and values of a parse's lines, as `culebra --ast` prints
+# them, without the numbers some kinds carry (`PRIMARY/21`)
+let KIND_NUMBER = Regex.compile('/\d+')
+
+# The test that tells a built game, `Sys.script == nil` (world/data_dir.cul:
+# a built game has no script), each line of its parse below the condition's
+# own, up to its operator
+let BUILT = [
+  '+ PIPE[CALL]',
+  '- PRIMARY[IDENTIFIER] (Sys)',
+  '- DOT[IDENTIFIER] (script)',
+]
+# the operator after BUILT, and the arm it leaves to a built game alone (1
+# then, 2 else); `nil` closes the test
+let BUILT_ARM = {'- CONDITION_OPERATOR (==)': 1, '- CONDITION_OPERATOR (!=)': 2}
+let BUILT_NIL = '- PIPE[NIL] (nil)'
+
+# How deep a line of a parse stands
+fn depth(line) {
+  line.size() - line.trim().size()
+}
+
+# The statement `lines` as a program run from source runs it: of each
+# `Sys.script == nil ? built : source` (or `Sys.script != nil ? source :
+# built`), the arm only a built game takes is cut, to one line `- BUILT`.
+# Every bake runs its tool from source (tools/bake.cul), so what only the
+# built game does is none of what made an asset. A test written any other way
+# keeps both arms.
+fn from_source(lines) {
+  return lines unless lines.any(|l| l.ends_with('(script)'))
+  let bare = |l| KIND_NUMBER.replace_all(l.trim(), '')
+  let out = []
+  mut i = 0
+  while i < lines.size() {
+    out.push(lines[i])
+    let d = depth(lines[i])
+    if lines[i].ends_with('[CONDITIONAL]') &&
+        lines[i].trim().starts_with('+ ') {
+      # the conditional's three parts: the test, then, else
+      let parts = []
+      mut j = i + 1
+      while j < lines.size() && depth(lines[j]) > d {
+        parts.push(j) if depth(lines[j]) == d + 2
+        j += 1
+      }
+      let test = parts.size() == 3
+        ? lines.slice(parts[0] + 1, parts[1]).map(bare)
+        : []
+      let cut = test.size() == BUILT.size() + 2 &&
+        test.slice(0, BUILT.size()) == BUILT &&
+        test[-1] == BUILT_NIL
+        ? BUILT_ARM.get(test[BUILT.size()], nil)
+        : nil
+      if cut != nil {
+        let ends = [parts[1], parts[2], j]
+        for k in 0..3 {
+          if k == cut {
+            out.push("{' '.repeat(d + 2)}- BUILT")
+          } else {
+            out.extend(from_source(lines.slice(parts[k], ends[k])))
+          }
+        }
+        i = j
+        continue
+      }
+    }
+    i += 1
+  }
+  out
+}
+
+# A module's parse `ast` as {imports: {name: path}, statements: [{kind, name,
+# lines}]}, `path` relative to the root.
+fn statements(module, ast) {
+  let lines = ast.lines()
+  throw "{module}: cannot read the parse (culebra --ast)" unless !lines.empty() &&
+    lines[0] == '+ PROGRAM[STATEMENTS]'
+  let blocks = []
+  for l in lines.slice(1, lines.size()) {
+    blocks.push([]) if l.starts_with('  + ') || l.starts_with('  - ')
+    blocks[-1].push(l)
+  }
+  let imports = {}
+  let out = []
+  for b in blocks {
+    let head = b[0].trim()
+    if head.ends_with('[IMPORT_STMT]') {
+      let dir = FS.dirname(module)
+      # (a module at the root has no directory: "/x" would be another path)
+      let path = FS.join(dir == '' ? '.' : dir, value(b[2]))
+      imports[value(b[1])] = FS.normpath(path)
+    } else if head.ends_with('[EXPORT_STMT]') {
+      out.push({kind: 'export', name: nil, lines: b})
+    } else {
+      out.push({kind: 'code', name: defines(b), lines: from_source(b)})
+    }
+  }
+  {imports, statements: out}
+}
+
+# The names module `module` (parsed `ast`) imports others by, as {name: path}.
+fn imports(module, ast) {
+  statements(module, ast).imports
+}
+
+# What is reached of the modules `mods`, as {module: text}: the imports it
+# reached through and the reached statements' parses in their order. A module
+# of which nothing is reached has no entry, and an import of a module not in
+# `mods` is not followed. The modules in `whole` are reached all.
+fn reach(mods, ast, *, whole = []) {
+  let parsed = mods.map(fn (m) {
+    throw "culebra --ast printed no parse of {m}" unless ast.has(m)
+    (m, statements(m, ast[m]))
+  }).to_object()
+  let kept = mods.map(|m| (m, Set())).to_object()
+  let through = mods.map(|m| (m, Set())).to_object()
+  let all = Set()
+  let todo = []
+  let keep = fn (m, i) {
+    if !kept[m].contains(i) {
+      kept[m].add(i)
+      todo.push((m, i))
+    }
+  }
+  # the definitions of `name` in module `m`; whether it has any
+  let take = fn (m, name) {
+    mut found = false
+    for i, s in parsed[m].statements.enumerate() {
+      if s.name == name {
+        keep(m, i)
+        found = true
+      }
+    }
+    found
+  }
+  let take_all = fn (m) {
+    if !all.contains(m) {
+      all.add(m)
+      for i in 0..parsed[m].statements.size() {
+        keep(m, i)
+      }
+    }
+  }
+  # the names each module exports
+  let exported = mods.map(fn (m) {
+    let lines = parsed[m]
+      .statements
+      .filter(|s| s.kind == 'export')
+      .flat_map(|s| s.lines)
+    (m, names(lines).map(|(name, _)| name).to_set())
+  }).to_object()
+  # module `m` names its import `name`, followed by `member` or by none
+  let follow = fn (m, name, member) {
+    let dep = parsed[m].imports.get(name, nil)
+    return if dep == nil
+    through[m].add("{name} {dep}")
+    if parsed.has(dep) {
+      if member != nil && exported[dep].contains(member) {
+        through[dep].add("export {member}")
+      }
+      take_all(dep) if member == nil || !take(dep, member)
+    }
+  }
+  for m in mods {
+    for i, s in parsed[m].statements.enumerate() {
+      keep(m, i) if s.kind == 'code' && s.name == nil
+      # a module exported on: what is taken of it is not seen from here
+      if s.kind == 'export' {
+        names(s.lines).for_each(|(name, _)| follow(m, name, nil))
+      }
+    }
+  }
+  whole.for_each(take_all)
+  while !todo.empty() {
+    let (m, i) = todo.pop()
+    let s = parsed[m].statements[i]
+    continue if s.kind == 'export'
+    for (name, member) in names(s.lines) {
+      take(m, name)
+      follow(m, name, member)
+    }
+  }
+  let out = {}
+  for m in mods {
+    let texts = []
+    for i, st in parsed[m].statements.enumerate() {
+      texts.push(st.lines.join("\n")) if kept[m].contains(i)
+    }
+    out[m] = (through[m].to_array().sorted() +
+      texts).join("\n") unless texts.empty()
+  }
+  out
+}
+
+export {parses, name_member, imports, reach}

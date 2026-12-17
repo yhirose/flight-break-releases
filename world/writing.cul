@@ -1,0 +1,21 @@
+# How the world's languages are written, as far as the game cuts text:
+# which characters belong to a script written without spaces between its
+# words (Han, kana, their punctuation and full-width forms), so a line
+# breaks between any two of them (render/letters.cul) and a name is
+# matched by a run of them anywhere in it (world/gazetteer.cul). Makes
+# values only.
+
+let UNSPACED = [
+  0x2E80..=0x9FFF,
+  0xF900..=0xFAFF,
+  0xFE30..=0xFE4F,
+  0xFF00..=0xFFEF,
+  0x20000..=0x3FFFF,
+]
+
+# Whether code point `c` is of a script written without spaces
+fn unspaced(c) {
+  UNSPACED.any(|r| r.contains(c))
+}
+
+export {unspaced}

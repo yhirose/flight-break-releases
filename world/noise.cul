@@ -1,0 +1,78 @@
+# Value noise fixed to the plane: the value at a place depends only on the
+# place and the seed, so two tiles agree where they meet and a bake is the
+# same every time. The lattice values are hashes of (seed, i, j)
+# (sim/counter.cul's SplitMix64), joined by a smoothstep.
+#
+# A Field holds the lattice over one image's pixels, made once with each
+# column's and row's lattice cell and weight, so a pixel costs an
+# interpolation: no hash, no floor.
+
+import counter from '../sim/counter.cul'
+
+# the lattice values in [0, 1): 53 bits of the hash
+let SCALE = 1.0 / to_float(1 << 53)
+
+fn lattice(seed, i, j) {
+  to_float(counter.draw(seed, i * 2_000_003 + j) >> 11 & (1 << 53) - 1) * SCALE
+}
+
+# The seed of the noise named `name` (say 'material.grass.macro'): a hash of
+# the name, so every noise has its own pattern and adding one moves no other.
+fn seed(name) {
+  to_long(Hash.sha256(name).slice(0, 12), base: 16)
+}
+
+# A hash of the lattice cell (i, j) as a Long in [0, n): to choose among n
+# things per cell.
+fn pick(seed, i, j, n) {
+  (counter.draw(seed, i * 2_000_003 + j) >> 11 & (1 << 40) - 1) % n
+}
+
+# Where the samples along one axis fall in a lattice of `cell` metres: the
+# coordinates `first`, `first + step`, ... (n of them) as the lattice index
+# below each relative to the lowest, and the smoothstep weight toward the next.
+fn axis(cell, first, step, n) {
+  let lo = to_long(Math.floor(Math.min(first, first + step * to_float(n - 1)) /
+    cell))
+  let index = repeat(n, 0)
+  let weight = repeat(n, 0.0)
+  for s in 0..n {
+    let f = (first + step * to_float(s)) / cell
+    let i = to_long(Math.floor(f))
+    let u = f - to_float(i)
+    index[s] = i - lo
+    weight[s] = u * u * (3.0 - 2.0 * u)
+  }
+  (lo, index, weight)
+}
+
+# Value noise of `cell` metres at the pixel centres of an image `size` pixels
+# a side, `res` metres a pixel, its west edge at x0 and north edge at y_top
+# (metres in the plane, row 0 north): `at(col, row)` in [0, 1).
+class Field {
+  new(seed, cell, x0, y_top, res, size) {
+    let (i0, cols, su) = axis(cell, x0 + 0.5 * res, res, size)
+    let (j0, rows, sv) = axis(cell, y_top - 0.5 * res, -res, size)
+    @cols = cols
+    @su = su
+    @sv = sv
+    @ni = cols.max() + 2
+    let nj = rows.max() + 2
+    # a row's offset into the lattice
+    @rows = rows.map(|j| j * @ni)
+    @values = range(nj)
+      .flat_map(|j| range(@ni).map(|i| lattice(seed, i0 + i, j0 + j)).collect())
+      .collect()
+  }
+
+  at(col, row) {
+    let k = @rows[row] + @cols[col]
+    let su = @su[col]
+    let v = @values
+    let a = v[k] + (v[k + 1] - v[k]) * su
+    let b = v[k + @ni] + (v[k + @ni + 1] - v[k + @ni]) * su
+    a + (b - a) * @sv[row]
+  }
+}
+
+export {seed, lattice, pick, Field}

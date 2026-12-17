@@ -1,0 +1,167 @@
+# The Williamsburg Bridge: x from Manhattan to Brooklyn. Towers of two
+# lattice legs on masonry piers, leaning in, 102 m, 488 m apart, over the
+# trusses that stand either side of the tracks and the inner roadways; the
+# outer roadways out beside them, the deck 36 m wide at 41 m, the trusses to
+# 53 m; the side spans (182 m) on piers of their own, so the
+# cables run straight to the anchorages over them.
+#
+# On the middle of its bridge roads (roads.bin, class 5) between its towers,
+# and along them.
+name = "Williamsburg Bridge"
+at = [40.713579, -73.972122]
+angle = -21.87
+kind = "suspension"
+main = 488
+side = 182
+
+# Across, from the middle: the two subway tracks 11 ft (3.4 m) apart, a
+# concrete wall, an inner roadway, the truss, an outer roadway (Structure,
+# "Williamsburg Bridge"; alpsroads.net, Williamsburg Bridge). The north
+# roadways (+y) go to Manhattan (NYC DOT's closure notice, Brooklyn Eagle
+# 2023-03-10). Over each inner roadway, the walk and bikeway on a floor of
+# its own (Wikipedia, Williamsburg Bridge), under a row of red beams
+# (photographed: Commons "Williamsburg Bridge pedestrian and bike path WSTM
+# Zefferus 0181.jpg").
+[deck]
+# 118 ft (Wikipedia)
+width = 36
+# the roadways at the trusses' foot (Commons HAER NY-128-8 and -9, the
+# trusses standing over them), 135 ft (41.1 m) over the water (Wikipedia)
+z = [41.1, 42.1]
+look = "brown"
+roadways = [
+  # 20 ft (6.1 m) outside the trusses (Structure); its place estimated
+  { y = -13.9, width = 6.1, lanes = 2, way = 1 },
+  # inside the trusses, its lanes under 10 ft (Wikipedia); its width and
+  # place estimated
+  { y = -6.7, width = 5.8, lanes = 2, way = 1 },
+  { y = 6.7, width = 5.8, lanes = 2, way = -1 },
+  { y = 13.9, width = 6.1, lanes = 2, way = -1 },
+]
+strips = [
+  # the tracks' ballast between the walls; estimated
+  { y = 0, width = 6.9, z = [0, 0.3], look = "grey", road = "track_gravel" },
+  # the concrete walls between the tracks and the inner roadways
+  # (alpsroads.net); their height estimated
+  { y = -3.6, width = 0.3, z = [0, 1.2], look = "concrete" },
+  { y = 3.6, width = 0.3, z = [0, 1.2], look = "concrete" },
+  # the walk's floor over the inner roadway, whose sign says 10 ft 6 in
+  # (Wikipedia): about 4 m up, 12 ft (3.7 m) wide (Wikipedia); estimated
+  # Their ways down (the stations' heights their top's): at Manhattan both
+  # bend in over the tracks and go on as one down to Clinton St, 7.5 m
+  # (OSM 40338793, 206583328, 40338777, 1016434038, 439842841), the north
+  # one ending beside the south one where they meet (the bend widened from
+  # OpenStreetMap's, estimated); at Brooklyn each swings out beyond the
+  # roadways and comes down on its own: the walk to Bedford Av (OSM
+  # 40338793, 1034898979, 46359901; its line 0.3 to 0.5 m farther out than
+  # OpenStreetMap's, clear of the Brooklyn-bound ramp: estimated), the
+  # bikeway past Driggs Av to S 5th Pl (OSM 206583328, 1167752612,
+  # 40338718)
+  { y = -6.7, width = 3.7, z = [4.0, 4.3], look = "red", road = "sidewalk", ends = [
+    [[115, -6.7, 40.9], [180, -1.2, 37.7], [798, -0.5, 8.0]],
+    [[15, -6.7, 45.6], [75, -21.0, 42.3], [207, -22.3, 29.0], [346, -22.6, 15.0]],
+  ] },
+  { y = 6.7, width = 3.7, z = [4.0, 4.3], look = "red", road = "sidewalk", ends = [
+    [[115, 6.7, 40.9], [180, 2.5, 37.7]],
+    [[15, 6.7, 46.1], [75, 20.5, 45.0], [208, 22.3, 35.8], [521, 22.2, 14.3]],
+  ] },
+  # its red railings (the photograph above); their height estimated
+  { y = -8.55, width = 0.1, z = [4.3, 5.4], look = "red" },
+  { y = -4.85, width = 0.1, z = [4.3, 5.4], look = "red" },
+  { y = 4.85, width = 0.1, z = [4.3, 5.4], look = "red" },
+  { y = 8.55, width = 0.1, z = [4.3, 5.4], look = "red" },
+  # the outer edges' barriers; their form not seen (estimated: concrete)
+  { y = -17.4, width = 0.6, z = [0, 1.0], look = "concrete" },
+  { y = 17.4, width = 0.6, z = [0, 1.0], look = "concrete" },
+]
+
+# The deep stiffening trusses, 40 ft (12.2 m) deep, 67 ft (20.4 m) apart
+# (Structure, "Williamsburg Bridge"), standing over the roadways from their
+# foot (Commons HAER NY-128-8 and -9), their top bracing over the middle.
+[truss]
+y = [-10.2, 10.2]
+z = [41.1, 53.3]
+panel = 12
+posts = true
+diagonals = "v"
+radius = { chord = 0.6, web = 0.35 }
+look = "brown"
+
+# The approaches: a ramp each way's two roadways, from the walls by the
+# tracks to the deck's edge, each straight down to the ground (Delancey St
+# at Manhattan, 7.5 m; at Brooklyn, 15 m), their lines OpenStreetMap's
+# (the ground from the buildings' elevations about); and the tracks', down
+# into the tunnel at Manhattan (OSM 1547317494, 1547317495, 817986645; its
+# mouth's height estimated) and on to the elevated line at Brooklyn (its
+# end estimated). The walks come down their own ends (the deck's strips).
+[approach]
+look = "steel"
+
+# Brooklyn-bound (OSM 521358284, 546364858, 40337665, 46361719;
+# 1087974356; at Brooklyn its line 0.3 m in from OpenStreetMap's, clear of
+# the walk swinging out beside it: estimated)
+[[approach.ramps]]
+y = -10.875
+width = 14.25
+ends = [[[180, -13.6, 32.8], [673, -13.7, 7.5]], [[183, -12.9, 33.0], [548, -13.0, 15.0]]]
+
+# the tracks
+[[approach.ramps]]
+y = 0
+width = 7.5
+ends = [[[791, 0, 4.0]], [[650, 0, 24.0]]]
+
+# Manhattan-bound (OSM 46359922, 40337615, 521358279, 40337691; 46359926)
+[[approach.ramps]]
+y = 10.875
+width = 14.25
+ends = [[[166, 11.2, 33.6], [674, 12.4, 7.5]], [[150, 11.7, 34.9], [567, 11.4, 15.0]]]
+
+[tower]
+type = "legged"
+legs = [-10.2, 10.2]
+foot = [12, 8]
+head = [8, 6]
+lean = 3
+top = 102
+struts = [[92, 102, 6], [56, 62, 5]]
+look = "grey"
+pier = { top = 12, look = "stone" }
+
+# lattice legs and struts, and one great cross between the legs over the deck
+[tower.lattice]
+of = ["legs", "struts"]
+panel = 8
+posts = true
+diagonals = "v"
+radius = { chord = 0.6, web = 0.3 }
+look = "grey"
+
+[tower.braces]
+crosses = [[52, 92]]
+radius = 0.8
+look = "grey"
+
+# a pair a side, its two cables 4 ft apart mid-span (Structure,
+# "Williamsburg Bridge"): one line, over the trusses (estimated), in the
+# legs' plane at their foot
+[cables]
+y = [-10.2, 10.2]
+top = 100
+low = 55
+anchor = 40
+segments = 6
+radius = 0.5
+look = "grey"
+
+[anchorage]
+length = 55
+width = 47
+look = "stone"
+
+# At night (render/art/landmarks/README.md, [lights]): the necklace of cool
+# white lamps along the main cables, and the deck's lamps along its edges,
+# the highways' orange (render/art/lights.toml's street lamps)
+[lights]
+cables = { every = 20, colour = { mix = [27, 12], t = 0.3 } }
+deck = { every = 40, colour = 25 }

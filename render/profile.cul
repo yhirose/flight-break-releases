@@ -1,0 +1,287 @@
+# The machine's profile and the level of detail: how far and how fine the
+# scenery is drawn and what a frame of it may cost, from
+# render/art/profiles.toml, taken once for the process. The machine is the one
+# FLIGHT_PROFILE names, else the table's first (the Mac's and the PC's). The
+# level of detail is the one FLIGHT_DETAIL names (empty: the machine's own),
+# or, the variable not set, the one the player chose in the settings
+# (world/app.cul's flight.toml, ui/settings.cul's detail row), or the
+# machine's own. The frame is the one FLIGHT_FRAME names ('<w>x<h>'; empty:
+# the standard's, the table's first screen, every machine's), or, the variable
+# not set, the frame of the screen the player chose (the screen row), or of
+# the machine's own (the fine on the Mac and the PC); the tools set it empty,
+# so they draw the standard's 960 x 540 unless measuring another. A change of
+# either is drawn by the game started again (main.cul): the files that draw
+# take their distances, and what they make of the frame's pixels, as they
+# load. Nothing here draws, so no file branches by the machine, and the tools
+# that judge the fixed views and the start read the budget (dev/shots.cul,
+# dev/startup.cul). The buildings' thread reads the same row (the variables
+# are the process's). The tests run with the three variables empty
+# (dev/test.sh): the first machine at its own level, on its own screen.
+#
+#   profile.NAME          'standard', 'handheld'
+#   profile.LEVEL         'low', 'medium', 'high'
+#   profile.DETAIL        FLIGHT_DETAIL's text for this level; '' for the
+#                         machine's own
+#   profile.FRAME         (w, h): the frame render/lens.cul draws
+#   profile.SCREEN        'standard', 'fine': the screen whose frame has as
+#                         many rows (nil: a tool's frame none has)
+#   profile.SUPERSAMPLE   the most render/frame.cul's scale is
+#   profile.supersample(w, h)  its scale for a frame w x h
+#   profile.FAR_M         render/lens.cul's far plane
+#   profile.BUILDING_THREADS  render/city_worker.cul's threads
+#   profile.BUDGET        {fps, memory_mb, startup_s}
+
+import app from '../world/app.cul'
+
+let ART = TOML.parse(Dir.embedded('art').read('profiles.toml'))
+let ROWS = ART.profile
+let NAMES = ROWS.map(|p| p.name)
+# the profile taken when none is named: the table's first
+let DEFAULT = NAMES[0]
+# the levels of detail, the coarsest first: each no coarser than the one
+# before anywhere, so the finest, the last, is the heaviest
+let DETAILS = ART.detail
+let LEVELS = DETAILS.map(|d| d.name)
+# The frame a frame's text `text` names, '<w>x<h>' (FLIGHT_FRAME's, a
+# screen's): (w, h). (Its proportions are render/lens.cul's to check.)
+fn frame_size(text) {
+  let m = re'^([1-9][0-9]*)x([1-9][0-9]*)$'.match(text)
+  throw "frame: '{text}' is not <width>x<height>" if m == nil
+  (to_long(m[1]), to_long(m[2]))
+}
+
+# the screens, the standard first, each with its frame's
+# size
+let SCREENS = ART.screen.map(|s| {...s, size: frame_size(s.frame)})
+
+# the table's screen `name`
+fn screen(name) {
+  SCREENS.find(|s| s.name == name) ??
+    (throw "profile: no screen '{name}' (render/art/profiles.toml has {SCREENS.map(|s| s.name).join(', ')})")
+}
+
+# the table's machine `name`
+fn machine(name) {
+  ROWS.find(|p| p.name == name) ??
+    (throw "FLIGHT_PROFILE: no profile '{name}' (render/art/profiles.toml has {NAMES.join(', ')})")
+}
+
+# the table's level of detail `name`
+fn level(name) {
+  DETAILS.find(|d| d.name == name) ??
+    (throw "FLIGHT_DETAIL: no level '{name}' (render/art/profiles.toml has {LEVELS.join(', ')})")
+}
+
+# what every row says: the distances and the time that are more than
+# nothing, those that may be nothing, and its budget's numbers
+let POSITIVE = [
+  'far_m',
+  'outlines_px',
+  'fade_m',
+  'blocks_px',
+  'image_m',
+  'making_ms',
+  'held_mb',
+]
+let NOT_NEGATIVE = ['ahead_m', 'roads_m']
+# what a row may leave out, above 0 when it says it
+let OPTIONAL = ['facades_px', 'boxes_px']
+# (the nodes and triangles drawn are not a machine's: dev/shots.cul watches
+# each view's against its baseline); dev/shots.cul judges the frames
+# and the memory, dev/startup.cul the start
+let BUDGET_KEYS = ['fps', 'memory_mb', 'startup_s']
+
+# whether object `o` has a number at `key` that is at least `least`, and more
+# than it when `over`
+fn has_number(o, key, least, over) {
+  let v = o.get(key, nil)
+  let numeric = type_of(v) == 'Long' || type_of(v) == 'Float'
+  numeric && (over ? v > least : v >= least)
+}
+
+# Stop unless row `p` has a whole number from `least` to `most` at `key`.
+fn whole(p, key, least, most = Math.inf) {
+  let v = p.get(key, nil)
+  let to = most == Math.inf ? '' : " to {most}"
+  throw "profile {p.name}: {key} {v} is not a whole number from {least}{to}" unless type_of(v) ==
+    'Long' &&
+    v >= least &&
+    v <= most
+}
+
+# Stop unless row `p` (a machine's, with a level's distances) can be drawn
+# as far as its numbers go: it says all a row says. Where the buildings'
+# sets lie in metres, and whether they rise, render/city.cul's distances
+# say: the pixels are its sets' to weigh.
+fn checked(p) {
+  for key in POSITIVE {
+    throw "profile {p.name}: {key} is missing or not above 0" unless has_number(
+      p,
+      key,
+      0.0,
+      true,
+    )
+  }
+  for key in NOT_NEGATIVE {
+    throw "profile {p.name}: {key} is missing or below 0" unless has_number(
+      p,
+      key,
+      0.0,
+      false,
+    )
+  }
+  for key in OPTIONAL {
+    throw "profile {p.name}: {key} is not above 0" if p.has(key) &&
+      !has_number(p, key, 0.0, true)
+  }
+  for key in BUDGET_KEYS {
+    throw "profile {p.name}: its budget has no {key} above 0" unless p.has('budget') &&
+      has_number(p.budget, key, 0.0, true)
+  }
+  # a line no tool judges would read as one kept
+  for key in p.budget.keys() {
+    throw "profile {p.name}: its budget's {key} is judged by nothing (it has {BUDGET_KEYS.join(', ')})" unless BUDGET_KEYS.contains(key)
+  }
+  let screens = p.get('screens', nil)
+  throw "profile {p.name}: screens is not a list of screens" unless type_of(screens) ==
+    'Array' &&
+    !screens.empty()
+  for sc in screens {
+    screen(sc)
+  }
+  # what FLIGHT_FRAME's empty text draws (screen_text)
+  throw "profile {p.name}: its screens do not offer the standard, {SCREENS[0].name}" unless screens.contains(SCREENS[0].name)
+  whole(p, 'supersample', 1, 4)
+  let most = p.get('drawn_most', nil)
+  throw "profile {p.name}: drawn_most {most} is not '<width>x<height>'" unless type_of(most) ==
+    'String' &&
+    re'^[1-9][0-9]*x[1-9][0-9]*$'.test(most)
+  whole(p, 'building_threads', 1)
+  let mesh = p.get('terrain_mesh_m', nil)
+  throw "profile {p.name}: terrain_mesh_m {mesh} is not two distances that rise" unless type_of(mesh) ==
+    'Array' &&
+    mesh.size() == 2 &&
+    mesh[0] > 0.0 &&
+    mesh[0] < mesh[1]
+  p
+}
+
+# The row machine `name` draws with at level `lv` (nil: its own), checked:
+# the machine's scale, threads and budget with the level's distances.
+fn composed(name, lv = nil) {
+  let m = machine(name)
+  let d = level(lv ?? m.detail)
+  checked({...d, ...m, level: d.name, name: m.name})
+}
+
+# machine `name`'s row at its own level
+fn row(name) {
+  composed(name)
+}
+
+# The level FLIGHT_DETAIL's text `text` names for machine `m`: an empty text
+# the machine's own.
+fn level_of(text, m) {
+  level(text.trim().presence() ?? m.detail).name
+}
+
+# The level settings `s` hold for machine `m` (ui/settings.cul's detail row,
+# as kept in world/app.cul's flight.toml): the one rule both the settings
+# and the start read it by, a level the table has not the machine's own.
+fn level_in(s, m) {
+  let lv = s.get('detail', nil)
+  LEVELS.contains(lv) ? lv : m.detail
+}
+
+# The settings the player keeps, world/app.cul's flight.toml, or nil where
+# there is no such file or it does not parse
+fn kept() {
+  let path = app.data('flight.toml')
+  return nil unless FS.exists(path)
+  try {
+    TOML.parse(FS.read(path))
+  } catch _ {
+    nil
+  }
+}
+
+# The screen settings `s` hold for machine `m` (ui/settings.cul's screen row,
+# as kept in flight.toml): the one rule both the settings and the start read
+# it by, a screen the machine does not offer its own
+fn screen_in(s, m) {
+  let sc = s.get('screen', nil)
+  m.screens.contains(sc) ? sc : m.screens[0]
+}
+
+# FLIGHT_FRAME's text for screen `sc`: '' for the standard's (the table's
+# first, what the tools draw), its frame for another
+fn screen_text(sc) {
+  sc == SCREENS[0].name ? '' : screen(sc).frame
+}
+
+# FLIGHT_DETAIL's text for level `lv` on machine `m`: '' for its own
+fn detail_text(lv, m) {
+  lv == m.detail ? '' : lv
+}
+
+# (set to nothing, the variable names none: the first row)
+let NAME = Sys.env('FLIGHT_PROFILE').presence() ?? DEFAULT
+let MACHINE = machine(NAME)
+let CHOSEN = Sys.env('FLIGHT_DETAIL', nil)
+let FRAME_TEXT = Sys.env('FLIGHT_FRAME', nil)
+# the player's settings, read once, where a variable not set leaves them a say
+let KEPT = CHOSEN == nil || FRAME_TEXT == nil ? kept() ?? {} : {}
+let ROW = composed(
+  NAME,
+  CHOSEN != nil ? level_of(CHOSEN, MACHINE) : level_in(KEPT, MACHINE),
+)
+let LEVEL = ROW.level
+let DETAIL = detail_text(LEVEL, MACHINE)
+# the screen whose frame is drawn unless FLIGHT_FRAME names one: (the
+# variable not set) the one the player chose, or (set) the standard
+let FALLBACK_SCREEN = FRAME_TEXT == nil
+  ? screen_in(KEPT, MACHINE)
+  : SCREENS[0].name
+let FRAME = FRAME_TEXT?.trim().presence() != nil
+  ? frame_size(FRAME_TEXT.trim())
+  : screen(FALLBACK_SCREEN).size
+let SCREEN = SCREENS.find(|s| s.size[1] == FRAME[1])?.name
+# what the settings choose that this process draws (ui/settings.cul's
+# drawn_of): another choice is drawn by the game started again. A tool's
+# frame of no screen the machine offers is drawn for the fallback's, so that
+# leaving the settings as they were keeps it
+let DRAWN = {
+  detail: LEVEL,
+  screen: MACHINE.screens.contains(SCREEN) ? SCREEN : FALLBACK_SCREEN,
+}
+let SUPERSAMPLE = ROW.supersample
+let DRAWN_MOST = frame_size(ROW.drawn_most)
+
+# The times larger each way a frame `w` x `h` is drawn (render/frame.cul): the
+# most up to the machine's SUPERSAMPLE whose target holds no more pixels than
+# DRAWN_MOST, 1 at the least
+fn supersample(w, h) {
+  let most = to_float(DRAWN_MOST[0]) * DRAWN_MOST[1]
+  mut s = SUPERSAMPLE
+  while s > 1 && to_float(w) * h * s * s > most {
+    s -= 1
+  }
+  s
+}
+let FAR_M = ROW.far_m
+# how far past where the outlines are drawn they are made, not yet drawn
+# (render/city.cul's distances: the buildings' sets from the row's pixels)
+let AHEAD_M = ROW.ahead_m
+# the terrain's (render/ground.cul's)
+let TERRAIN_MESH_M = ROW.terrain_mesh_m
+let IMAGE_M = ROW.image_m
+let ROADS_M = ROW.roads_m
+let MAKING_MS = ROW.making_ms
+# the bytes the terrain's and the buildings' meshes are held within
+# (render/patches.cul's Held)
+let HELD_BYTES = ROW.held_mb * 1048576.0
+# the threads the buildings are made on (render/city_worker.cul's Worker)
+let BUILDING_THREADS = ROW.building_threads
+let BUDGET = ROW.budget
+
+export {NAMES, DEFAULT, NAME, LEVELS, LEVEL, DETAIL, MACHINE, machine, level, row, composed, level_of, level_in, detail_text, checked, SCREENS, SCREEN, FRAME, DRAWN, screen, frame_size, screen_in, screen_text, SUPERSAMPLE, supersample, FAR_M, AHEAD_M, ROW, TERRAIN_MESH_M, IMAGE_M, ROADS_M, MAKING_MS, HELD_BYTES, BUILDING_THREADS, BUDGET}

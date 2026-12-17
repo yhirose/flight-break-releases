@@ -1,0 +1,34 @@
+args = []
+culebra = "culebra 0.10.0 (vm+jit)"
+machine = "Linux x86_64"
+rewrites = []
+tool = "tools/pavement.cul"
+
+[cache]
+
+[code]
+"sim/units.cul" = "081b33347ef3de46fece21f679398de6587c71f2cb2cb616eb79f8c0b26a830e"
+"tools/lib/common.cul" = "69dad080c163a56a46068d855fc982f6869337ec1eb64b2454bdd3673fe0f83c"
+"tools/lib/notes.cul" = "7181eefd8cb37cb6543b99a47ea0f91fb1f196db9546c2e689307428d1d13c17"
+"tools/lib/pdf.cul" = "f02b7bfd603dcddc6d38e9b0dc15afd0b4a783fa99dbd2def6794c8e510d7f63"
+"tools/pavement.cul" = "a4a91c6e3276535b90186310995a00e2241b15e7a75f63748c5b9761094228b9"
+"world/area.cul" = "eb51bd929ba71ac44b03e026e96aaf3443ab2ecc49666539490b866726472eb1"
+"world/data.cul" = "f2832d72bb58f83e8e00b0d87014c928f3afdf18c6ea16d474c53a71d6fc8f83"
+"world/data_dir.cul" = "69170c276d9239ce34a5e81ad3d810be97bcf7c37116e15e8bac72c1d354e021"
+"world/geo.cul" = "97a95aa9b3d6b72f26295aa52aec1d1d9e09f284e4509e1939ef7a685347b72a"
+"world/polygon.cul" = "4ef05ded9aa9c349a12e6b539b816dd8f2c88ebea5137857e482211bda686b7e"
+"world/runways.cul" = "060f95b544bf1db785ade46de2523809fdd115ab8934d34a1573735cd033be14"
+
+[inputs]
+"tools/faa/d-tpp/2612/00285AD.PDF" = "08dfc2a04e6640edf4f3807cbce47968094b39ff"
+"tools/faa/d-tpp/2612/00289AD.PDF" = "071a120bbcec86701d394658b8e1393b1e553ed4"
+"tools/faa/d-tpp/2612/00450AD.PDF" = "00f1c79e8ad73c4a4121c7dbb84054d23eae44bb"
+"tools/faa/d-tpp/2612/00610AD.PDF" = "80e7a38b3b92c0dc63deab452aa1d54d2b7d9bd0"
+"tools/faa/d-tpp/2612/00890AD.PDF" = "171c7c99aec71c7fe78355bfdc9efdeab39fd85e"
+"tools/pavement.toml" = "toml a04977b4c5c23fbdcf0915bf57f3b751786e2f3af5d5bfb3c578a3681cd32bb9"
+"world/data/rofa.toml" = "toml cff52f624cf3df4574b10ef7dd39f66e62bbec3012ffbbf9e6cc85085300730d"
+"world/data/runways.toml" = "toml 646a734dd304add4a530e66cca323d71f915235ba2bf51dab7a96b7344790ec0"
+
+[outputs]
+"world/data/pavement.bin" = "0dfc25f75ad0c6bebbd4ff8329ee4fe5d93e3037"
+"world/data/pavement.meta.toml" = "toml 51bbd6571ac9f78df229b545ba1b8cb67098194424a901c3d7a6d071eb4d8a18"

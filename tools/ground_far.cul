@@ -1,0 +1,332 @@
+# The ground seen from afar, at every level of
+# world/area.cul's far_place: each tile's ground image
+# (world/data/ground/<tile>.png) shrunk by the mean of each block, area.far_px(f)
+# pixels a side at level f, laid where the tile lies, north up, in the images
+# of the nodes that hold a tile (area.far_name: world/data/ground_far/ below
+# the top level, world/data/ground_far.png the whole grid at the top).
+#
+#   culebra --jit tools/ground_far.cul
+#
+# A block's mean is what the GPU makes of the full image's mip level at that
+# size (a 2 x 2 mean, level after level, is the mean of the whole block), so a
+# tile that changes from its own image to a far one, or from one level to the
+# next, shows the same colours. Neighbouring tiles lie side by side in an
+# image, as in the world: its smaller levels blend a tile into its
+# neighbours, as the ground does.
+#
+# Beyond the area (world/far.cul's nodes) a
+# node's image paints each pixel in a colour its land cover class shows in
+# the ground afar here, the top level's blocks (125 m, as a pixel beyond is),
+# roofs, roads and trees and all: one of the colours of the class's blocks
+# on its side of the water (a forest's would take the blue of a shore), cut
+# to POOL colours by median cut and each drawn as often as its blocks, by a
+# hash of the pixel's place (world/noise.cul). So a suburb beyond is the
+# same mottle of lawns, trees and paving it is inside, of the mean of those
+# blocks, and the ground looks the same on both sides of the area's edge
+# (world/data/ground_beyond/). A land class with no such block in the area is
+# painted as grass. Every
+# image marks its water in its alpha, as the tiles' own do
+# (tools/ground.cul's mark_water), so it mirrors the sky on both sides of the
+# edge too (render/terrain.cul's imaged_material): a level's the share of a
+# block that is water, beyond the area the land cover's water classes
+# (world/data.cul's wet).
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import far from '../world/far.cul'
+import art from '../render/ground_art.cul'
+import common from './lib/common.cul'
+import nlcd from './lib/nlcd.cul'
+import noise from '../world/noise.cul'
+import png from './lib/png.cul'
+
+let OUT = "{common.DATA}/ground_far"
+let BEYOND = "{common.DATA}/ground_beyond"
+
+# The mean of colours [(r, g, b, a)].
+fn mean_rgba(cs) {
+  let n = cs.size()
+  let mean = |i| (cs.map(|c| c[i]).sum() + n / 2) / n
+  (mean(0), mean(1), mean(2), mean(3))
+}
+
+# `img` (w x w) shrunk `k` times each way by the mean of each k x k block,
+# its alpha too: the mark of the water (tools/ground.cul's mark_water), so a
+# block's is the share of it that is water.
+fn shrink(img, k) {
+  let w = to_long(img.width()) / k
+  let kk = k * k
+  let mean = |v| (v + kk / 2) / kk
+  let out = Scene.Image.new(w, w)
+  for y in 0..w {
+    for x in 0..w {
+      mut (r, g, b, a) = (0, 0, 0, 0)
+      for dy in 0..k {
+        for dx in 0..k {
+          let p = img.get(k * x + dx, k * y + dy)
+          r += p >> 24 & 255
+          g += p >> 16 & 255
+          b += p >> 8 & 255
+          a += p & 255
+        }
+      }
+      out.pixel(x, y, mean(r), mean(g), mean(b), mean(a))
+    }
+  }
+  out
+}
+
+# `src` put into `img` with its top-left corner at (x, y), its pixels as they
+# are (Image.blit would blend them by their alpha, the water's mark).
+fn put(img, src, x, y) {
+  let w = to_long(src.width())
+  for v in 0..w * w {
+    let p = src.get(v % w, v / w)
+    img.pixel(
+      x + v % w,
+      y + v / w,
+      p >> 24 & 255,
+      p >> 16 & 255,
+      p >> 8 & 255,
+      p & 255,
+    )
+  }
+}
+
+# the mean colour (r, g, b, a) of an image: it shrunk to one pixel
+fn mean_of(img) {
+  let p = shrink(img, to_long(img.width())).get(0, 0)
+  (p >> 24 & 255, p >> 16 & 255, p >> 8 & 255, p & 255)
+}
+
+let t0 = Time.monotonic()
+
+# Each tile's blocks at every level (level 1 from its own image, each next
+# from the last), as their PNGs, by level, and its mean colour: a tile a core.
+# An image cannot cross between isolates, its PNG can, and reads back the
+# same pixels.
+let made = Parallel.map(area.TILES, fn (k) {
+  let img = Scene.Image.from_png(FS.read("{common.DATA}/ground/{k:04}.png"))
+  mut block = shrink(img, area.GROUND_PX / area.far_px(1))
+  let mean = mean_of(block)
+  let levels = [block.to_png()]
+  for _ in 2..=area.FAR_LEVELS {
+    block = shrink(block, 2)
+    levels.push(block.to_png())
+  }
+  {k, mean, levels}
+})
+let blocks = repeat(area.NX * area.NY, nil)
+let means = repeat(area.NX * area.NY, nil)
+for m in made {
+  blocks[m.k] = m.levels
+  means[m.k] = m.mean
+}
+# every isolate that makes a node reads them: one frozen copy all share
+let BLOCKS = Shared.new(blocks)
+
+# The colour (r, g, b, a) of a cell (i, j) of the grid that is no tile, and
+# of a cell past the grid's edge (a node there reaches past it): the mean of
+# the tiles round it, of all the tiles if none touches it, and past the edge
+# the colour of the edge's cell. An image's smaller levels blend a tile at
+# the area's edge with it, which should not darken the edge nor dry its
+# water.
+let all = mean_rgba(area.TILES.map(|k| means[k]))
+fn fill(i, j) {
+  let c = Math.clamp(j, 0, area.NY - 1) * area.NX +
+    Math.clamp(i, 0, area.NX - 1)
+  return means[c] if area.has(c)
+  let near = area.around(c).map(|k| means[k])
+  near.empty() ? all : mean_rgba(near)
+}
+
+# The image of node (ni, nj) of level f: its cells of the grid, north up.
+fn node_image(f, ni, nj) {
+  let px = area.far_px(f)
+  let (nw, nh) = area.far_node(f)
+  let img = Scene.Image.new(nw * px, nh * px)
+  for dj in 0..nh {
+    for di in 0..nw {
+      let (i, j) = (ni * nw + di, nj * nh + dj)
+      let (x, y) = (di * px, (nh - 1 - dj) * px)
+      let k = j * area.NX + i
+      if i < area.NX && j < area.NY && area.has(k) {
+        put(img, Scene.Image.from_png(BLOCKS[k][f - 1]), x, y)
+      } else {
+        let (r, g, b, a) = fill(i, j)
+        img.rect(x, y, px, px, r, g, b, a)
+      }
+    }
+  }
+  img
+}
+
+FS.remove(OUT, recursive: true) if FS.exists(OUT)
+FS.mkdir(OUT)
+# the nodes that hold a tile, at every level: a node a core
+let held = []
+for f in 1..=area.FAR_LEVELS {
+  let at = Set()
+  for k in area.TILES {
+    let p = area.far_place(k, f)
+    at.add((p.ni, p.nj))
+  }
+  for (ni, nj) in at.to_array().sorted() {
+    held.push({f, ni, nj})
+  }
+}
+let sizes = Parallel.map(held, fn (n) {
+  let png = node_image(n.f, n.ni, n.nj).to_png()
+  FS.write("{common.DATA}/{area.far_name(n.f, n.ni, n.nj)}", png)
+  png.size()
+})
+println("{area.TILES.size()} tiles, {held.size()} images, {sizes.sum()} bytes of PNG, {Time.monotonic() - t0:.1f} s")
+
+# --- beyond the area ----------------------------------------------------------
+
+# A class's colours beyond the area, at most POOL of them: under png.indexed's
+# 256 with every NLCD class and its no data in one node.
+let POOL = 12
+throw "ground_far: {POOL} colours a class overflow a palette" if POOL *
+  (nlcd.LEGEND.size() + 1) >
+  256
+let SEED = noise.seed('ground_beyond.pick')
+
+# The colours [(r, g, b)] cut to at most `k` by median cut: the box of the
+# most squared error split at the median of its widest channel until there
+# are `k` (a few stray colours stay in a big box rather than get one of
+# their own), each its mean and the number of colours in it [{rgb, n}], so
+# their mean weighted by n is the colours' own.
+fn median_cut(cs, k) {
+  # each channel's squared error about its mean
+  let errors = fn (b) {
+    let n = to_float(b.size())
+    range(3).map(fn (i) {
+      let m = to_float(b.map(|c| c[i]).sum()) / n
+      b.map(|c| (to_float(c[i]) - m) ** 2.0).sum()
+    }).collect()
+  }
+  let boxes = [cs]
+  let errs = [errors(cs)]
+  while boxes.size() < k {
+    let at = range(boxes.size()).max_by(|j| errs[j].sum())
+    break if errs[at].sum() == 0.0
+    let e = errs[at]
+    let i = range(3).max_by(|c| e[c])
+    let sorted = boxes[at].sorted_by(|c| c[i])
+    let half = sorted.size() / 2
+    boxes.remove_at(at)
+    errs.remove_at(at)
+    for part in [sorted.slice(0, half), sorted.slice(half, sorted.size())] {
+      boxes.push(part)
+      errs.push(errors(part))
+    }
+  }
+  let out = boxes.map(fn (b) {
+    let (r, g, bl, _) = mean_rgba(b.map(|c| (c[0], c[1], c[2], 0)))
+    {rgb: (r, g, bl), n: b.size()}
+  })
+  # each box's mean is rounded, so the whole's is within half a step
+  let count = to_float(cs.size())
+  for i in 0..3 {
+    let was = to_float(cs.map(|c| c[i]).sum()) / count
+    let now = to_float(out.map(|e| e.rgb[i] * e.n).sum()) / count
+    throw "median_cut: channel {i}'s mean {was:.2f} became {now:.2f}" if Math.abs(now -
+      was) >
+      0.5
+  }
+  out
+}
+
+# The colours each land cover class shows in the top level's blocks (BLOCKS,
+# the last of each), by class code: median_cut of the class's blocks on its
+# side of the water (a land class's with none in them, a water class's all
+# water, by the block's mark, its alpha), so a forest's take no blue of a
+# shore nor the sea's the green. A class with none is not among them; a
+# water class must have some, as the area has the sea.
+fn class_colours() {
+  let cover = data.land(data.load('landcover.bin'), data.load('land.bin'))
+  let px = area.far_px(area.FAR_LEVELS)
+  let res = area.TILE / to_float(px)
+  let own = {}
+  for k in area.TILES {
+    let (ox, oy) = area.tile_origin(k)
+    let top = Scene.Image.from_png(BLOCKS[k][area.FAR_LEVELS - 1])
+    for row in 0..px {
+      let y = oy + area.TILE - (to_float(row) + 0.5) * res
+      for col in 0..px {
+        let cls = cover.cell(ox + (to_float(col) + 0.5) * res, y)
+        let p = top.get(col, row)
+        if p & 255 == (data.wet(cls) ? 255 : 0) {
+          own
+            .get_or_put("{cls}", || [])
+            .push((p >> 24 & 255, p >> 16 & 255, p >> 8 & 255))
+        }
+      }
+    }
+  }
+  for c in nlcd.LEGEND.map(|e| e[1]) + [nlcd.NO_DATA] {
+    throw "ground_far: water class {c} has no block of water in the area" if data.wet(c) &&
+      !own.has("{c}")
+  }
+  println("beyond the area, a class's blocks: {own.keys().sorted_by(|c| to_long(c)).map(|c| "{c} {own[c].size()}").join(', ')}")
+  own.keys().map(|c| (c, median_cut(own[c], POOL))).to_object()
+}
+
+let colours = class_colours()
+let grass = [{rgb: art.shades('grass')[0], n: 1}]
+# by class code, 0..99: the colours and their running counts, for a draw
+let by_class = range(100).map(fn (c) {
+  let pool = colours.get("{c}", grass)
+  mut run = 0
+  let upto = pool.map(fn (e) {
+    run += e.n
+    run
+  })
+  {rgbs: pool.map(|e| e.rgb), upto, total: run}
+}).collect()
+# the colour of class `c` at the pixel (gi, gj) of the plane's lattice of
+# pixels: one of its pool, as often as its blocks
+fn colour_at(c, gi, gj) {
+  let pool = by_class[c]
+  let w = noise.pick(SEED, gi, gj, pool.total)
+  mut at = 0
+  while pool.upto[at] <= w {
+    at += 1
+  }
+  pool.rgbs[at]
+}
+let nodes = data.far_heights(data.load('far_heights.bin')).nodes
+let classes = data.far_classes(data.load('far_classes.bin'), nodes.size())
+let size = far.PX * far.PX
+let pixel = far.NODE / to_float(far.PX)
+let (lx, ly) = area.LATTICE
+
+FS.remove(BEYOND, recursive: true) if FS.exists(BEYOND)
+FS.mkdir(BEYOND)
+mut beyond_bytes = 0
+for n in 0..nodes.size() {
+  let own = classes(n)
+  let img = Scene.Image.new(far.PX, far.PX)
+  # the node's west column and north row on the plane's lattice of pixels
+  let gi0 = to_long(Math.round((nodes[n].x0 - lx) / pixel))
+  let gj0 = to_long(Math.round((nodes[n].y0 + far.NODE - ly) / pixel)) - 1
+  for v in 0..size {
+    let (col, row) = (v % far.PX, v / far.PX)
+    let (r, g, b) = colour_at(own[v], gi0 + col, gj0 - row)
+    img.pixel(col, row, r, g, b, data.wet(own[v]) ? 255 : 0)
+  }
+  let packed = png.indexed(img, alpha: true)
+  FS.write("{common.DATA}/{far.image(n)}", packed)
+  beyond_bytes += packed.size()
+}
+println("beyond the area: {nodes.size()} images, {beyond_bytes} bytes of PNG, {Time.monotonic() - t0:.1f} s")
+
+# the images checked where they are made, ground/'s with them: a bake that
+# fails a check exits 1 and so is neither kept nor stored (tools/lib/bakes.cul)
+let check = Proc.run(
+  [Sys.executable, '--vm', "{common.ROOT}/tools/ground_check.cul"],
+  stdout: 'inherit',
+  stderr: 'inherit',
+)
+Sys.exit(check.code) unless check.ok
