@@ -1,0 +1,33 @@
+# Bake what the ground images keep off (tools/lib/keepouts.cul): the bridges'
+# decks and the airports' flat ground, as rings, into world/data/keepouts.bin.
+#
+#   culebra --vm tools/bake.cul keepouts      (just bake keepouts; seconds)
+#
+# Apart from tools/ground.cul so that a change to a landmark or an airport
+# that moves no ring leaves the ground images as they were.
+
+import decks from './lib/decks.cul'
+import flats from './lib/flats.cul'
+import keepouts from './lib/keepouts.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+
+let deck_rings = decks.rings()
+let flat_rings = flats.by_airport()
+let bytes = keepouts.pack(deck_rings, flat_rings)
+let back = keepouts.unpack(bytes)
+throw 'keepouts.bin does not read back as it was written' unless back.decks ==
+  deck_rings &&
+  back.flats == flat_rings
+FS.write("{common.DATA}/keepouts.bin", bytes)
+notes.write(
+  'keepouts',
+  {
+    source: 'made of the landmarks (render/art/landmarks/) and the airports (world/airports.cul)',
+    deck_rings: deck_rings.size(),
+    airports: flat_rings.size(),
+    flat_rings: flat_rings.map(|a| a.size()).sum(),
+    format: 'tools/lib/keepouts.cul',
+  },
+)
+println("keepouts.bin: {deck_rings.size()} rings of the decks, {flat_rings.map(|a| a.size()).sum()} of {flat_rings.size()} airports' flat ground, {bytes.size()} bytes")

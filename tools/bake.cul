@@ -1,0 +1,135 @@
+# Bake an asset and keep what it was made of (tools/lib/bakes.cul), say
+# which bakes are stale, or bake again what is.
+#
+#   culebra --vm tools/bake.cul <tool> [args...]    run tools/<tool>.cul (--jit)
+#                                              and write its ledger: in
+#                                              tools/bakes/<tool>.toml, or for
+#                                              outputs git does not keep, in
+#                                              tools/bakes/here/ and the store
+#   culebra --vm tools/bake.cul --stale [--git] [--deep] [tools...]
+#                                              each stale ledger and why,
+#                                              and with no tools each asset in
+#                                              git no ledger made; exits 1 if
+#                                              any (--git: the ledgers in git
+#                                              alone, as T1 checks them;
+#                                              --deep checks the downloads too)
+#   culebra --vm tools/bake.cul --update [--fresh] [tools...]
+#                                              bake again what is stale (of
+#                                              those tools), in the order the
+#                                              ledgers give, a bake git does
+#                                              not keep taken from the store
+#                                              when it has one (--fresh: baked
+#                                              from its inputs alone, and
+#                                              checked against the store);
+#                                              tools named, it names the
+#                                              stale ones after them, and
+#                                              exits 1
+#   culebra --vm tools/bake.cul --update --all [--fresh] [args...]
+#                                              the same, every tool with a
+#                                              ledger in git baked once
+#                                              (tools/data.sh)
+#   culebra --vm tools/bake.cul --outputs       every output of the bakes and
+#                                              its state as its ledger keeps
+#                                              it, a line each (a tool kept
+#                                              here this checkout has not
+#                                              baked: the store's last;
+#                                              tools/data.sh --verify)
+#   culebra --vm tools/bake.cul --fetch [--drop] tools...
+#                                              the same, baking nothing: exits
+#                                              1 when the store has not one
+#                                              that is stale (--drop takes its
+#                                              outputs away instead, exit 0)
+#
+# Run a bake or an update under dev/heavy.sh (just bake, just update and
+# just data do).
+
+import bakes from './lib/bakes.cul'
+
+let args = Sys.argv
+let USAGE = 'usage: culebra --vm tools/bake.cul <tool> [args...] | --stale [--git] [--deep] [tools...] | --update [--fresh] [tools...] | --update --all [--fresh] [args...] | --outputs | --fetch [--drop] tools...'
+if args.empty() {
+  println(USAGE)
+  Sys.exit(2)
+}
+# the flags the mode args[0] takes
+let FLAGS = {
+  '--stale': ['--git', '--deep'],
+  '--graph': [],
+  '--outputs': [],
+  '--update': ['--all', '--fresh'],
+  '--fetch': ['--drop'],
+}
+if args[0].starts_with('--') {
+  let takes = FLAGS.get(args[0], nil)
+  mut other = takes == nil ? args[0] : nil
+  # its flags lead; after --update --all's, the rest is the tools' own
+  mut tools_own = false
+  for a in args.slice(1, args.size()) {
+    break if tools_own || other != nil
+    continue unless a.starts_with('--')
+    if takes.contains(a) {
+      tools_own = a == '--all'
+    } else {
+      other = a
+    }
+  }
+  if other != nil {
+    println("{other}? {USAGE}")
+    Sys.exit(2)
+  }
+}
+let named = |from| args
+  .slice(from, args.size())
+  .filter(|a| !a.starts_with('--'))
+  .map(|t| bakes.name_of(t))
+if args[0] == '--stale' {
+  let deep = args.contains('--deep')
+  let tools = named(1)
+  let names = !tools.empty()
+    ? tools
+    : args.contains('--git') ? bakes.in_git_ledgers() : bakes.baked()
+  let why = bakes.stale(names, deep: deep)
+  for n in names {
+    println("{n}: {why[n].join(', ')}") if why.has(n)
+  }
+  let ok = (tools.empty() ? bakes.say_unbaked() : true) && why.empty()
+  println("{names.size()} of {names.size()} bakes as they were made") if ok
+  Sys.exit(ok ? 0 : 1)
+}
+if args[0] == '--outputs' {
+  let made = bakes.graph_of(bakes.baked()).written
+  made.keys().sorted().for_each(|p| println("{p} {made[p].join(' ')}"))
+  Sys.exit(0)
+}
+if args[0] == '--graph' {
+  # the ledgers' order, {follow, early} (tests/lib/ledgers.cul graph), as
+  # JSON (tests/dev/test_bakes.cul)
+  let g = bakes.graph_of(bakes.baked())
+  println(JSON.stringify({follow: g.follow, early: g.early}))
+  Sys.exit(0)
+}
+if args[0] == '--update' {
+  # --update --all [--fresh] [args...]: args go to the tools in git; without
+  # --all a tool runs with the args its ledger kept
+  let fresh = args.contains('--fresh')
+  if args.contains('--all') {
+    let rest = args
+      .slice(1, args.size())
+      .filter(|a| a != '--all' && a != '--fresh')
+    Sys.exit(bakes.update(all: true, args: rest, fresh:))
+  }
+  let tools = named(1)
+  Sys.exit(bakes.update(only: tools.empty() ? nil : tools, fresh:))
+}
+if args[0] == '--fetch' {
+  let tools = named(1)
+  if tools.empty() {
+    println('--fetch takes the tools to bring up to date')
+    Sys.exit(2)
+  }
+  Sys.exit(bakes.update(
+    only: tools,
+    unstored: args.contains('--drop') ? 'drop' : 'keep',
+  ))
+}
+Sys.exit(bakes.bake(bakes.name_of(args[0]), args.slice(1, args.size())))

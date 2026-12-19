@@ -1,0 +1,50 @@
+# The Brooklyn Tower (9 DeKalb Avenue): the domed Dime Savings Bank on the
+# west of the lot, and the dark hexagonal tower behind it, its flutes
+# narrowing to the 325 m top.
+name = "The Brooklyn Tower"
+at = [40.69041, -73.98248]
+bins = [3000370]
+
+[rings]
+# the tower's plan about its own middle
+hex = { points = [[0, -29], [17, -16], [17, 16], [0, 29], [-17, 16], [-17, -16]] }
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 10]
+look = "masonry"
+tint = 0
+
+# the bank
+[[part]]
+kind = "group"
+at = [-18, -8]
+
+[[part.part]]
+kind = "prism"
+ring = { ngon = 12, radius = 15 }
+z = [10, 18]
+look = "masonry"
+tint = 0
+
+[[part.part]]
+kind = "loft"
+ring = { ngon = 12, radius = 14 }
+upper = { ngon = 12, radius = 5 }
+z = [18, 27]
+look = "stone"
+
+[[part]]
+kind = "tapers"
+at = [24, 8]
+rings = [
+  "hex",
+  "hex",
+  { ring = "hex", scale = 0.85 },
+  { ring = "hex", scale = 0.5 },
+  { ring = "hex", scale = 0.15 },
+]
+z = [0, 270, 300, 318, 325]
+look = "glass"
+tint = 3

@@ -1,0 +1,84 @@
+# What lies behind and between the scenery: the
+# sky, the clouds, and the haze the scenery fades into, in a time of day's
+# colours. The values are render/sky.cul's and render/daytime.cul's; this
+# puts them on screen.
+#
+#   let back = Backdrop(view, t)    # sets the view's background and fog,
+#                                   # within the far plane (render/lens.cul);
+#                                   # t: the time (render/daytime.cul's of)
+#   let back = Backdrop(view, t, clouds: 'cirrus', seed: 7)
+#                                   # the kind of sky (render/art/clouds.toml;
+#                                   # 'auto' draws one by weight) and its seed
+#   back.clouds                     # render/clouds.cul's Clouds
+#   back.follow(ex, ey, ez)         # every frame, the eye in Scene's axes
+#   back.haze(edge_m)               # thicker near the area's edge
+#   back.unload()                   # off the view
+#
+# The sky is a dome around the eye, drawn first and writing no depth, so
+# everything else lands on top of it. It is made once and only moves with the
+# eye, never turning with the aircraft, so it cannot come apart however it tips.
+#
+# Below the horizon, past the far plane, nothing is drawn, so what shows there
+# is the view's background, the horizon's colour, which the haze fades the far
+# ground into (the ground beyond the area is render/far.cul's).
+
+import cloudsm from './clouds.cul'
+import lens from './lens.cul'
+import sky from './sky.cul'
+import area from '../world/area.cul'
+
+# the radii of the dome's sphere and the high clouds' band, as shares of the
+# far plane
+let DOME_OF_FAR = 0.5
+let CLOUDS_OF_FAR = 0.75
+
+class Backdrop {
+  new(@view, t, *, clouds = 'auto', seed = 0) {
+    let far = lens.FAR
+    @horizon = sky.horizon(t.sky)
+    let (hr, hg, hb) = @horizon
+    view.background(hr, hg, hb)
+    # the sky the water mirrors (render/terrain.cul), the dome drawn instead
+    let (zr, zg, zb) = sky.zenith(t.sky)
+    view.sky(zr, zg, zb, hr, hg, hb, backdrop: false)
+    self.haze(area.EDGE_BAND)
+    let mat = view
+      .add_material()
+      .unlit()
+      .fog(false)
+      .depth_write(false)
+      .double_sided(true)
+      .casts_shadow(false)
+    let d = sky.dome(t.sky, DOME_OF_FAR * far)
+    @dome = view.add_mesh().material(mat).order(-1000).culling(false)
+    @dome.load(
+      String.pack('f32', d.positions),
+      String.pack('u16', d.indices),
+      colours: String.pack('u8', d.colours),
+    )
+    @clouds = cloudsm.Clouds(view, CLOUDS_OF_FAR * far, clouds, seed, t)
+  }
+
+  # The haze for an eye `edge_m` metres inside the area's edge
+  # (render/sky.cul's haze)
+  haze(edge_m) {
+    let (density, falloff) = sky.haze(edge_m)
+    let (r, g, b) = @horizon
+    @view.height_fog(density, falloff, r, g, b)
+  }
+
+  # Put the dome and the clouds round the eye at (ex, ey, ez), in Scene's axes.
+  follow(ex, ey, ez) {
+    @dome.move(ex, ey, ez)
+    @clouds.follow(ex, ey, ez)
+  }
+
+  # Take the dome and the clouds off the view (the next Backdrop sets the
+  # background and the fog).
+  unload() {
+    @view.remove(@dome)
+    @clouds.unload()
+  }
+}
+
+export {Backdrop}

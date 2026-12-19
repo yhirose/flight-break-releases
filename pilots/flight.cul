@@ -1,0 +1,318 @@
+# One headless flight: a pilot flying the model, step by step.
+#
+# `Flight` holds everything a flight carries from one step to the next:
+# the aircraft's State, the Controls as they stand, the last Obs (what the
+# pilot reads next) and the pilot. `save()` returns all of it as one plain
+# value (sim/snapshot.cul); restoring that value into a Flight built the
+# same way flies on exactly as the saved one would have. Its `setup` is
+# what its model is built from, as plain data, so a recording
+# (record.cul) can build the same model again.
+#
+# `place()` puts the aircraft where its setup starts (`start`): `runway`,
+# parked on the departure's centreline; `final`, out on the arrival's final,
+# trimmed on the approach path; `landing`, on its short final (LANDING_OUT_M)
+# to practise the round out; `air`, level where it asks
+# (pilots/place.cul).
+#
+# `run` flies the scripted bot from one runway to another. Used by
+# dev/fly.cul (the command line), dev/drift/drift.cul and
+# tests/flights/test_full_flight.cul. `sample(f)` sees the Flight every
+# `every` ticks. `bot` replaces the scripted bot with any
+# pilot that has `fly(o, c)`, `note(o, msg)`, `done`, `phase` and `events`.
+# With `record`, the result holds the flight's recording, and `replay`
+# flies a recording's controls again from any of its checkpoints.
+
+import fdm from '../sim/fdm.cul'
+import envm from '../sim/env.cul'
+import runways from '../world/runways.cul'
+import pilot from './bot.cul'
+import place from './place.cul'
+import recordm from './record.cul'
+import judgem from '../sim/judge.cul'
+import debrief from '../sim/debrief.cul'
+import units from '../sim/units.cul'
+import terrain_mod from '../world/terrain.cul'
+import solids from '../world/solids.cul'
+
+# A start on final: world/runways.cul's FINAL_OUT_M out on the arrival's
+# extended centreline unless the setup says, as the bot flies the final
+# there (pilots/place.cul on_final)
+let FINAL_OUT_M = runways.FINAL_OUT_M
+
+# A start on the landing: the short final, this far (m) out on the same
+# line, where the bot's stage (pilots/attitude.cul final_stage) has the full
+# flap and the landing's speed, for practising the round out and the roll
+let LANDING_OUT_M = 2000.0
+
+# `dep_id` and `arr_id` are runway ends, nil both for a flight with no
+# destination (a start in the air). `wind` is the wind's
+# settings (sim/wind.cul's Wind: wind_from, wind_kt, gust_kt, aloft, seed,
+# steady), as plain data; `turbulence` the assists' factor on its turbulence
+# (sim/env.cul's Env, input/assists.cul); `start` where `place()` puts the
+# aircraft, `runway`, `final`, `landing` or `air`, `final_m` how far out a start
+# on final is, and `air` where in the air ({x, y, alt (m above sea level),
+# heading (grid degrees)}); `ground` the ground flown over: 'flat', level at 0 m
+# and paved, with no buildings (sim/env.cul's Flat: the bot's flights from
+# runway to runway, which the records and their tolerances are of), or 'world',
+# the area's with its buildings (world/terrain.cul and world/solids.cul: the
+# game's, as the scenery is drawn on it).
+fn setup(
+  dep_id,
+  arr_id,
+  *,
+  wind = {},
+  aircraft = 'trainer',
+  turbulence = 1.0,
+  start = 'runway',
+  final_m = FINAL_OUT_M,
+  air = nil,
+  ground = 'flat',
+) {
+  let bound = dep_id != nil
+  throw 'flight: a departure with no arrival, or an arrival with none' if bound !=
+    (arr_id != nil)
+  throw "flight: a start {start} with no runway" if !bound && start != 'air'
+  let s = {
+    aircraft,
+    dep: dep_id,
+    arr: arr_id,
+    wind,
+    turbulence,
+    start,
+    final_m,
+    ground,
+  }
+  return s unless start == 'air'
+  throw 'flight: a start in the air with no air' if air == nil
+  {...s, air}
+}
+
+# The terrain and the buildings of the ground `name`; of the world's,
+# `buildings` its buildings and landmarks (a world/solids.cul Solids: those
+# of a player's scenery), nil for the built-in ones
+fn ground_of(name, buildings) {
+  match name {
+    'flat' => (envm.Flat(), envm.NoBuildings()),
+    # world/terrain.cul's ground and world/solids.cul's buildings, read when a
+    # flight first flies over them and shared by every flight after
+    'world' => (terrain_mod.shared(), buildings ?? solids.shared()),
+    _ => throw "flight: ground {name}, not flat or world",
+  }
+}
+
+class Flight {
+  # `buildings` the world's buildings and landmarks when the setup's ground
+  # is the world's (`ground_of`)
+  new(@setup, @pilot, *, buildings = nil) {
+    let ac = fdm.Aircraft.load(@setup.aircraft)
+    # (a recording made before the factor was carried has none: 1; nor the
+    # ground: flat)
+    let (terrain, buildings) = ground_of(@setup.ground ?? 'flat', buildings)
+    let env = envm.Env(
+      terrain:,
+      buildings:,
+      wind: @setup.wind,
+      turbulence: @setup.turbulence ?? 1.0,
+    )
+    @model = fdm.Model(ac, env)
+    @s = fdm.State()
+    @c = fdm.Controls()
+    @o = fdm.Obs()
+    # (a recording made before the start was carried started on the runway)
+    @start = @setup.start ?? 'runway'
+  }
+
+  # The aircraft at its setup's start, the Controls and Obs to match
+  place() {
+    match @start {
+      # (a recording made before the distance was carried started 4 km out)
+      'final' => self.place_on_final(@setup.final_m ?? 4000.0),
+      'landing' => self.place_on_final(LANDING_OUT_M),
+      'runway' => self.place_on_runway(),
+      'air' => place.in_air(@model, @s, @c, @setup.air),
+      _ => throw "flight: start {@start}, not runway, final, landing or air",
+    }
+    @model.observe(@s, @c, @o)
+    self
+  }
+
+  # What a take-off from its departure begins with (place.takeoff_setting):
+  # from the water off a water runway, else (with no departure too) the
+  # runway's
+  get takeoff_setting() {
+    let dep = @setup.dep
+    place.takeoff_setting(
+      @model.ac,
+      water: dep != nil && runways.RUNWAYS[dep].water,
+    )
+  }
+
+  # The end the flight is for, nil for one with no destination
+  get destination() {
+    @setup.arr == nil ? nil : runways.RUNWAYS[@setup.arr]
+  }
+
+  # The scripted bot that flies this flight from its departure to its
+  # arrival (with no destination, to the end in use at the airport nearest
+  # where the aircraft is as it is made): over the arrival's field
+  # (sim/guide.cul field_m), expecting the
+  # gusts its wind brings, as the ATIS gives them. `arr`: the runway end it
+  # arrives at instead (one it rolls out on, taking over on the ground)
+  bot(*, log = false, arr = nil) {
+    let wind = @setup.wind
+    let arr = arr ??
+      self.destination ??
+      runways.nearest_in_use(
+        @s.px,
+        @s.py,
+        wind.get('wind_from', 0.0),
+        wind.get('wind_kt', 0.0),
+      )
+    pilot.ScriptBot(
+      # (a flight with no destination starts in the air: no takeoff)
+      @setup.dep == nil ? arr : runways.RUNWAYS[@setup.dep],
+      arr,
+      @model.ac,
+      env: @model.env,
+      gust_spread_kt: @model.env.wind.gust_spread_kt(),
+      log:,
+    )
+  }
+
+  place_on_runway() {
+    let dep = runways.RUNWAYS[@setup.dep]
+    let (x, y) = dep.along(dep.lineup_m)
+    @model.park(@s, x, y, dep.course)
+    let set = self.takeoff_setting
+    @c.flaps = set.flaps
+    @c.trim = set.trim
+  }
+
+  place_on_final(out) {
+    place.on_final(@model, @s, @c, self.bot(), out)
+  }
+
+  step() {
+    @pilot.fly(@o, @c)
+    @model.step(@s, @c, @o)
+  }
+
+  save() {
+    {
+      state: @s.save(),
+      controls: @c.save(),
+      obs: @o.save(),
+      pilot: @pilot.save(),
+    }
+  }
+
+  restore(v) {
+    @s.restore(v.state)
+    @c.restore(v.controls)
+    @o.restore(v.obs)
+    @pilot.restore(v.pilot)
+    self
+  }
+}
+
+# The aircraft (the trainer unless named) parked on `dep_id`'s centreline,
+# ready for the bot (or `bot`) to fly it to `arr_id`, over `ground`
+# (ground_of's: 'flat', or 'world' for the terrain and the buildings).
+fn departure(
+  dep_id,
+  arr_id,
+  *,
+  wind = {},
+  bot = nil,
+  log = true,
+  aircraft = 'trainer',
+  ground = 'flat',
+) {
+  let f = Flight(setup(dep_id, arr_id, wind:, aircraft:, ground:), nil)
+  f.pilot = bot ?? f.bot(log:)
+  f.place()
+}
+
+# Fly `rec`'s controls again, from its checkpoint at tick `from` (the
+# start by default) to tick `to` (its end), and return the recording of
+# that flight, to compare with `rec.span(from, to)`. `each(f)` sees the
+# Flight after every step, before it is recorded.
+fn replay(rec, *, from = nil, to = nil, each = nil) {
+  let t0 = from ?? rec.start
+  let t1 = to ?? rec.end
+  let f = Flight(rec.setup, recordm.Replay(rec, t0))
+  f.s.restore(rec.checkpoint(t0).state)
+  let r = recordm.Recorder(f, every: rec.every)
+  while f.s.tick < t1 {
+    f.step()
+    each(f) if each != nil
+    r.take(f)
+  }
+  r.recording
+}
+
+fn run(
+  dep_id,
+  arr_id,
+  *,
+  wind = {},
+  sample = nil,
+  every = 12,
+  bot = nil,
+  log = true,
+  record = false,
+  aircraft = 'trainer',
+  ground = 'flat',
+) {
+  let f = departure(dep_id, arr_id, wind:, bot:, log:, aircraft:, ground:)
+  let recorder = record ? recordm.Recorder(f) : nil
+  let (s, c, o, bot) = (f.s, f.c, f.o, f.pilot)
+  let arr = runways.RUNWAYS[arr_id]
+  let judge = judgem.Judge(
+    runways.RUNWAYS.values().collect(),
+    f.model.ac,
+    dest: arr.airport,
+  )
+  let max_ticks = fdm.ticks(30.0 * 60.0)
+  mut max_alpha = 0.0
+  let t0 = Time.monotonic()
+  while !bot.done && s.tick < max_ticks {
+    f.step()
+    recorder.take(f) if recorder != nil
+    max_alpha = Math.max(max_alpha, o.alpha) if !fdm.supported(o)
+    let v = judge.step(o, c)
+    # a landing ends when the bot stops; any other verdict ends it here
+    if v != nil && v.kind != 'landed' {
+      bot.note(o, "ENDED {v.kind}: {v.why}")
+      break
+    }
+    sample(f) if sample != nil && s.tick % every == 0
+  }
+  let el = Time.monotonic() - t0
+  let (along, cross) = arr.frame(o.x, o.y)
+  {
+    ok: bot.done && judge.result?.kind == 'landed',
+    sim_s: s.tick * fdm.DT,
+    wall_s: el,
+    us_per_step: el / s.tick * 1.0e6,
+    max_alpha_deg: max_alpha * units.R2D,
+    touchdown: judge.touchdowns.empty() ? nil : judge.touchdowns[0],
+    touchdowns: judge.touchdowns.size(),
+    stop_along: along - arr.displaced_m,
+    stop_cross: cross,
+    runway_m: arr.len - arr.displaced_m,
+    strike: judge.scrapes.empty() ? '' : judge.scrapes.keys()[0],
+    verdict: judge.result,
+    debrief: debrief.landing(
+      judge,
+      f.model.ac,
+      gust_spread_kt: f.model.env.wind.gust_spread_kt(),
+    ),
+    events: bot.events,
+    state: s,
+    controls: c,
+    recording: recorder?.recording,
+  }
+}
+
+export {Flight, setup, departure, replay, run, FINAL_OUT_M}

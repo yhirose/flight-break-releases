@@ -1,0 +1,595 @@
+# The aircraft heard from the cockpit: one Audio.Graph of
+# four layers, the engine, the wind, the warnings and the ground, and
+# one voice the contact sounds take turns on, steered by the numbers
+# sim/sound.cul works out (controls, Ears). No recording: it is
+# worked out as it plays.
+#
+#   let sound = CockpitSound(ac)  the aircraft's (sim/sound.cul's sources)
+#   sound.follow(o, c, ears)  once a frame: starts the graph, then sends what moved
+#   sound.hear(contacts, rate) the contact sounds the frame's steps made, as
+#                             far apart as their steps in the player's time
+#   sound.disconnect()        the autopilot let go: its tone, once
+#   sound.duck(seconds)       the instructor speaks: the cockpit goes down under
+#   sound.hush()              a crash: all but the contact voice go quiet
+#   sound.stop()              silence; the next follow starts a fresh graph
+#
+# --- the engine, the wind and the warning ---------------------------------------
+#
+# The engine is the aircraft's (sim/sound.cul's sources). A piston engine is
+# heard through the cabin as its periods and their harmonics: a train of
+# firing pulses, each a short burst of exhaust noise, and the propeller's
+# blades passing, rounded by the cabin's low pass; under them each
+# cylinder's own period, which makes an idle lumpy, and the propeller's
+# revolution. On the trainer (four cylinders, two blades, no gearbox) the
+# firings and the blades both sit on rpm / 30 Hz (80 Hz at 2400 rpm); the
+# amphibian's crankshaft turns 2.43 times the propeller, so its firings are
+# a buzz (194 Hz) over its three blades (120 Hz). A turbofan is a broad
+# noise, a roar and a hiss over it, that opens up and grows louder as the
+# fan speeds up. Over everything the wind, a band of noise that rises with
+# the airspeed.
+#
+# The stall warning is the aircraft's too: the trainer's reed, a wail about
+# 1750 Hz that wavers; the amphibian's electric horn, a steady tone; the
+# jet's a tone on and off at the pace of the SF50's voice saying STALL
+# (the game plays no recording but the instructor's).
+#
+# The autopilot's disconnect tone is the same on every aircraft: an
+# electronic warble of two notes a fourth apart, DISCONNECT_S long, at the
+# warnings' volume. Like a contact it is two changes a time it sounds, to
+# a gate the warble is always running under, so the graph is not added to
+# as the flight goes on.
+#
+# --- the ground -------------------------------------------------------------------
+#
+# Heard only while the wheels (the hull) roll, louder and higher the faster:
+# on the pavement a low rumble and the knock of each slab joint (SLAB_M
+# apart, so they come quicker with the speed), on grass and dirt a band of
+# noise that wavers and the odd bump, on the water a hiss and slap.
+# The brakes scrub, by how hard they are on and how fast it rolls; a tyre
+# sliding across rasps (rubber dragged, a noise: no tone in it).
+#
+# --- the contacts -----------------------------------------------------------------
+#
+# One voice of parts, each a noise through its own filter, shaped by a decay
+# a hit sets off: a thump (low), a scrub (a tyre spinning up), a metal
+# scrape (a few resonances), a splash (high noise over a low wash), and for
+# a crash its own: a boom, the debris (a crackle of small knocks, thinning
+# out) and the wreck's long groan of metal. A sound sets off the parts its
+# kind has (KINDS), each as loud as its level makes it, so one touchdown is
+# a few changes and the graph is not added to.
+#
+# Each control is one value: a steady 1 times a gain whose `gain` is the
+# control, glided by a lag so that changes made once a frame do not step.
+# Every frequency the rpm moves is a gain of that one rpm part connected to
+# a wave's `freq` (made at 0), so one change a frame moves them all together.
+# A number is sent only when it has moved by sim/sound.cul's STEP (a graph
+# keeps every change made to it).
+
+import soundm from '../sim/sound.cul'
+import fdm from '../sim/fdm.cul'
+import units from '../sim/units.cul'
+
+# the settings screen's four volumes (the screen's rows are
+# 1.0's): the engine, the wind and the warnings, which the ground and the
+# contacts follow too, and the instructor's voice (audio/voice.cul's)
+let VOLUMES = {engine: 1.0, wind: 1.0, warning: 1.0, voice: 1.0}
+# how loud what is heard all flight long is, the engine and the wind, 14 dB
+# down so as not to tire, under the warnings, the contacts and the voice
+let CRUISE_LEVEL = 0.2
+# the length of a concrete slab between joints (m): FAA's rigid pavement
+# joints are 12.5 to 25 ft apart
+let SLAB_M = 6.0
+# how far the cockpit goes down under the instructor's voice (6 dB), and
+# how long it takes to go down or come back (s)
+let DUCK = 0.5
+let DUCK_S = 0.08
+# the turbofan's sound (turbofan()): its roar's and its hiss's centres (Hz) and its
+# level, each at idle and at full power, and the hiss's share
+let TURBOFAN = {
+  roar: [250.0, 1350.0],
+  hiss: [1500.0, 4000.0],
+  level: [0.65, 1.35],
+  hissing: 0.3,
+}
+# the electric horn's tone (Hz), and the voice's stand-in's: its tone, and
+# the pace it comes on and off at (a STALL a cycle)
+let HORN_HZ = 2800.0
+let VOICE_TONE_HZ = 950.0
+let VOICE_HZ = 1.6
+# the autopilot's disconnect tone: how long (s), its two
+# notes (Hz), how many times a second it goes from one to the other, how
+# loud, and the gate's edges (s: no click)
+let DISCONNECT_S = 1.5
+# (clear of the jet's stall tone, 950 Hz, which it may sound over)
+let DISCONNECT_HZ = [660.0, 880.0]
+let DISCONNECT_WARBLE_HZ = 4.0
+let DISCONNECT_LEVEL = 0.12
+let DISCONNECT_EDGE_S = 0.02
+# the whole's gain, under the limiter
+let WHOLE = 0.8
+# a hit's gain is held this long (s) to set off its decay: as loud as its
+# level whatever the rate's samples
+let HIT_S = 0.001
+# what a kind of contact sets off, by its level `l` (0..1): {part: gain}.
+# A soft touchdown is little but the scrub; the harder, the more the
+# thump. A crash is its boom and debris, and the wreck's metal on land or
+# a great splash on the water.
+let KINDS = {
+  tyre: |l| {scrub: 0.3 + 0.5 * l, thump: 1.3 * Math.max(l - 0.05, 0.0) ** 0.8},
+  nose: |l| {thump: 0.25 + 0.6 * l},
+  scrape: |l| {scrape: 0.3 + 0.7 * l, thump: 0.5 * l},
+  water: |l| {splash: 0.3 + 0.7 * l, thump: 0.4 * l},
+  hull: |l| {splash: 0.25 + 0.6 * l, thump: 0.3 + 0.5 * l},
+  crash: |l| {boom: 1.0, debris: 0.8, wreck: 1.0, thump: 0.3},
+  crash_water: |l| {boom: 0.8, splash: 1.0, thump: 1.0},
+}
+
+fn dc(g) {
+  # a square at 0 Hz holds 1 from its first sample on
+  g.wave('square', freq: 0.0)
+}
+
+# A control: a value the program sets (a gain of the graph's steady 1),
+# glided over `glide` seconds.
+fn control(g, one, initial, glide) {
+  let amount = g.gain(one, initial)
+  {value: amount.gain, part: g.lag(amount, glide)}
+}
+
+# `input` times what `by` answers (and `k` times it): a gain made at 0 with
+# `by` connected to it
+fn times(g, input, by, k = 1.0) {
+  let a = g.gain(input, 0.0)
+  (k == 1.0 ? by : g.gain(by, k)).connect(a.gain)
+  a
+}
+
+# A noise shaped by the decay a hit sets off, `time` the seconds it falls
+# 60 dB in: {sound, hit (the value a hit is set on)}
+fn struck(g, one, source, time) {
+  let amount = g.gain(one, 0.0)
+  # a hit held HIT_S adds up its samples: each its share
+  let env = g.gain(g.decay(amount, time:), 1.0 / (HIT_S * 44100.0))
+  {sound: times(g, source, env), hit: amount.gain}
+}
+
+# A piston engine (`e` sim/sound.cul's sources' engine) at the rpm `r` and
+# the power `p` (controls): the engine through the cabin
+fn piston(g, r, p, e) {
+  fn hz(ratio) {
+    g.gain(r.part, ratio)
+  }
+  # the firings' rate, which the bursts and the tone under them both follow
+  let fire_hz = hz(e.fire)
+  # each firing a short burst of noise, louder with power
+  let fire = g.impulse(freq: 0.0)
+  fire_hz.connect(fire.freq)
+  let burst = g.decay(fire, time: 0.012)
+  let puff = g.gain(g.noise(seed: 3), 0.0)
+  burst.connect(puff.gain)
+  let exhaust = g.filter('low', puff, cutoff: 700.0, q: 1.2)
+
+  # the tones under the bursts: a saw at the firings and one at the
+  # blades' passing, as loud (on the trainer one saw), a sine at each
+  # cylinder's own period (the lope), a sine at the propeller's revolution
+  let firing = g.wave('saw', freq: 0.0)
+  fire_hz.connect(firing.freq)
+  let blades = g.wave('saw', freq: 0.0)
+  hz(e.blade).connect(blades.freq)
+  let body = g.filter('low', g.mix([firing, blades]), cutoff: 400.0, q: 0.9)
+  let half = g.wave('sine', freq: 0.0)
+  hz(e.lope).connect(half.freq)
+  let rev = g.wave('sine', freq: 0.0)
+  hz(e.shaft).connect(rev.freq)
+
+  # how loud the engine is: a floor at idle (the gain's own), rising with power
+  let engine = g.gain(
+    g.mix([
+      g.gain(exhaust, 2.2),
+      g.gain(body, 0.25),
+      g.gain(half, 0.25),
+      g.gain(rev, 0.15),
+    ]),
+    0.35,
+  )
+  g.gain(p.part, 0.65).connect(engine.gain)
+
+  # the cabin rounds it all: the louder the engine, the brighter
+  let cabin = g.filter('low', engine, cutoff: 500.0, q: 0.7)
+  g.gain(p.part, 900.0).connect(cabin.cutoff)
+  g.drive(cabin, gain: 1.6)
+}
+
+# A turbofan at the power `p` (controls: the fan's share of its speed above
+# idle): a roar, and a hiss over it, both opening up and louder as the fan
+# speeds up, from a floor at idle
+fn turbofan(g, p) {
+  let roar = g.filter(
+    'low',
+    g.noise(seed: 81),
+    cutoff: TURBOFAN.roar[0],
+    q: 0.7,
+  )
+  g.gain(p.part, TURBOFAN.roar[1] - TURBOFAN.roar[0]).connect(roar.cutoff)
+  let hiss = g.filter(
+    'band',
+    g.noise(seed: 83),
+    cutoff: TURBOFAN.hiss[0],
+    q: 0.8,
+  )
+  g.gain(p.part, TURBOFAN.hiss[1] - TURBOFAN.hiss[0]).connect(hiss.cutoff)
+  let fan = g.gain(
+    g.mix([roar, g.gain(hiss, TURBOFAN.hissing)]),
+    TURBOFAN.level[0],
+  )
+  g.gain(p.part, TURBOFAN.level[1] - TURBOFAN.level[0]).connect(fan.gain)
+  fan
+}
+
+# The stall warnings (sim/sound.cul's WARNINGS), each {sound, level}: its
+# level times the horn control is how loud it sounds
+let WARNING = {
+  # the trainer's reed: a high square-ish wail that wavers a little
+  reed: fn (g, one) {
+    let reed = g.wave('square', freq: 1750.0)
+    g.gain(g.lfnoise('cubic', freq: 6.0, seed: 5), 25.0).connect(reed.freq)
+    {sound: g.filter('band', reed, cutoff: 1750.0, q: 3.0), level: 0.09}
+  },
+  # an electric horn: a steady tone (how the amphibian's sounds is not
+  # published: a buzzer's)
+  horn: fn (g, one) {
+    let tone = g.wave('square', freq: HORN_HZ)
+    {sound: g.filter('band', tone, cutoff: HORN_HZ, q: 3.0), level: 0.075}
+  },
+  # the jet's: a tone on and off at the pace of the SF50's voice saying
+  # STALL (VOICE_HZ a second), its edges rounded
+  tone: fn (g, one) {
+    let tone = g.filter(
+      'band',
+      g.wave('square', freq: VOICE_TONE_HZ),
+      cutoff: VOICE_TONE_HZ,
+      q: 2.0,
+    )
+    let on = g.mix([
+      g.gain(g.wave('square', freq: VOICE_HZ), 0.5),
+      g.gain(one, 0.5),
+    ])
+    {sound: times(g, tone, g.lag(on, 0.02)), level: 0.1}
+  },
+}
+
+# every stall warning a table can name (sim/sound.cul WARNINGS) has its sound
+# here: checked once, as the game starts, not when a stall first sounds
+for w in soundm.WARNINGS {
+  throw "audio/cockpit.cul: no sound for the stall warning '{w}' (sim/sound.cul WARNINGS)" unless WARNING.has(w)
+}
+
+# The graph steered by `now` (sim/sound.cul's controls), the engine and the
+# stall warning `of`'s (sim/sound.cul's sources): its values by name, the
+# layers' volumes and the contact voice's hits.
+fn build(g, now, of, *, volumes = VOLUMES) {
+  let one = dc(g)
+  let r = control(g, one, now.rpm, 0.08)
+  let p = control(g, one, now.power, 0.08)
+  let v = control(g, one, now.ias, 0.3)
+  let h = control(g, one, now.horn, 0.05)
+  let roll = control(g, one, now.roll, 0.15)
+  let brake = control(g, one, now.brake, 0.1)
+  let skid = control(g, one, now.skid, 0.05)
+  let paved = control(g, one, now.paved, 0.3)
+  let open = control(g, one, now.open, 0.3)
+  let water = control(g, one, now.water, 0.3)
+  let gate = control(g, one, 0.0, DISCONNECT_EDGE_S)
+
+  let warm = match of.engine.kind {
+    'piston' => piston(g, r, p, of.engine),
+    'turbofan' => turbofan(g, p),
+    k => throw "no engine sound of kind '{k}'",
+  }
+
+  # wind: band noise, its centre and its level following the airspeed
+  let air = g.filter('band', g.noise(seed: 11), cutoff: 200.0, q: 0.6)
+  g.gain(v.part, 6.0).connect(air.cutoff)
+  let wind = times(g, air, v.part, 0.004)
+
+  # the stall warning, its level the horn control
+  let alarm = WARNING[of.warning](g, one)
+  let stall = times(g, alarm.sound, h.part, alarm.level)
+  # the autopilot's disconnect tone: a triangle between the two notes at
+  # the warble's pace (its square from -1 to 1), heard while the gate is open
+  let (low, high) = (DISCONNECT_HZ[0], DISCONNECT_HZ[1])
+  let tone = g.wave('triangle', freq: (low + high) / 2.0)
+  g
+    .gain(g.wave('square', freq: DISCONNECT_WARBLE_HZ), (high - low) / 2.0)
+    .connect(tone.freq)
+  let warn = g.mix([stall, times(g, tone, gate.part, DISCONNECT_LEVEL)])
+
+  # the pavement: a rumble rising with the speed, and a knock at each joint
+  let rumble = g.filter('low', g.noise(seed: 21), cutoff: 50.0, q: 0.8)
+  g.gain(roll.part, 4.0).connect(rumble.cutoff)
+  let joint = g.impulse(freq: 0.0)
+  g.gain(roll.part, units.KT / SLAB_M).connect(joint.freq)
+  let knock = g.filter(
+    'low',
+    times(g, g.noise(seed: 23), g.decay(joint, time: 0.05)),
+    cutoff: 160.0,
+    q: 1.1,
+  )
+  let pavement = g.mix([rumble, g.gain(knock, 1.6)])
+  # grass and dirt: a band that wavers, and bumps at random, more the faster
+  let swish = g.filter('band', g.noise(seed: 31), cutoff: 260.0, q: 0.7)
+  let waver = g.gain(swish, 0.6)
+  g.gain(g.lfnoise('linear', freq: 9.0, seed: 33), 0.4).connect(waver.gain)
+  let bumps = g.dust(density: 0.0, seed: 35)
+  g.gain(roll.part, 0.25).connect(bumps.density)
+  let bump = g.filter(
+    'low',
+    times(g, g.noise(seed: 37), g.decay(bumps, time: 0.08)),
+    cutoff: 120.0,
+  )
+  let grass = g.mix([waver, g.gain(bump, 2.0)], gain: 1.4)
+  # the water: a hiss along the hull, and its slap
+  let hiss = g.filter('band', g.noise(seed: 41), cutoff: 1300.0, q: 0.5)
+  let slap = g.filter('band', g.noise(seed: 43), cutoff: 320.0, q: 1.2)
+  let lapping = g.gain(slap, 0.5)
+  g.gain(g.lfnoise('cubic', freq: 4.0, seed: 45), 0.5).connect(lapping.gain)
+  let wake = g.mix([g.gain(hiss, 0.5), lapping])
+  # what it rolls on, louder the faster: at 60 kt under the idle engine
+  let rolling = times(
+    g,
+    g.mix([
+      times(g, pavement, paved.part),
+      times(g, grass, open.part),
+      times(g, wake, water.part),
+    ]),
+    roll.part,
+    0.027,
+  )
+  # the brakes' scrub, by how hard and how fast
+  let pads = g.filter('band', g.noise(seed: 51), cutoff: 900.0, q: 1.0)
+  let scrub = times(g, times(g, pads, brake.part), roll.part, 0.006)
+  # a tyre sliding across: rubber dragged, a rasp of noise that judders
+  let rubber = g.filter('band', g.noise(seed: 53), cutoff: 800.0, q: 1.4)
+  let rasp = g.gain(rubber, 0.7)
+  g.gain(g.lfnoise('step', freq: 40.0, seed: 55), 0.3).connect(rasp.gain)
+  let drag = times(g, times(g, rasp, skid.part), roll.part, 0.14)
+  let ground = g.mix([rolling, scrub, drag])
+
+  # the contact voice
+  # a thump: the low body of it and the gear's clunk the ear hears
+  let thump = struck(
+    g,
+    one,
+    g.mix([
+      g.filter('low', g.noise(seed: 61), cutoff: 140.0, q: 1.0),
+      g.gain(g.filter('band', g.noise(seed: 62), cutoff: 380.0, q: 1.2), 0.6),
+    ]),
+    0.3,
+  )
+  let tyre = struck(
+    g,
+    one,
+    g.filter('band', g.noise(seed: 63), cutoff: 1400.0, q: 2.0),
+    0.12,
+  )
+  let metal = struck(
+    g,
+    one,
+    g.resonate(
+      g.filter('band', g.noise(seed: 65), cutoff: 2500.0, q: 0.7),
+      modes: [
+        {freq: 1150.0, width: 40.0, gain: 1.0},
+        {freq: 2730.0, width: 60.0, gain: 0.7},
+        {freq: 4100.0, width: 80.0, gain: 0.5},
+      ],
+    ),
+    0.6,
+  )
+  # the water thrown up and falling back: a hiss over a low wash, long
+  let spray = struck(
+    g,
+    one,
+    g.mix([
+      g.filter('high', g.noise(seed: 67), cutoff: 1500.0, q: 0.7),
+      g.gain(g.filter('band', g.noise(seed: 69), cutoff: 450.0, q: 0.8), 2.5),
+    ]),
+    3.0,
+  )
+  # a crash: a deep boom, the debris (knocks at random, thinning out as
+  # the hit's decay falls) and the wreck's metal groaning on
+  let boom = struck(
+    g,
+    one,
+    g.filter('low', g.noise(seed: 71), cutoff: 90.0, q: 1.2),
+    1.6,
+  )
+  let shards = g.dust(density: 0.0, seed: 73)
+  let debris_env = struck(g, one, one, 4.0)
+  g.gain(debris_env.sound, 150.0).connect(shards.density)
+  let debris = g.filter(
+    'band',
+    times(g, g.noise(seed: 75), g.decay(shards, time: 0.05)),
+    cutoff: 380.0,
+    q: 0.8,
+  )
+  let wreck = struck(
+    g,
+    one,
+    g.resonate(
+      g.filter('band', g.noise(seed: 77), cutoff: 300.0, q: 0.7),
+      modes: [
+        {freq: 120.0, width: 5.0, gain: 1.0},
+        {freq: 210.0, width: 8.0, gain: 0.8},
+        {freq: 350.0, width: 12.0, gain: 0.6},
+        {freq: 560.0, width: 18.0, gain: 0.4},
+      ],
+    ),
+    3.5,
+  )
+  # each part's gain makes a hit of 1 about as loud as KINDS needs: a hard
+  # thump twice the idle engine (a filtered noise keeps only its band's
+  # share of the noise)
+  let contact = g.mix([
+    g.gain(thump.sound, 6.5),
+    g.gain(tyre.sound, 1.5),
+    g.gain(metal.sound, 10.0),
+    g.gain(spray.sound, 0.85),
+    g.gain(boom.sound, 3.5),
+    # the knocks' heads evened (a few loud ones would press the whole
+    # mix down), as many heard
+    g.limit(g.gain(debris, 7.0), ceiling: 0.55, release: 0.05),
+    g.gain(wreck.sound, 17.0),
+  ])
+
+  # one gain a layer: the volumes, the engine and the wind held low under the
+  # rest (CRUISE_LEVEL)
+  let e = g.gain(warm, 0.5 * CRUISE_LEVEL * volumes.engine)
+  let w = g.gain(wind, CRUISE_LEVEL * volumes.wind)
+  let s = g.gain(warn, volumes.warning)
+  let gr = g.gain(ground, volumes.warning)
+  let ct = g.gain(contact, volumes.warning)
+  # the whole, its gain the one the instructor's voice ducks (duck)
+  let whole = g.gain(g.mix([e, w, s, gr, ct]), WHOLE)
+  let out = g.limit(whole, ceiling: 0.9)
+  g.output(out)
+  {
+    rpm: r.value,
+    power: p.value,
+    ias: v.value,
+    horn: h.value,
+    roll: roll.value,
+    brake: brake.value,
+    skid: skid.value,
+    paved: paved.value,
+    open: open.value,
+    water: water.value,
+    gate: gate.value,
+    layers: [e.gain, w.gain, s.gain, gr.gain],
+    whole: whole.gain,
+    hits: {
+      thump: thump.hit,
+      scrub: tyre.hit,
+      scrape: metal.hit,
+      splash: spray.hit,
+      boom: boom.hit,
+      debris: debris_env.hit,
+      wreck: wreck.hit,
+    },
+  }
+}
+
+# Contact sound `heard` (sim/sound.cul's) set off at `at` on the graph whose
+# values `vs` are
+fn strike(vs, at, heard) {
+  let kind = heard.kind == 'crash' && heard.ground == 'water'
+    ? 'crash_water'
+    : heard.kind
+  let parts = KINDS[kind](heard.level)
+  for part, gain in parts {
+    vs.hits[part].set(at, gain).set(at + HIT_S, 0.0)
+  }
+}
+
+# The disconnect tone on the graph whose values `vs` are, from `at`: the
+# gate open for DISCONNECT_S. One heard before it ends is cut short by this
+# one, so the gate holds no more than the two changes.
+fn disconnect(vs, at) {
+  vs.gate.cancel(at).set(at, 1.0).set(at + DISCONNECT_S, 0.0)
+}
+
+# The cockpit under the instructor's voice from `at` for `seconds`: down by
+# DUCK, coming down and back in DUCK_S, so the words are heard over an
+# engine at full power
+fn duck(vs, at, seconds) {
+  vs
+    .whole
+    .cancel(at)
+    .ramp(at + DUCK_S, WHOLE * DUCK)
+    .set(at + seconds, WHOLE * DUCK)
+    .ramp(at + seconds + DUCK_S, WHOLE)
+}
+
+# From `at`, all but the contact voice fade out quickly: the engine stops,
+# the wind and the ground with it
+fn hush(vs, at) {
+  for layer in vs.layers {
+    layer.cancel(at).ramp(at + 0.08, 0.0)
+  }
+}
+
+# The sound of one flight. `follow` once a frame plays it, starting a graph
+# on the first call; `stop` silences it, and the next `follow` starts a
+# fresh graph from the controls as they stand, so a restart or a pause
+# leaves no changes behind.
+class CockpitSound {
+  # the sound of a flight of `ac` (fdm.Aircraft)
+  new(ac, *, @volumes = VOLUMES) {
+    @of = soundm.sources(ac)
+    @g = nil
+  }
+
+  follow(o, c, ears) {
+    let now = soundm.controls(o, c, ears)
+    if @g == nil {
+      @g = Audio.Graph.new()
+      @values = build(@g, now, @of, volumes: @volumes)
+      @sent = soundm.Sends(now)
+      @hushed = false
+      @g.play()
+      return
+    }
+    return if @hushed
+    let at = @g.now()
+    for (key, v) in @sent.take(now) {
+      @values[key].set(at, v)
+    }
+  }
+
+  # The contact sounds `heard` (sim/sound.cul's), from now on as far apart
+  # as the steps that made them, the flight's time going at `rate` times the
+  # player's (so within the frame they came in): two in one frame that set
+  # off one part are both heard
+  hear(heard, rate = 1) {
+    return if @g == nil || heard.empty()
+    let at = @g.now()
+    let first = heard[0].tick
+    for h in heard {
+      strike(@values, at + (h.tick - first) * fdm.DT / rate, h)
+    }
+  }
+
+  # The autopilot let go: its disconnect tone from now
+  disconnect() {
+    return if @g == nil || @hushed
+    disconnect(@values, @g.now())
+  }
+
+  # The instructor speaks for `seconds` from now: the cockpit ducks under
+  duck(seconds) {
+    return if @g == nil
+    duck(@values, @g.now(), seconds)
+  }
+
+  # A crash: the engine, the wind, the warning and the ground stop, and
+  # what struck rings on
+  hush() {
+    return if @g == nil || @hushed
+    hush(@values, @g.now())
+    @hushed = true
+  }
+
+  # a crash has hushed it: only the contact voice is left, ringing out
+  get hushed() {
+    @g != nil && @hushed
+  }
+
+  stop() {
+    @g?.stop()
+    # the values hold the graph too: let both go
+    @g = nil
+    @values = nil
+    @sent = nil
+  }
+}
+
+export {VOLUMES, DISCONNECT_S, build, strike, disconnect, duck, hush, CockpitSound}

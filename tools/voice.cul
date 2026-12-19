@@ -1,0 +1,195 @@
+# Bake the instructor's callouts into audio/data/voice/, a folder a
+# language: for each language voices.toml names a voice for, one WAV a
+# phrasing of its text table's `callout` (ui/text.cul's callouts), spoken by
+# that open voice through Piper, and voice.toml, what each was baked from.
+# The voices and Piper are fetched on the first run into the cache outside
+# the repository (tools/lib/common.cul), at the versions given.
+#
+#   culebra tools/voice.cul           bake the phrasings whose text, voice or
+#                                     level moved, and take away the WAVs no
+#                                     phrasing has
+#   culebra tools/voice.cul --all     bake every one again
+#   culebra tools/voice.cul --check   bake nothing: say whether every WAV is
+#                                     at the level (as each run does last)
+#
+# A voice speaks a line a little differently each time (Piper's noise), so a
+# phrasing is baked again only when what it is baked from moves: the WAVs
+# are kept in git, and each folder's voice.toml says what they are.
+#
+# Each is cut to its sound (the silence Piper leaves either side taken off)
+# and brought to LUFS, as Audio.integrated_loudness measures it, so the
+# callouts are heard alike; a loud short one is held under PEAK instead.
+# voice.toml records the voice, Piper, its packages and LUFS, which rebake
+# what moved;
+# after changing how a line is cut or held (PEAK, LEAD_S, TAIL_S, QUIET),
+# bake them all again with --all.
+
+import common from './lib/common.cul'
+import textm from '../ui/text.cul'
+
+# each language's voice: {voice, url, sha256, packages}
+let VOICES = TOML.parse(FS.read(FS.join(common.ROOT, 'tools/voices.toml')))
+let PIPER = '1.8.0'
+let LUFS = -18.0
+let PEAK = 0.89
+# what is kept of the silence: before the first sound and after the last
+# (a word's tail fades under the threshold), seconds; the threshold is a
+# share of the loudest sample
+let LEAD_S = 0.03
+let TAIL_S = 0.08
+let QUIET = 0.02
+
+let OUT = "{common.ROOT}/audio/data/voice"
+let HOME = "{common.CACHE}/voice"
+let VENV = "{HOME}/piper-{PIPER}"
+let BIN = "{VENV}/bin/piper"
+
+fn run(cmd) {
+  let r = Proc.run(cmd)
+  throw "{cmd.join(' ')}: {r.stderr.trim()}" unless r.ok
+  r.stdout
+}
+
+# Piper at its version in a venv of its own (uv), once, with `packages`
+# (a voice's: pip's requirements) in it
+fn piper(packages) {
+  if !FS.exists(BIN) {
+    # over what a failed install left behind
+    run(['uv', 'venv', '--allow-existing', '--python', '3.11', VENV])
+    run([
+      'uv',
+      'pip',
+      'install',
+      '--python',
+      "{VENV}/bin/python",
+      "piper-tts=={PIPER}",
+    ])
+  }
+  if !packages.empty() {
+    # (nothing to do where they are in at their versions)
+    run(['uv', 'pip', 'install', '--python', "{VENV}/bin/python", ...packages])
+  }
+  BIN
+}
+
+# The model of voice `v` (VOICES'), downloaded once and checked against its
+# digests
+fn model(v) {
+  for name, sha in v.sha256 {
+    let path = "{HOME}/{name}"
+    common.fetch("{v.url}/{name}", path, valid: |b| Hash.sha256(b) == sha)
+  }
+  "{HOME}/{v.voice}.onnx"
+}
+
+# `samples` cut to their sound and brought to LUFS (held under PEAK)
+fn level(samples, rate) {
+  let peak = samples.reduce(0.0, |m, x| Math.max(m, Math.abs(x)))
+  throw 'voice: a silent line' if peak == 0.0
+  let loud = range(samples.size())
+    .filter(|i| Math.abs(samples[i]) >= QUIET * peak)
+    .collect()
+  let (first, last) = (loud[0], loud[-1])
+  let from = Math.max(0, first - to_long(LEAD_S * rate))
+  let to = Math.min(samples.size(), last + 1 + to_long(TAIL_S * rate))
+  let cut = samples.slice(from, to)
+  let now = Audio.integrated_loudness(cut, rate)
+  let gain = Math.min(10.0 ** ((LUFS - now) / 20.0), PEAK / peak)
+  cut.map(|x| x * gain)
+}
+
+# One phrasing spoken: its samples and their rate
+fn speak(bin, onnx, text, scratch) {
+  let txt = FS.join(scratch, 'line.txt')
+  let wav = FS.join(scratch, 'line.wav')
+  FS.write(txt, "{text}\n")
+  run([bin, '-m', onnx, '-i', txt, '-f', wav, '--sentence-silence', '0'])
+  let d = Audio.decode(FS.read(wav))
+  (d.channels[0], d.rate)
+}
+
+let all = Sys.argv.contains('--all')
+let check_only = Sys.argv.contains('--check')
+
+# Bake language `lang`'s callouts in voice `v` into its folder: those whose
+# text or voice moved (all with --all), those no phrasing has taken away,
+# each checked at the level, and its voice.toml written
+fn bake(lang, v) {
+  let out = FS.join(OUT, lang)
+  let manifest = FS.join(out, 'voice.toml')
+  let lines = textm.Text(lang).callouts()
+  # what the WAVs were baked from: none known where it cannot be read
+  let was = try {
+    FS.exists(manifest) ? TOML.parse(FS.read(manifest)) : {}
+  } catch e {
+    {}
+  }
+  let baked = was.get('files', nil) ?? {}
+  let same_voice = was.get('voice', nil) == v.voice &&
+    was.get('piper', nil) == PIPER &&
+    (was.get('packages', nil) ?? []) == v.packages &&
+    was.get('lufs', nil) == LUFS
+  let todo = check_only
+    ? []
+    : lines.filter(|c| all ||
+      !same_voice ||
+      baked.get(c.file, nil) != c.text ||
+      !FS.exists(FS.join(out, c.file)))
+
+  FS.mkdir(out)
+  if !todo.empty() {
+    let bin = piper(v.packages)
+    let onnx = model(v)
+    # where a line is spoken to, beside the voice
+    let scratch = "{HOME}/scratch"
+    FS.mkdir(scratch)
+    for c in todo {
+      let (samples, rate) = speak(bin, onnx, c.text, scratch)
+      let leveled = level(samples, rate)
+      FS.write(FS.join(out, c.file), Audio.Sound.new(leveled, rate).data())
+      println("{lang}/{c.file}  {leveled.size() / to_float(rate):.2f} s  \"{c.text}\"")
+    }
+  }
+
+  # the WAVs no phrasing has any more
+  let wanted = lines.map(|c| c.file)
+  for name in FS.list_dir(out).filter(|n| n.ends_with('.wav') && !wanted.contains(n)) {
+    FS.remove(FS.join(out, name))
+    println("{lang}/{name}  taken away")
+  }
+
+  # Each WAV at the level, or held under the peak where a short loud one
+  # would pass it: none louder, none much quieter (heard alike). The tests
+  # name no Audio (tests/test_layers.cul), so it is checked here.
+  let off = FS.list_dir(out).filter(|n| n.ends_with('.wav')).filter(fn (n) {
+    let d = Audio.decode(FS.read(FS.join(out, n)))
+    let s = d.channels[0]
+    let peak = s.reduce(0.0, |m, x| Math.max(m, Math.abs(x)))
+    let lufs = Audio.integrated_loudness(s, d.rate) ?? -99.0
+    let held = peak > PEAK - 0.01
+    lufs > LUFS + 0.5 || lufs < LUFS - (held ? 3.0 : 0.5)
+  })
+  throw "voice: {lang} not at {LUFS} LUFS: {off.join(', ')}" if !off.empty()
+  if check_only {
+    println("{lang}: {lines.size()} at the level")
+  } else {
+    let files = lines.map(|c| (c.file, c.text)).to_object()
+    FS.write(
+      manifest,
+      "# What each WAV here was baked from (tools/voice.cul): the voice, Piper's\n" +
+        "# version and the packages beside it, the level, and each file's text\n" +
+        TOML.stringify({
+          voice: v.voice,
+          piper: PIPER,
+          packages: v.packages,
+          lufs: LUFS,
+          files,
+        }),
+    )
+    println("{lang}: {todo.size()} baked, {lines.size()} in all")
+  }
+}
+
+for lang, v in VOICES {
+  bake(lang, v)
+}

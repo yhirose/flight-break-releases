@@ -1,0 +1,78 @@
+# The twinkle of the lights of the middle distance, as values:
+# render/art/lights.toml's [twinkle]. The dots of a square of the street lamps
+# or the lit windows afar (render/dot_squares.cul) are one phase group, by a
+# hash of where the square is, and a group's brightness varies with time, as the
+# red obstruction lights' groups flash (render/obstruction.cul): what changes a
+# frame is a group's, never a light's. The near level never twinkles. Nothing
+# here draws.
+#
+#   art()                  # lights.toml's [twinkle] (lamps.look())
+#   twinkles(level)        # whether the dots of level `level` twinkle
+#   group_of(kind, x, y)   # the group of the square at (x, y) of `kind`'s
+#   brightness(t, group)   # the share of its light the group shows at t s
+#   shade(b)               # that share as a colour's byte, 0 to 255
+
+import counter from '../sim/counter.cul'
+import lamps from './lamps.cul'
+
+# the stream the groups' noises are drawn from
+let SEED = lamps.key_of('twinkle')
+
+# lights.toml's [twinkle], checked when first asked for and kept (in an
+# Object, as lamps.look is, so that a function reading it crosses to an
+# isolate)
+let SHARED = {}
+
+fn art() {
+  SHARED.get_or_put('art', read_art)
+}
+
+fn read_art() {
+  let tw = lamps.look().art.twinkle
+  # the near lights never twinkle, and a twinkling one never goes out
+  throw 'twinkle: the near level never twinkles' unless tw.from_level >= 1
+  throw 'twinkle: one group or more' unless tw.groups >= 1
+  throw 'twinkle: a depth of 0 or more and under 1' unless tw.depth >= 0.0 &&
+    tw.depth < 1.0
+  throw 'twinkle: a rate over 0' unless tw.rate_hz > 0.0
+  tw
+}
+
+# Whether the dots at level `level` (an index of their levels) twinkle: those
+# past the near ones
+fn twinkles(level) {
+  level >= art().from_level
+}
+
+# The phase group of the square whose south-west corner is at plane (x, y)
+# of the lights `kind` (a name: 'street', 'windows'): the same square, the
+# same group, whichever tiles a list of squares was made of, and the kinds
+# of lights of one square drawn apart.
+fn group_of(kind, x, y) {
+  let key = counter.draw(lamps.key_of(kind), to_long(Math.floor(x)))
+  to_long(Math.floor(counter.uniform(key, to_long(Math.floor(y))) *
+    art().groups))
+}
+
+# The share of its light group `group` shows at `t` seconds of a clock: a
+# noise of the group's own, a value drawn `rate_hz` times a second and eased
+# from one to the next, between 1 and 1 - depth (never 0: a twinkling light
+# never goes out).
+fn brightness(t, group) {
+  let a = art()
+  let s = t * a.rate_hz
+  let k0 = Math.floor(s)
+  let f = s - k0
+  let k = to_long(k0)
+  let key = counter.draw(SEED, group)
+  let (u0, u1) = (counter.uniform(key, k), counter.uniform(key, k + 1))
+  let ease = f * f * (3.0 - 2.0 * f)
+  1.0 - a.depth * (u0 + (u1 - u0) * ease)
+}
+
+# A share `b` of a light as the byte a colour is drawn with
+fn shade(b) {
+  to_long(Math.round(255.0 * b))
+}
+
+export {art, twinkles, group_of, brightness, shade}

@@ -1,0 +1,533 @@
+# The street trees a tile near the eye stands up, each where
+# render/street_trees.cul puts it, as wide and in the colour the ground paints
+# its crown.
+#
+# A standing tree is a crown of a few flat faces on a trunk: a ring of SIDES
+# corners about the trunk, a smaller ring higher up turned half a side, a
+# point under and a point over, 4 x SIDES triangles, each shaded flat by the
+# sun as the ground is; its width the painted crown's, its height crown_h of
+# that, on a trunk trunk_h of it tall to its widest. Every crown is one
+# shape scaled (CROWN), so its faces' shades are worked out once a colour.
+# Where the sun casts shadows (render/shadow.cul's falls: not at night), the
+# crown's shadow lies on the ground: the shadow of a ball of the crown's
+# width at its middle, an ellipse cast along the sun, its long axis 1 /
+# sin(elevation) of the short. Shadows that overlap are cut apart (Shadows),
+# so no place of the ground is darkened twice, and cut by the tile's terrain
+# mesh's triangles, each piece at its triangle's height (road_marks.Ground
+# lay), so they lie on the ground and in front of it by depth bias only
+# (render/depth.cul's TREE_SHADOWS). A tile stands the trees on it and lays
+# the shadows that fall on it, a tree's beyond its edge too: trees.bin files
+# a tree for every tile within REACH, as far as its shadow can fall. On a
+# tile a shadow is cut only by those that fall on it too (one takes nothing
+# of another where it does not fall), so a tile files those alone, and the
+# tiles either side of an edge cut the shadows over it alike: they run on
+# across it.
+#
+# A tile's trees are made in blocks BLOCK metres a side, each its trees
+# (crowns and trunks, their colours in their vertices: `solids`) and their
+# shadows, with the box they fill, so the terrain draws only what of them
+# its distance from the eye calls for (render/detail.cul's band). The
+# solids are about their block's centre, so a block off screen is culled;
+# the shadows about the tile's, as its terrain is, which keeps them on the
+# ground by the depth bias (Scene's depth_bias).
+#
+# Makes values only: render/terrain.cul makes the meshes and materials.
+#
+#   let b = Builder(k, ground, street_trees.reader(src, k), light, tint)
+#                         # road_marks.Ground of data.terrain_mesh(k)[0],
+#                         # facade.Light, render/ground.cul's tint of it
+#   while !b.step() {}    # a step of WORK at a time
+#   b.chunks()            # {solids, shadows}: [mesh], a few a BLOCK
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import units from '../sim/units.cul'
+import poly from '../world/polygon.cul'
+import art from './ground_art.cul'
+import city from './city.cul'
+import facade from './facade.cul'
+import shadow from './shadow.cul'
+import street_trees from './street_trees.cul'
+
+let STAND = street_trees.STREET.stand
+let COLOURS = street_trees.COLOURS
+let TRUNK = art.colour(STAND.trunk.colour)
+# where the standing trees give way to the painted crowns, as shares of the
+# distance a near tile draws its roads and crowns to (render/terrain.cul
+# takes them to metres): the trees whole to the first, gone at the second,
+# the crowns the other way
+let FADE = STAND.fade
+throw "street_trees.stand.fade {FADE} is not two rising shares of 0..1" unless FADE.size() ==
+  2 &&
+  0.0 <= FADE[0] &&
+  FADE[0] < FADE[1] &&
+  FADE[1] <= 1.0
+
+# the crown's profile from its foot up: (share of its height, share of its
+# radius, turned half a side)
+let PROFILE = [
+  (0.0, 0.0, false),
+  (0.4, 1.0, false),
+  (0.75, 0.72, true),
+  (1.0, 0.0, true),
+]
+# the shares of a crown's height where its trunk meets its widest ring (the
+# trunk's height is to there), its middle (where its shadow's ball is), and
+# how far into it the trunk goes
+let WIDEST = PROFILE[1][0]
+let MIDDLE = 0.45
+let TRUNK_INTO = 0.3
+# the heights of a crown 1 m across above its trunk's foot: its foot, its
+# middle, its top, and its trunk's top
+let FOOT = STAND.trunk_h - WIDEST * STAND.crown_h
+let MID = FOOT + MIDDLE * STAND.crown_h
+let TOP = FOOT + STAND.crown_h
+let TRUNK_TOP = FOOT + TRUNK_INTO * STAND.crown_h
+# metres of a trunk under the ground, so it stands on a slope
+let TRUNK_SUNK = 0.5
+# the least sun (sin of its elevation) a shadow is cast along, so the
+# ellipse stays finite (shadow.falls keeps the sun higher than this)
+let SUN_LEAST = 0.05
+# The farthest from its trunk a tree's shadow can fall, metres: the widest
+# crown's ball cast from its middle along the lowest sun that casts one
+# (shadow.SUN_MIN), and as long as that makes it. trees.bin files a tree for
+# every tile within this (tools/trees.cul; its notes' reach, which the tests
+# hold to it).
+fn reach() {
+  let r = street_trees.STREET.crown.max / 2.0
+  let sz = Math.sin(shadow.SUN_MIN * units.D2R)
+  2.0 * r * MID * Math.sqrt(1.0 - sz * sz) / sz + r / sz
+}
+let REACH = reach()
+# the buckets the shadows are filed in to find their neighbours, metres
+let CELL = 20.0
+# What a step of Builder does, about half a millisecond of work (Mac): the
+# places in the buckets it files the mesh's triangles in, or the trees it
+# reads and stands, or the shadows it cuts and lays, or a block's meshes
+# it closes.
+let WORK = {cells: 6000, trees: 12, shadows: 12}
+# the side of the blocks a tile's trees are made in, metres, a whole number
+# of them a tile: small enough that the blocks the eye is near hold few of
+# the trees of the tiles near it, large enough that they are few nodes
+let BLOCK = 500.0
+let BLOCKS = to_long(area.TILE / BLOCK)
+throw "standing_trees: a tile is not a whole number of {BLOCK} m blocks" unless to_float(BLOCKS) *
+  BLOCK ==
+  area.TILE
+
+# Face (a, b, c) of points (x, y on the plane, h up), its corners turned
+# counter-clockwise seen from away from `mid` (the side Scene draws), and
+# its normal in Scene's axes (x, up, south): {ps, n}
+fn face(a, b, c, mid) {
+  let (ux, uy, uh) = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+  let (vx, vy, vh) = (c[0] - a[0], c[1] - a[1], c[2] - a[2])
+  let (nx, ny, nh) = (uy * vh - uh * vy, uh * vx - ux * vh, ux * vy - uy * vx)
+  let (
+    gx,
+    gy,
+    gh,
+  ) = (
+    (a[0] + b[0] + c[0]) / 3.0 - mid[0],
+    (a[1] + b[1] + c[1]) / 3.0 - mid[1],
+    (a[2] + b[2] + c[2]) / 3.0 - mid[2],
+  )
+  let out = nx * gx + ny * gy + nh * gh >= 0.0
+  let s = (out ? 1.0 : -1.0) / Math.sqrt(nx * nx + ny * ny + nh * nh)
+  {ps: out ? [a, b, c] : [a, c, b], n: (nx * s, nh * s, -ny * s)}
+}
+
+# The faces of a crown 1 m across over its trunk's foot at the origin
+fn crown_faces() {
+  let rings = PROFILE.map(|(f, share, turned)| {
+    let h = FOOT + f * STAND.crown_h
+    return [(0.0, 0.0, h)] if share == 0.0
+    range(STAND.sides).map(|i| {
+      let turn = 2.0 *
+        Math.pi *
+        (to_float(i) + (turned ? 0.5 : 0.0)) /
+        to_float(STAND.sides)
+      (share * 0.5 * Math.cos(turn), share * 0.5 * Math.sin(turn), h)
+    }).collect()
+  })
+  let mid = (0.0, 0.0, MID)
+  let (r1, r2) = (rings[1], rings[2])
+  let faces = []
+  for i in 0..STAND.sides {
+    let j = (i + 1) % STAND.sides
+    faces.push(face(rings[0][0], r1[i], r1[j], mid))
+    faces.push(face(r1[i], r1[j], r2[i], mid))
+    faces.push(face(r1[j], r2[j], r2[i], mid))
+    faces.push(face(r2[i], r2[j], rings[3][0], mid))
+  }
+  faces
+}
+
+let CROWN = crown_faces()
+
+# The faces of a trunk 2 m square from its foot at the origin 1 m up
+fn trunk_faces() {
+  let cs = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+  let mid = (0.0, 0.0, 0.5)
+  let faces = []
+  for i in 0..4 {
+    let ((ax, ay), (bx, by)) = (cs[i], cs[(i + 1) % 4])
+    faces.push(face((ax, ay, 0.0), (bx, by, 0.0), (bx, by, 1.0), mid))
+    faces.push(face((ax, ay, 0.0), (bx, by, 1.0), (ax, ay, 1.0), mid))
+  }
+  faces
+}
+
+let TRUNK_FACES = trunk_faces()
+
+# colour (r, g, b) lit by shade `s` (a grey), each channel rounded as the
+# GPU does a material's colour times a vertex's
+fn lit((r, g, b), (sr, sg, sb)) {
+  (
+    facade.byte(r * sr / 255.0),
+    facade.byte(g * sg / 255.0),
+    facade.byte(b * sb / 255.0),
+  )
+}
+
+# box (x0, x1, y0, y1, h0, h1) grown to hold the box of the same form `o`
+fn grow(box, o) {
+  for k in 0..3 {
+    box[2 * k] = Math.min(box[2 * k], o[2 * k])
+    box[2 * k + 1] = Math.max(box[2 * k + 1], o[2 * k + 1])
+  }
+}
+
+# The polygon of disc `a` ({x, y, r}), counter-clockwise, its corners on its
+# circle (so two discs apart have polygons apart), its sides at most `side`
+# metres (at least 8 of them).
+fn disc_polygon(a, side) {
+  let n = Math.max(8, to_long(Math.ceil(2.0 * Math.pi * a.r / side)))
+  let ps = []
+  for i in 0..n {
+    let t = 2.0 * Math.pi * to_float(i) / to_float(n)
+    ps.push(a.x + a.r * Math.cos(t))
+    ps.push(a.y + a.r * Math.sin(t))
+  }
+  ps
+}
+
+# Disc `a`'s polygon (disc_polygon) cut to its power cell among `others`
+# [(index, disc)], `ia` its own index: to its side of the radical axis of
+# each disc it overlaps, so the discs' union stays whole and no two cells
+# overlap; of two at the same place, the earlier keeps it. Flat [x, y, ...],
+# counter-clockwise, empty when nothing is left.
+fn power_cell(a, ia, others, side) {
+  mut ps = disc_polygon(a, side)
+  for (ib, b) in others {
+    continue if ib == ia
+    let (dx, dy) = (b.x - a.x, b.y - a.y)
+    let d2 = dx * dx + dy * dy
+    continue if d2 >= (a.r + b.r) * (a.r + b.r)
+    if d2 < 1e-12 {
+      return [] if ib < ia
+      continue
+    }
+    # the radical axis, |p - a|^2 - ra^2 = |p - b|^2 - rb^2, crosses a->b
+    # at t; a lies left of it run along (-dy, dx)
+    let t = (d2 + a.r * a.r - b.r * b.r) / (2.0 * d2)
+    ps = poly.clip_left(ps, a.x + dx * t, a.y + dy * t, -dy, dx)
+    return [] if ps.size() < 6
+  }
+  ps
+}
+
+# Face `f` (CROWN's or TRUNK_FACES') into `out` (a city.Pack), in `shade`:
+# its corner (fx, fy, fh) at (x + across * fx, y + across * fy, h + up * fh)
+fn put(out, f, x, y, h, across, up, shade) {
+  mut first = -1
+  for (fx, fy, fh) in f.ps {
+    let v = out.vert(
+      x + across * fx,
+      y + across * fy,
+      h + up * fh,
+      0.0,
+      0.0,
+      shade,
+    )
+    first = v if first < 0
+  }
+  out.tri(first, first + 1, first + 2)
+}
+
+# the bucket of the shadows' buckets coordinate `v` is in, and the key of
+# bucket (i, j)
+fn cell(v) {
+  to_long(Math.floor(v / CELL))
+}
+
+fn key(i, j) {
+  j * 1000000 + i
+}
+
+# The shadows' balls [{x, y, r, ...}], filed as they come (add) and cut apart
+# a few at a time once all are filed (cut): each one's power cell
+# (power_cell) among those it can overlap.
+class Shadows {
+  new(@side) {
+    @balls = []
+    @buckets = {}
+    @next = 0
+    # the widest ball's radius
+    @widest = 0.0
+  }
+
+  add(b) {
+    @buckets.get_or_put(key(cell(b.x), cell(b.y)), || []).push(@balls.size())
+    @balls.push(b)
+    @widest = Math.max(@widest, b.r)
+  }
+
+  # The next `n` balls' cells, `cell(ball, ps)` for each that is left
+  # (flat [x, y, ...], counter-clockwise); whether all are cut.
+  cut(n, each) {
+    let end = Math.min(@next + n, @balls.size())
+    for ia in @next..end {
+      let b = @balls[ia]
+      let r = b.r + @widest
+      let others = []
+      for i in cell(b.x - r)..=cell(b.x + r) {
+        for j in cell(b.y - r)..=cell(b.y + r) {
+          for ib in @buckets.get(key(i, j), []) {
+            others.push((ib, @balls[ib]))
+          }
+        }
+      }
+      let ps = power_cell(b, ia, others, @side)
+      each(b, ps) if ps.size() >= 6
+    }
+    @next = end
+    @next >= @balls.size()
+  }
+}
+
+# The trees of tile k standing on its terrain mesh, a step of work at a time
+# (step), so a frame goes over its budget by a step at most: `ground` the
+# tile's mesh as a road_marks.Ground (filed by whichever of its users steps
+# first), the trees of `trees` (street_trees.reader's: take(n), left),
+# `light` a facade.Light, `tint` render/ground.cul's of it.
+class Builder {
+  new(k, @ground, @trees, @light, tint) {
+    let (x0, y0) = area.tile_origin(k)
+    @x0 = x0
+    @y0 = y0
+    @cx = x0 + area.TILE / 2.0
+    @cy = y0 + area.TILE / 2.0
+    # each colour's shade of each face of CROWN, and the trunk's of
+    # TRUNK_FACES
+    let shade = |c, f| lit(c, tint(f.n[0], f.n[1], f.n[2]))
+    @crowns = COLOURS.map(|c| CROWN.map(|f| shade(c, f)))
+    @trunk = TRUNK_FACES.map(|f| shade(TRUNK, f))
+    # the blocks begun (block)
+    @blocks = {}
+    # the shadows' balls, in the shadows' space (to_shadows); nil where the
+    # sun casts none
+    @balls = shadow.falls(@light) ? Shadows(STAND.shadow_side) : nil
+    let l = @light
+    let flat = Math.sqrt(l.x * l.x + l.y * l.y)
+    # the sun's way across the ground, and the sine of its elevation
+    @way = flat > 1e-6 ? (l.x / flat, l.y / flat) : (0.0, 1.0)
+    @sz = Math.max(l.z, SUN_LEAST)
+    # the blocks' meshes left to close, (block, 'solids' or 'shadows'), once
+    # all is laid; and what is made (chunks)
+    @closing = nil
+    @made = {solids: [], shadows: []}
+  }
+
+  # (x, y) of the plane in the shadows' space: along the sun's way shrunk
+  # by the sine of its elevation, so every tree's shadow is a circle
+  to_shadows(x, y) {
+    let (sx, sy) = @way
+    ((x * sx + y * sy) * @sz, -x * sy + y * sx)
+  }
+
+  from_shadows(a, b) {
+    let (sx, sy) = @way
+    let u = a / @sz
+    (u * sx - b * sy, u * sy + b * sx)
+  }
+
+  # Do the next step of the work; whether all is done.
+  step() {
+    if @closing == nil {
+      return false unless @ground.file(WORK.cells)
+      if @trees.left > 0 {
+        for t in @trees.take(WORK.trees) {
+          self.stand(t)
+        }
+        self.compact()
+        return false
+      }
+      if @balls != nil &&
+          !@balls.cut(WORK.shadows, |ball, ps| self.lay(ball, ps)) {
+        self.compact()
+        return false
+      }
+      @ground = nil
+      @balls = nil
+      @closing = @blocks
+        .keys()
+        .sorted()
+        .flat_map(|k| [(@blocks[k], 'solids'), (@blocks[k], 'shadows')])
+    }
+    return true if @closing.empty()
+    let (blk, kind) = @closing.remove_at(0)
+    let box = (
+      blk.box[0],
+      blk.box[1],
+      blk.box[2],
+      blk.box[3],
+      blk.box[4],
+      blk.box[5],
+    )
+    @made[kind].extend(blk[kind].take().map(|m| {...m, box}))
+    @closing.empty()
+  }
+
+  # what the blocks' meshes hold so far into their bytes, so no step packs
+  # a whole mesh
+  compact() {
+    for b in @blocks.values() {
+      b.solids.compact()
+      b.shadows.compact()
+    }
+  }
+
+  # The block (x, y) about the tile's centre is in (one at the tile's edge
+  # for a tree just over it), begun when first asked for: {solids (about its
+  # centre), shadows (about the tile's): city.Pack, box: [x0, x1, y0, y1, h0,
+  # h1] its trees and shadows fill, about the tile's centre}
+  block(x, y) {
+    let half = area.TILE / 2.0
+    let at = |v| to_long(Math.clamp(
+      Math.floor((v + half) / BLOCK),
+      0.0,
+      to_float(BLOCKS - 1),
+    ))
+    let (i, j) = (at(x), at(y))
+    @blocks.get_or_put(
+      j * BLOCKS + i,
+      || {
+        solids: city.Pack(
+          -half + (to_float(i) + 0.5) * BLOCK,
+          -half + (to_float(j) + 0.5) * BLOCK,
+          false,
+        ),
+        shadows: city.Pack(0.0, 0.0, false),
+        box: [Math.inf, -Math.inf, Math.inf, -Math.inf, Math.inf, -Math.inf],
+      },
+    )
+  }
+
+  # Stand tree `t` (street_trees.tree's) where the mesh is under it, if it
+  # stands on the tile, and file its shadow's ball wherever it stands
+  # (whether the mesh holds its foot or not, which the next tile, which
+  # lays its shadow too, cannot tell).
+  stand(t) {
+    let (x, y) = (t.x - @cx, t.y - @cy)
+    let h0 = self.on(t) ? @ground.height(x, y) : nil
+    self.solid(t, x, y, h0) if h0 != nil
+    self.cast(t, x, y) if @balls != nil
+  }
+
+  # Whether tree `t` stands on the tile: its west and south edges its own,
+  # its east and north edges the next tiles', read in the decimetres
+  # trees.bin keeps a trunk's place in (data.DM), so the tiles either side
+  # of an edge agree which a tree on it stands on.
+  on(t) {
+    let side = to_long(Math.round(area.TILE / data.DM))
+    let i = to_long(Math.round((t.x - @x0) / data.DM))
+    let j = to_long(Math.round((t.y - @y0) / data.DM))
+    0 <= i && i < side && 0 <= j && j < side
+  }
+
+  # The crown and trunk of tree `t` at (x, y) about the tile's centre, its
+  # trunk's foot at height h0, in its block.
+  solid(t, x, y, h0) {
+    let b = self.block(x, y)
+    let d = 2.0 * t.r
+    let lo = h0 - TRUNK_SUNK
+    grow(b.box, [x - t.r, x + t.r, y - t.r, y + t.r, lo, h0 + d * TOP])
+    let out = b.solids
+    out.room(3 * (CROWN.size() + TRUNK_FACES.size()))
+    let shades = @crowns[t.colour]
+    for i, f in CROWN.enumerate() {
+      put(out, f, x, y, h0, d, d, shades[i])
+    }
+    # the trunk, from under the ground into the crown
+    let tr = STAND.trunk
+    let w = Math.max(tr.least, tr.share * d) / 2.0
+    let hi = h0 + d * TRUNK_TOP
+    for i, f in TRUNK_FACES.enumerate() {
+      put(out, f, x, y, lo, w, hi - lo, @trunk[i])
+    }
+  }
+
+  # File the ball of tree `t` at (x, y) about the tile's centre, if its
+  # ellipse can fall on the tile: at the crown's middle, cast along the sun
+  # onto the ground at the trunk's foot, in the block its shadow's middle is
+  # in.
+  cast(t, x, y) {
+    let up = 2.0 * t.r * MID
+    let l = @light
+    let (px, py) = (x - l.x / @sz * up, y - l.y / @sz * up)
+    # the ellipse's half extents on the plane: t.r / @sz along the sun's
+    # way, t.r across
+    let (sx, sy) = @way
+    let long = t.r / @sz
+    let hx = Math.sqrt(long * long * sx * sx + t.r * t.r * sy * sy)
+    let hy = Math.sqrt(long * long * sy * sy + t.r * t.r * sx * sx)
+    let half = area.TILE / 2.0
+    return unless Math.abs(px) - hx < half && Math.abs(py) - hy < half
+    let (a, c) = self.to_shadows(px, py)
+    @balls.add({x: a, y: c, r: t.r, block: self.block(px, py)})
+  }
+
+  # Shadow cell `ps` of ball `ball` (in the shadows' space) back on the
+  # plane and laid on the mesh, in its tree's block: a map that keeps it
+  # convex and its winding
+  lay(ball, ps) {
+    let plane = []
+    for v in 0..ps.size() / 2 {
+      let (x, y) = self.from_shadows(ps[2 * v], ps[2 * v + 1])
+      plane.push(x)
+      plane.push(y)
+    }
+    let out = ball.block.shadows
+    let box = ball.block.box
+    @ground.lay(plane, |pts| {
+      out.room(pts.size())
+      mut base = -1
+      for p in pts {
+        let v = out.vert(
+          p.x,
+          p.y,
+          p.h,
+          0.0,
+          0.0,
+          @light.shadowed(p.nx, -p.nz, p.ny),
+        )
+        base = v if base < 0
+        grow(box, [p.x, p.x, p.y, p.y, p.h, p.h])
+      }
+      for v in 1..pts.size() - 1 {
+        out.tri(base, base + v, base + v + 1)
+      }
+    })
+  }
+
+  # The meshes made, once step() has said all is done: {solids (the crowns
+  # and trunks), shadows}, each [mesh] (city.Pack's: positions f32 in Scene
+  # axes about (cx, cy) on the plane about the tile's centre, colours,
+  # indices, triangles, ...) and its block's box (x0, x1, y0, y1 on the
+  # plane about the tile's centre, h0, h1), a few a block
+  chunks() {
+    @made
+  }
+}
+
+export {FADE, WORK, BLOCK, REACH, Builder}

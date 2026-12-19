@@ -1,0 +1,88 @@
+# The Parachute Jump on the Coney Island boardwalk (the Landmarks
+# Preservation Commission's designation report, 1989): six steel legs flared
+# at the foot and tapering up the shaft, braced at every stage, twelve arms
+# reaching 14 m (45 ft) out at the top, 1.8 m deep, with a ring round their
+# ends; the crown to 76 m and the flagpole to 80 m. Round its foot the
+# pavilion of six sloping sides (the data's outline) on the landing
+# platform, 21 m round. Painted red.
+name = "Parachute Jump"
+at = [40.572977, -73.984395]
+bins = [3404019]
+
+# the landing platform
+[[part]]
+kind = "prism"
+ring = { ngon = 24, radius = 21 }
+z = [0, 2.4]
+look = "deck"
+
+# the pavilion
+[[part]]
+kind = "loft"
+ring = "footprint"
+upper = { ring = "footprint", scale = 0.8 }
+z = [0, 9]
+look = "cream"
+
+# One sixth of the tower, its leg and the next one 60 degrees on, six times
+# round. A point is [radius, degrees, height]. The legs flare at the foot,
+# 2 m + 5 m e^(-z / 14 m) from the middle at height z; each stage is a leg, a
+# rail to the next leg and a diagonal, which turns at every stage.
+[[part]]
+kind = "struts"
+around = 6
+polar = true
+look = "red"
+members = [
+  { from = [7.000, 0, 0], to = [5.257, 0, 6], radius = 0.3 },
+  { from = [5.257, 0, 6], to = [5.257, 60, 6], radius = 0.15 },
+  { from = [7.000, 0, 0], to = [5.257, 60, 6], radius = 0.12 },
+  { from = [5.257, 0, 6], to = [4.122, 0, 12], radius = 0.3 },
+  { from = [4.122, 0, 12], to = [4.122, 60, 12], radius = 0.15 },
+  { from = [5.257, 60, 6], to = [4.122, 0, 12], radius = 0.12 },
+  { from = [4.122, 0, 12], to = [3.198, 0, 20], radius = 0.3 },
+  { from = [3.198, 0, 20], to = [3.198, 60, 20], radius = 0.15 },
+  { from = [4.122, 0, 12], to = [3.198, 60, 20], radius = 0.12 },
+  { from = [3.198, 0, 20], to = [2.587, 0, 30], radius = 0.3 },
+  { from = [2.587, 0, 30], to = [2.587, 60, 30], radius = 0.15 },
+  { from = [3.198, 60, 20], to = [2.587, 0, 30], radius = 0.12 },
+  { from = [2.587, 0, 30], to = [2.287, 0, 40], radius = 0.3 },
+  { from = [2.287, 0, 40], to = [2.287, 60, 40], radius = 0.15 },
+  { from = [2.587, 0, 30], to = [2.287, 60, 40], radius = 0.12 },
+  { from = [2.287, 0, 40], to = [2.141, 0, 50], radius = 0.3 },
+  { from = [2.141, 0, 50], to = [2.141, 60, 50], radius = 0.15 },
+  { from = [2.287, 60, 40], to = [2.141, 0, 50], radius = 0.12 },
+  { from = [2.141, 0, 50], to = [2.069, 0, 60], radius = 0.3 },
+  { from = [2.069, 0, 60], to = [2.069, 60, 60], radius = 0.15 },
+  { from = [2.141, 0, 50], to = [2.069, 60, 60], radius = 0.12 },
+  { from = [2.069, 0, 60], to = [2.034, 0, 70], radius = 0.3 },
+  { from = [2.034, 0, 70], to = [2.034, 60, 70], radius = 0.15 },
+  { from = [2.069, 60, 60], to = [2.034, 0, 70], radius = 0.12 },
+]
+
+# one of the twelve arms (13.7 m, 45 ft, from the middle), top and bottom,
+# its end, and the ring to the next arm
+[[part]]
+kind = "struts"
+around = 12
+start = 15
+polar = true
+look = "red"
+members = [
+  { from = [2.0, 0, 70], to = [13.7, 0, 70], radius = 0.25 },
+  { from = [2.0, 0, 71.8], to = [13.7, 0, 71.8], radius = 0.25 },
+  { from = [13.7, 0, 70], to = [13.7, 0, 71.8], radius = 0.2 },
+  { from = [13.7, 0, 71.8], to = [13.7, 30, 71.8], radius = 0.2 },
+]
+
+[[part]]
+kind = "mast"
+radius = [1.2, 0.4]
+z = [70, 76]
+look = "red"
+
+[[part]]
+kind = "mast"
+radius = [0.1, 0.05]
+z = [76, 80]
+look = "white"

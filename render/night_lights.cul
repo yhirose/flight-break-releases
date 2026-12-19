@@ -1,0 +1,123 @@
+# The landmarks' lights and the red obstruction lights on screen at a time
+# with lamps: the lights a landmark's file draws
+# (render/landmark.cul's `light`, render/bridges.cul's [lights]), and the
+# obstruction lights of the tall buildings and the landmarks
+# (render/obstruction.cul). Scene's lines, a dot a segment of no length, in
+# their own colours, never in the time's light; the haze laid over them as
+# over the rest (the material's fog).
+#
+# The landmarks' lights are drawn at every distance, as the landmarks are,
+# made once at the start, a node a width. The obstruction lights are a node
+# a phase group (obstruction.art()'s groups), each shown while its group is
+# lit: `flash(t)` every frame with the caller's clock. They are kept by
+# distance as the street lamps are: a square of the lamps' size keeps the
+# share of its lights the lamps' level its distance calls for keeps
+# (render/detail.cul's rule), so a far cluster of towers is no redder
+# against its lamps than a near one. A part of the scenery's making
+# (render/budget.cul): when a square's level changes, the groups' nodes are
+# made again whole (a few thousand lights, a node a group). Until the first
+# flash every light is on: a picture kept (a fixed view, the same bytes every
+# time) does not flash them.
+#
+#   let lights = NightLights(view, root, placed, skip)
+#   lights.choose(eye, fwd); lights.make(until)   # render/budget.cul's part
+#   lights.flash(t)     # every frame, t seconds of the caller's clock
+
+import area from '../world/area.cul'
+import budget from './budget.cul'
+import detail from './detail.cul'
+import ds from './dot_squares.cul'
+import lamps from './lamps.cul'
+import obstruction from './obstruction.cul'
+
+class NightLights {
+  # `root` the node the lights hang from; `placed` the landmarks as
+  # render/landmarks.cul places them ([{key, mark}]), `skip` the numbers of
+  # the buildings they stand in place of (a Set)
+  new(view, @root, placed, skip, *, shine = 1.0) {
+    @mat = lamps.material(view, shine:)
+    # the landmarks' lights, a node a width
+    @marks = lamps.by_width(@root, @mat, placed.flat_map(|p| p.mark.glows))
+    # the obstruction lights by the lamps' squares (dot_squares's), each
+    # square's distance and the level of the lamps' it calls for (-1: none
+    # yet), and whether the groups' nodes are other than they call for
+    let look = lamps.look()
+    @levels = look.levels
+    @size = area.TILE * look.street.cell
+    @all = obstruction.lights(obstruction.load(), skip, placed)
+    @squares = ds.squares(@all.map(|o| {x0: o.x, y0: o.y}), @size)
+    let n = @squares.size()
+    @dist = repeat(n, 0.0)
+    @wanted = repeat(n, -1)
+    @warped = true
+    @pending = true
+    # a node a group (nil: none of its lights kept), and whether each is shown
+    let groups = obstruction.art().groups
+    @groups = repeat(groups, nil)
+    @shown = repeat(groups, true)
+  }
+
+  choose(eye, _fwd) {
+    @pending = true if detail.choose_each(
+      @levels,
+      @squares,
+      eye,
+      @wanted,
+      @dist,
+      @warped,
+      @size,
+    )
+    @warped = false
+  }
+
+  # nothing missing is a hole: the red lights only make the screen finer
+  wrong() {
+    budget.FINER
+  }
+
+  warp() {
+    @warped = true
+  }
+
+  # The groups' nodes made again whole of the lights each square's level
+  # keeps, in place of those on screen, when any square's level changed
+  make(_until) {
+    return unless @pending
+    let red = obstruction.colour()
+    let width = obstruction.art().width_px
+    let dots = iota(@groups.size()).map(|_| [])
+    for i, c in @squares.enumerate() {
+      let lights = c.ts.map(|t| @all[t])
+      for o in obstruction.kept(lights, @levels[@wanted[i]].keep) {
+        let at = (o.x, o.y, o.z)
+        dots[o.group].push((red, (at, at)))
+      }
+    }
+    for k in 0..@groups.size() {
+      let node = lamps.lines(@root, @mat, width, dots[k])
+      node.hide() if node != nil && !@shown[k]
+      @groups[k]?.remove()
+      @groups[k] = node
+    }
+    @pending = false
+  }
+
+  # Show the obstruction lights as they are at `t` seconds of the caller's
+  # clock (obstruction.lit): each group's node shown while it is on.
+  flash(t) {
+    for k, node in @groups.enumerate() {
+      continue if node == nil
+      let on = obstruction.lit(t, k)
+      continue if on == @shown[k]
+      on ? node.show() : node.hide()
+      @shown[k] = on
+    }
+  }
+
+  # how many nodes it adds
+  get nodes() {
+    (@marks + @groups).filter(|n| n != nil).size()
+  }
+}
+
+export {NightLights}

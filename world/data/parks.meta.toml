@@ -1,0 +1,11 @@
+source = "NYC Parks Properties (NYC Department of Parks and Recreation)"
+url = "https://data.cityofnewyork.us/d/enfh-gkve"
+version = "rows updated 2026-10-16"
+categories = ["Flagship Park", "Community Park", "Neighborhood Park", "Nature Area", "Recreational Field/Courts", "Playground", "Jointly Operated Playground", "Garden", "Triangle/Plaza", "Strip", "Mall", "Parkway", "Waterfront Facility", "Cemetery", "Historic House Park", "Buildings/Institutions", "Managed Sites", "Undeveloped", "Lot", "Operations"]
+properties = 2061
+polygons = 4015
+records = 4646
+rings = 4667
+vertices = 43041
+unknown_category = 0
+area = "f42bee69a16d"

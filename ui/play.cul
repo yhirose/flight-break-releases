@@ -1,0 +1,797 @@
+# One flight from its start to its debrief, as the player goes through it:
+# flying, paused, or over and told. It
+# reads the devices once a frame and runs the steps the frame owes, and
+# nothing else: what it is in is drawn by ui/flight.cul's Screen, and,
+# since it draws nothing, the tests fly it headless (a script's devices).
+#
+#   let play = Play(setup, input, view, assists: assistm.assists('blend'))
+#   play.frame(dt)    # once a frame: the steps it ran
+#   play.state        # 'flying', 'paused', 'keys', 'assign', 'wrecked',
+#                     # 'debrief' or 'replay'
+#   play.feel         # the player's feel (ui/feel.cul): the HUD's lags
+#   play.tune         # the controls feel's strip (ui/tune.cul): its shown
+#   play.ap_list      # the gamepad's autopilot list (ui/ap_list.cul): its
+#                     # shown
+#   play.outcome      # nil, or where the player leaves the flight for:
+#                     # 'title', or 'settings' (the flight's, ui/flow.cul)
+#   play.hint         # the line under the open menu: its keys or buttons
+#   play.shot         # the screenshot's key was pressed this frame, in any
+#                     # state: the screen saves the picture (ui/flight.cul)
+#   play.approach_guide  # the approach guide is switched on
+#   play.guided       # it is drawn: on, a destination, and the flight not over
+#   play.mouse_stick  # where the mouse's stick is while held, else nil
+#   play.flare        # the flare's cue shows: on, and the flight at it
+#   play.tell('notice.screenshot', file: p)   # a line told for NOTICE_S
+#   play.notice       # that line while it is told, else nil
+#   play.atis         # the destination's ATIS line while it is on, else nil
+#   play.edge_m       # how far the aircraft is inside the area's edge
+#   play.warning(play.edge_m)  # the HUD's warning, else nil: TURN BACK
+#                     # near the area's edge
+#   play.take_voice() # the instructor's recording to say now, once: a file
+#                     # of audio/data/voice/, or nil
+#
+#   flying   Esc or Start pauses, ? the key list, 6 the bot
+#            (pilots/session.cul), < and > the flight's time x1 to x8
+#            (input/controls.cul's RATES: more steps a frame, kept through
+#            a pause, x1 again from a restart); Backspace starts again,
+#            from any state but the two that teach the inputs (keys and
+#            assign: play.teaching); 7 the approach guide on and off, flying
+#            or paused; a left click takes the mouse as a stick and another
+#            lets it go (input/mouse.cul), held only while flying by hand;
+#            C the controls feel's strip (ui/tune.cul), flown on while it
+#            shows, [ and ] its value, Esc closing it rather than pausing;
+#            the pad's Select the autopilot's list (ui/ap_list.cul), flown
+#            on while it shows
+#   paused   no step runs and no time passes (the steps are counted): the
+#            flight goes on from the same step, as if never paused.
+#            Resume, start again, the assists' tier and each assist
+#            (left and right, from the next step on), the approach guide,
+#            the settings, quit to the title; Esc or Start again resumes.
+#            The first time a
+#            joystick with no file of its own is read, the pause says so
+#            and opens on the settings (ui/assign.cul's Guide)
+#   assign   the settings: the controls' assignment (ui/assign.cul),
+#            stopped as the pause is; a step back from its rows goes back to
+#            the pause, on its settings row
+#   keys     the key list (ui/keymap.cul), stopped as the
+#            pause is: left and right switch its tabs, an input held lights
+#            its mark, one pressed on another device shows that device's tab
+#            (keymap.touched), ? again or Esc flies on
+#   wrecked  the flight has ended in a crash: HUSH_S of the player's time
+#            with no step and nothing heard but the crash itself
+#           , then the debrief
+#   debrief  the flight has ended (sim/judge.cul): how, what went well, what
+#            to fix (ui/text.cul). Fly again, watch the landing, change the
+#            flight's settings, back to the title
+#   replay   the landing's figure (render/landing_plot.cul),
+#            played round (ui/replay.cul): left and right stop it and move
+#            it, its menu plays it on or goes back to the debrief, as Esc or
+#            Start does
+#
+# The instructor calls the scenes the steps bring (pilots/callouts.cul,
+# through the session), as a subtitle on the notice's line and a recording,
+# worded for the flight's seed (ui/text.cul's callout); the
+# heights only where the player has their assist on.
+#
+# The destination's ATIS is given once a flight: as
+# the aircraft first comes within ATIS_M of its landing threshold, or as the
+# flight starts if it starts that near; again after a restart. It has a line of
+# its own, so neither it nor a subtitle takes the other's.
+#
+# Starting again is the same flight from its start: the same setup, so the
+# same wind and its turbulence (pilots/session.cul), and the same sky (the
+# screen keeps its scenery). What the screen keeps of the flight (the
+# picture, the sound) it starts again when the session's `restarts` moves,
+# as the wireframe does (dev/trainer/fly.cul): no callback, whose `self`
+# would be the Play's (a call with a receiver binds it, culebra docs
+# language, "self").
+
+import windm from '../sim/wind.cul'
+import runways from '../world/runways.cul'
+import area from '../world/area.cul'
+import sessionm from '../pilots/session.cul'
+import pilotm from '../input/pilot.cul'
+import assistm from '../input/assists.cul'
+import controls from '../input/controls.cul'
+import heldm from '../input/held.cul'
+import motion from '../render/motion.cul'
+import plotm from '../render/landing_plot.cul'
+import keymapm from './keymap.cul'
+import assignm from './assign.cul'
+import feelm from './feel.cul'
+import tunem from './tune.cul'
+import ap_listm from './ap_list.cul'
+import menum from './menu.cul'
+import replaym from './replay.cul'
+import textm from './text.cul'
+
+# the assists the pause switches one by one: the ones something reads yet
+let LIVE = assistm.ROWS.filter(|r| r.live).map(|r| r.id)
+# the player's seconds a notice is told for (a line that
+# goes in a few seconds)
+let NOTICE_S = 4.0
+# the ATIS line's: how far from the destination it is given, and the
+# player's seconds it stays, longer than a notice's as it is read through
+let ATIS_M = 20000.0
+let ATIS_S = 10.0
+# the player's seconds of quiet after a crash before its debrief
+let HUSH_S = 1.0
+
+# The ATIS of `airport` in the wind set (`wind`, sim/wind.cul's fields), in
+# English whatever the language, as it is broadcast,
+# `gust_kt` the gusts over it that an ATIS reports (0: none). Under
+# runways.CALM_KT it says CALM, as the airport, keeping its calm-wind
+# runway, reports a light wind as a tower would, not to the knot; the
+# loading card and the debrief tell the wind as the player set it, calm only
+# under half a knot (ui/text.cul's wind).
+fn atis_line(airport, wind, gust_kt) {
+  let from = wind.get('wind_from', 0.0)
+  let kt = wind.get('wind_kt', 0.0)
+  let said = kt < runways.CALM_KT
+    ? 'CALM'
+    : windm.text({...wind, gust_kt: gust_kt > 0.0 ? kt + gust_kt : 0.0})
+  let (_, runway) = runways.in_use(airport, from, kt).ident.split_once(' ')
+  "{airport} ATIS  WIND {said}  RWY {runway} IN USE  VISUAL APPROACH  ALTIMETER 29.92"
+}
+
+class Play {
+  # `setup` the flight's (pilots/flight.cul), `input` the devices' actions
+  # (input/controls.cul) read from `devices` (a Scene view, or a script's);
+  # `assists` the hands' (input/assists.cul; the session holds them, the
+  # pause switches them), `bot` the bot flies from the start
+  new(
+    @setup,
+    @input,
+    @devices,
+    *,
+    assists = assistm.assists(),
+    bot = false,
+    approach_guide = false,
+    @text = textm.Text(),  # the player's language (ui/text.cul)
+    # the player's feel (ui/feel.cul), the hands' keys read from it, its
+    # changes kept where it was read from (none for the defaults, a
+    # script's)
+    @feel = feelm.Feel(),
+    # the world's buildings and landmarks (a world/solids.cul Solids: those
+    # of the player's scenery), nil for the built-in ones
+    buildings = nil,
+  ) {
+    @turn_back = @text.get('warn.turn_back')
+    @approach_guide = approach_guide
+    # the controls feel's strip, tuned while flying
+    @tune = tunem.Tune(@input, @devices, @feel, @text)
+    # the gamepad's autopilot list
+    @ap_list = ap_listm.ApList(@input, @text)
+    @session = sessionm.Session(
+      @setup,
+      pilotm.hands(@input, keys: @feel.keys),
+      bot_first: bot,
+      assists:,
+      buildings:,
+    )
+    @motion = motion.Motion()
+    @outcome = nil
+    @shot = false
+    # the line told and its seconds still to go
+    @line = nil
+    @line_left = 0.0
+    # a joystick new to the player, told in the pause
+    @guide = assignm.Guide(@input.dir)
+    @joy_notice = nil
+    @assign = nil
+    @voice = nil
+    @after_hush = nil
+    self.begin()
+  }
+
+  # From the start, flying (the session already there)
+  begin() {
+    self.to_flying()
+    # an autopilot list open is of the flight left
+    @ap_list.close()
+    @voice = nil
+    @after_hush = nil
+    @told = nil
+    @plot = nil
+    @replay = nil
+    # the ATIS line while on, its seconds to go, and whether it was given
+    @atis = nil
+    @atis_left = 0.0
+    @atis_given = false
+    @input.mouse.reset(@devices)
+    @motion.reset(@session.s)
+    @input.rate = 1
+  }
+
+  restart() {
+    @session.reset()
+    self.begin()
+  }
+
+  # One frame `dt` seconds after the last: the devices, then what the state
+  # does with them. Returns the steps run.
+  frame(dt) {
+    @input.poll(@devices, dt)
+    # the pad's autopilot list's buttons are its own while it shows, before
+    # anything below takes the flight's actions on them
+    @ap_list.claim() if @state == 'flying'
+    for w in @input.take_warnings() {
+      IO.eprintln("controls: {w}")
+    }
+    # by the player's time, whatever the state (a pause stops the flight's),
+    # a long frame (a hitch, the shot's own writing) cut as the camera's is
+    # (ui/flight.cul), so a notice is not gone before it is seen
+    @line_left -= Math.clamp(dt, 0.0, motion.MOST_S)
+    @line = nil if @line_left <= 0.0
+    @atis_left -= Math.clamp(dt, 0.0, motion.MOST_S)
+    @atis = nil if @atis_left <= 0.0
+    # whatever the state: a pause, the key list or the debrief is kept too
+    @shot = @input.take('screenshot')
+    @guide.look(@input, @devices)
+    # at once, whatever the state, but on a
+    # screen that teaches the inputs, where it is an input to find or to bind
+    if !self.teaching && @input.take('rewind') {
+      self.restart()
+      return 0
+    }
+    # where the guide shows, or the pause says so: a press elsewhere would
+    # change what is kept with nothing seen to change
+    if (@state == 'flying' || @state == 'paused') &&
+        @input.take('approach_guide') {
+      self.toggle_guide()
+    }
+    # in a menu, not in the flight: Y is the approach there
+    menum.fullscreen(@input, @devices) if @state != 'flying'
+    let n = match @state {
+      'flying' => self.on_flying(dt),
+      'paused' => self.on_paused(),
+      'keys' => self.on_keys(dt),
+      'assign' => self.on_assign(dt),
+      'wrecked' => self.on_wrecked(dt),
+      'debrief' => self.on_debrief(),
+      'replay' => self.on_replay(dt),
+    }
+    # whatever stopped the flight, the pointer is the player's again, and
+    # the controls feel's strip is gone
+    if @state != 'flying' {
+      @input.mouse.release(@devices)
+      @tune.close()
+      @ap_list.close()
+    }
+    n
+  }
+
+  # --- a frame in each state, and the ways into the states ----------------
+
+  on_flying(dt) {
+    let ss = @session
+    # Esc closes the controls feel's strip while it shows, and flies on
+    if @tune.open && @input.take('pause') {
+      @tune.close()
+    } else if @input.take('pause') {
+      self.to_paused()
+      return 0
+    }
+    if @input.take('help') {
+      self.to_keys()
+      return 0
+    }
+    ss.toggle_bot() if @input.take('coffee')
+    let by = @input.take('time_slower')
+      ? -1
+      : @input.take('time_faster') ? 1 : 0
+    @input.rate = controls.rate_by(@input.rate, by) if by != 0
+    # by the player's time, a long frame cut as a notice's is
+    let steps = @tune.frame(Math.clamp(dt, 0.0, motion.MOST_S))
+    # [ and ], the strip closed: the value of the autopilot's mode last
+    # pressed (none while it is off)
+    ss.hands.ap.adjust(steps) if steps != 0
+    # the pad's list, its buttons taken from the flight while it shows
+    @ap_list.frame(Math.clamp(dt, 0.0, motion.MOST_S), ss)
+    self.fly_mouse(dt)
+    let n = @motion.frame(dt, ss, @input.rate)
+    self.call(ss.take_callouts())
+    # the last thing the autopilot did, told (a bot flying has none: the
+    # hands it took over from fly no step)
+    let told = ss.hands.ap.take_told()
+    self.tell("notice.ap_{told}") if told != nil
+    self.give_atis() unless @atis_given
+    @atis = nil if ss.ended != nil  # none over a crash or a debrief
+    match ss.ended?.kind {
+      nil => nil,
+      'crashed' => self.to_wrecked(),
+      _ => self.to_debrief(),
+    }
+    n
+  }
+
+  # The mouse's stick, the player's while their hands fly: the
+  # bot's taking over lets it go at once
+  fly_mouse(dt) {
+    let mouse = @input.mouse
+    return mouse.reset(@devices) if @session.bot != nil
+    let was = mouse.held
+    mouse.poll(@devices, Math.clamp(dt, 0.0, motion.MOST_S))
+    self.tell('notice.mouse') if mouse.held && !was
+  }
+
+  # The quiet after a crash, by the player's time (a long frame cut as the
+  # notice's is), then its debrief
+  on_wrecked(dt) {
+    @hush_left -= Math.clamp(dt, 0.0, motion.MOST_S)
+    if @hush_left <= 0.0 {
+      self.say(@after_hush) if @after_hush != nil
+      @after_hush = nil
+      self.to_debrief()
+    }
+    0
+  }
+
+  to_wrecked() {
+    @state = 'wrecked'
+    @hush_left = HUSH_S
+  }
+
+  on_paused() {
+    # a step back (Esc, the pad's Start or B) resumes, so Esc goes in and out
+    if @input.take('menu_back') {
+      self.to_flying()
+      return 0
+    }
+    # left and right switch the row the cursor is on, OK the same as right
+    let on = @menu.rows[@menu.at].id
+    let by = menum.step(@input)
+    self.switch(on, by) if by != 0
+    match @menu.read(@input) {
+      'resume' => self.to_flying(),
+      'restart' => self.restart(),
+      'title' => @outcome = 'title',
+      'settings' => self.to_assign(),
+      nil => nil,
+      chosen => self.switch(chosen, 1),
+    }
+    0
+  }
+
+  # The key list: stopped as the pause is (no step, no sound), its key or
+  # a step back flies on from the same step
+  on_keys(dt) {
+    if @input.take('help') || @input.take('menu_back') {
+      self.to_flying()
+      return 0
+    }
+    @held.poll(@devices, dt, joy: @input.joy_index)
+    # a tab gone (the joystick unplugged) shows the first
+    let tabs = keymapm.tabs(@input)
+    @tab = tabs[0] unless tabs.contains(@tab)
+    let by = menum.step(@input)
+    @tab = menum.cycle(tabs, @tab, by) if by != 0
+    @tab = keymapm.touched(@input, @held, @tab) ?? @tab
+    0
+  }
+
+  # The settings (the controls' assignment): a step back from its rows
+  # goes back to the pause, on the settings
+  on_assign(dt) {
+    self.to_paused(at: 'settings') if @assign.frame(dt) == 'back'
+    0
+  }
+
+  # The approach guide on or off: its own, whatever the
+  # tier
+  toggle_guide() {
+    @approach_guide = !@approach_guide
+    # an open pause's row says what it is now
+    @menu.rows = self.pause_rows() if @state == 'paused'
+  }
+
+  # The assists' row `id` `by` on: the tier (from a custom mix, the first or
+  # the last), or one assist by itself; from the next step on
+  switch(id, by) {
+    return self.toggle_guide() if id == 'approach_guide'
+    let a = @session.assists
+    let next = if id == 'tier' {
+      let ts = assistm.TIERS.keys()
+      let at = ts.index_of(assistm.tier_of(a))
+      let from = at >= 0 ? at : by > 0 ? -1 : 0
+      assistm.assists(ts[Math.wrap(from + by, ts.size())])
+    } else if LIVE.contains(id) {
+      assistm.switch(a, id, by)
+    } else {
+      return
+    }
+    @session.set_assists(next)
+    # the rows say what they are now
+    @menu.rows = self.pause_rows()
+  }
+
+  on_debrief() {
+    match @menu.read(@input) {
+      'again' => self.restart(),
+      'replay' => self.to_replay(),
+      'settings' => @outcome = 'settings',
+      'title' => @outcome = 'title',
+      _ => nil,
+    }
+    0
+  }
+
+  # a step back goes back, as the menu's last row does
+  on_replay(dt) {
+    let chosen = @input.take('menu_back') ? 'back' : @menu.read(@input)
+    match chosen {
+      'play' => {
+        @replay.toggle()
+        self.replay_menu(@menu.at)
+      },
+      'back' => self.debrief_menu(1),
+      _ => {
+        # left or right may have stopped it: the row says so
+        let was = @replay.playing
+        @replay.frame(dt, @input)
+        self.replay_menu(@menu.at) if @replay.playing != was
+      },
+    }
+    0
+  }
+
+  to_flying() {
+    @state = 'flying'
+    @menu = nil
+    @tab = nil
+    @held = nil
+    @joy_notice = nil
+    @assign = nil
+  }
+
+  # The key list, on the tab of the device touched last; what is held from
+  # the next frame on lights its inputs
+  to_keys() {
+    @state = 'keys'
+    @menu = nil
+    @tab = keymapm.opens_on(@input)
+    @held = heldm.Held()
+  }
+
+  # The pause, its cursor on the row `at` (an id), else the first; on the
+  # settings with a new joystick to tell of
+  to_paused(*, at = nil) {
+    @state = 'paused'
+    @assign = nil
+    let joy = @guide.tell()
+    @joy_notice = joy == nil ? nil : @text.get('assign.new_joystick', name: joy)
+    let rows = self.pause_rows()
+    let id = joy == nil ? at : 'settings'
+    let i = id == nil ? 0 : rows.map(|r| r.id).index_of(id)
+    @menu = menum.Menu(rows, at: Math.max(i, 0))
+  }
+
+  # The settings: the controls' assignment, on the device touched last
+  to_assign() {
+    @state = 'assign'
+    @menu = nil
+    @joy_notice = nil
+    @assign = assignm.Assign(@input, @devices, @text)
+  }
+
+  # The pause's rows: resume and start again, the assists' tier and each
+  # assist something reads yet with what it is set to, the
+  # approach guide, the settings, the title
+  pause_rows() {
+    let a = @session.assists
+    [
+      {id: 'resume', label: @text.get('pause.resume')},
+      {id: 'restart', label: @text.get('pause.restart')},
+      {
+        id: 'tier',
+        label: "{@text.get('pause.assists')}{@text.pair}{@text.get("tier.{assistm.tier_of(a)}.name")}",
+      },
+      ...LIVE.map(fn (id) {
+        let v = a[id]
+        let value = match v {
+          true => @text.get('assist.on'),
+          false => @text.get('assist.off'),
+          _ => @text.get("assist.{id}_{v < 1.0 ? 'calm' : 'as_is'}"),
+        }
+        {id, label: "  {@text.get("assist.{id}")}{@text.pair}{value}"}
+      }),
+      {
+        id: 'approach_guide',
+        label: "{@text.get('pause.approach_guide')}{@text.pair}{@text.get(@approach_guide ? 'assist.on' : 'assist.off')}",
+      },
+      {id: 'settings', label: @text.get('pause.settings')},
+      {id: 'title', label: @text.get('pause.quit')},
+    ]
+  }
+
+  # The flight is over: told once, from what the Judge saw, and the figure
+  # of its landing made from where it went
+  to_debrief() {
+    let ss = @session
+    let report = ss.debrief()
+    @told = {
+      ...@text.ending(ss.ended, @setup.aircraft, @setup.wind),
+      ...@text.debrief(report, @setup.wind.get('seed', 0)),
+    }
+    @plot = plotm.plot(ss.track, report.touchdown, report.fix, @setup.arr)
+    self.debrief_menu(0)
+  }
+
+  # The debrief, its cursor on row `at`; the landing is watched only where
+  # the figure has one to show
+  debrief_menu(at) {
+    @state = 'debrief'
+    @replay = nil
+    let watch = @plot == nil
+      ? []
+      : [{id: 'replay', label: @text.get('debrief.replay')}]
+    @menu = menum.Menu(
+      [{id: 'again', label: @text.get('debrief.again')}] +
+        watch +
+        [
+          {id: 'settings', label: @text.get('debrief.settings')},
+          {id: 'title', label: @text.get('debrief.title')},
+        ],
+      at: Math.min(at, watch.size()),
+    )
+  }
+
+  # The figure, played from its start
+  to_replay() {
+    @state = 'replay'
+    @replay = replaym.Replay(@plot.duration)
+    self.replay_menu(0)
+  }
+
+  # The replay's menu, its first row what it does now: stop the replay, or
+  # play it on; the cursor on row `at`
+  replay_menu(at) {
+    @menu = menum.Menu(
+      [
+        {
+          id: 'play',
+          label: @text.get(@replay.playing ? 'replay.pause' : 'replay.play'),
+        },
+        {id: 'back', label: @text.get('replay.back')},
+      ],
+      at:,
+    )
+  }
+
+  # Call the instructor's `scenes` (pilots/callouts.cul's; the last of a
+  # frame's is said): its words on the notice's line, its recording to say.
+  # A crash's waits for its quiet to pass, said as its debrief comes.
+  call(scenes) {
+    let readout = @session.assists?.get('readout', true) ?? true
+    for scene in scenes {
+      continue if scene.starts_with('height_') && !readout
+      let c = @text.callout(scene, @setup.wind.get('seed', 0))
+      if scene == 'crash' {
+        @after_hush = c
+        continue
+      }
+      self.say(c)
+    }
+  }
+
+  # The destination's ATIS, once the aircraft is within ATIS_M of its
+  # threshold (as the HUD tells the distance); none with no destination
+  give_atis() {
+    let dest = @session.destination
+    return if dest == nil
+    let (x, y) = dest.threshold()
+    let o = @session.o
+    return if (x - o.x) ** 2 + (y - o.y) ** 2 > ATIS_M * ATIS_M
+    @atis = atis_line(dest.airport, @setup.wind, @session.gust_factor_kt)
+    @atis_left = ATIS_S
+    @atis_given = true
+  }
+
+  # The callout `c` ({text, file}): on the notice's line, and to say
+  say(c) {
+    @line = c.text
+    @line_left = NOTICE_S
+    @voice = c.file
+  }
+
+  # The recording the instructor says now (a file of audio/data/voice/), once
+  take_voice() {
+    let v = @voice
+    @voice = nil
+    v
+  }
+
+  # Tell the player the text at `key` (ui/text.cul) with its `fields`, for
+  # the next NOTICE_S of their time, over any told before
+  tell(key, **fields) {
+    @line = @text.get(key, **fields)
+    @line_left = NOTICE_S
+  }
+
+  # The aircraft is heard while flying, and the crash in the quiet after it
+  # (the screen hushes the rest: `wrecked`)
+  get sounding() {
+    @state == 'flying' || @state == 'wrecked'
+  }
+
+  get wrecked() {
+    @state == 'wrecked'
+  }
+
+  get state() {
+    @state
+  }
+
+  # A screen that teaches the inputs is up (the key list, the assignment):
+  # it reads every input to find it or to bind it, so none of them does what
+  # it does elsewhere (the rewind, the map's keys)
+  get teaching() {
+    @state == 'keys' || @state == 'assign'
+  }
+
+  # the flight has ended: its debrief, or the figure of its landing
+  get over() {
+    @state == 'debrief' || @state == 'replay'
+  }
+
+  get session() {
+    @session
+  }
+
+  # the controls feel's strip (ui/tune.cul)
+  get tune() {
+    @tune
+  }
+
+  # the gamepad's autopilot list (ui/ap_list.cul)
+  get ap_list() {
+    @ap_list
+  }
+
+  get approach_guide() {
+    @approach_guide
+  }
+
+  get guided() {
+    @approach_guide && @session.destination != nil && !self.over
+  }
+
+  get flare() {
+    @approach_guide && @session.flare_cue
+  }
+
+  # where the mouse's stick is while held, (right, toward the player)
+  get mouse_stick() {
+    @input.mouse.position
+  }
+
+  # where the picture shows the aircraft (render/motion.cul)
+  get shown() {
+    @motion.shown
+  }
+
+  # the key list's tabs, and the one shown while it is up
+  get tabs() {
+    keymapm.tabs(@input)
+  }
+
+  get tab() {
+    @tab
+  }
+
+  # What the key list shows on its tab (ui/keymap.cul), for the aircraft
+  # flown
+  get keymap() {
+    keymapm.shown(@tab, @input, @text, @session.model.ac, @held)
+  }
+
+  # the flight's seconds to the player's (input/controls.cul's RATES)
+  get rate() {
+    @input.rate
+  }
+
+  # the assignment screen (ui/assign.cul) while it is up, else nil
+  get assign() {
+    @assign
+  }
+
+  # what the pause tells first (a new joystick), nil when nothing
+  get joy_notice() {
+    @joy_notice
+  }
+
+  # the open menu (ui/menu.cul), nil while flying
+  get menu() {
+    @menu
+  }
+
+  # What the row the cursor is on is, told under the menu: on the pause's
+  # assists' row, its tier's line; nil on any other.
+  get note() {
+    return nil unless @state == 'paused' && @menu.rows[@menu.at].id == 'tier'
+    self.tier_line(assistm.tier_of(@session.assists))
+  }
+
+  # every line `note` may be in the open menu, for the panel to keep room for
+  get notes() {
+    (assistm.TIERS.keys() + ['custom']).map(|t| self.tier_line(t))
+  }
+
+  tier_line(tier) {
+    @text.get("tier.{tier}.line")
+  }
+
+  # The line under the open menu: how to move in it and choose, with the
+  # inputs of the device touched last
+  get hint() {
+    # the pause's rows switch with left and right too, the replay's left
+    # and right move it
+    let path = match @state {
+      'paused' => 'menu.step',
+      'keys' => self.keys_hint(),
+      'assign' => @assign.hint_path,
+      'replay' => 'menu.replay',
+      _ => 'menu.hint',
+    }
+    menum.hint(@input, @text, path)
+  }
+
+  # The key list's line: its key (on the device touched last, which may
+  # have none: then the pause's alone) or the pause's flies on, and with
+  # more than one tab left and right switch them
+  keys_hint() {
+    let help = !@input.inputs(@input.last, 'help').empty()
+    let tabs = keymapm.tabs(@input).size() > 1
+    "menu.keys{tabs ? '_tabs' : ''}{help ? '' : '_back'}"
+  }
+
+  # the landing's figure once the flight has ended (render/landing_plot.cul),
+  # nil when it has none to show; and the time it shows, while watched
+  get plot() {
+    @plot
+  }
+
+  get replay() {
+    @replay
+  }
+
+  # the debrief's lines once the flight has ended: {head, flight, good:
+  # [line], fix: [{text, try}]}
+  get told() {
+    @told
+  }
+
+  get outcome() {
+    @outcome
+  }
+
+  get shot() {
+    @shot
+  }
+
+  get notice() {
+    @line
+  }
+
+  get atis() {
+    @atis
+  }
+
+  # How far the aircraft is inside the area's edge (world/area.cul's edge_m:
+  # EDGE_BAND and more deep inside), which the haze thickens by (the
+  # screen's) and the warning is told by
+  get edge_m() {
+    let o = @session.o
+    area.edge_m(o.x, o.y)
+  }
+
+  # The HUD's warning (ui/i18n's `warn`), nil when there is none: to turn
+  # back, while the flight is on within the band in from the area's edge,
+  # `edge_m` metres in, as the haze thickens
+  # over it. Past the edge the flight is over (sim/judge.cul's left_area).
+  warning(edge_m) {
+    @session.ended == nil && edge_m < area.EDGE_BAND ? @turn_back : nil
+  }
+}
+
+export {Play, NOTICE_S, ATIS_S, ATIS_M, HUSH_S}

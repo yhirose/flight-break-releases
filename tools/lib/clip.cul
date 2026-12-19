@@ -1,0 +1,292 @@
+# Geometry the layer conversions share, on flat [x, y, x, y, ...] arrays:
+# Douglas-Peucker simplification, and cutting polylines and rings to the
+# tiles of world/area.cul. Cutting is what lets every tile hold everything
+# that is drawn in it, so a lookup never reads another tile.
+
+import geo from '../../world/geo.cul'
+import area from '../../world/area.cul'
+import poly from '../../world/polygon.cul'
+
+# The polyline `pts` without the vertices that lie within `tol` metres of the
+# line between their kept neighbours. The ends stay, and so does every vertex
+# `pinned` (a Bool per vertex) marks: two polylines that share a run of
+# pinned vertices keep the same edges along it, so they meet with no gap.
+fn simplify(pts, tol, *, pinned = nil) {
+  let n = pts.size() / 2
+  return pts if n <= 2
+  let keep = range(n).map(|i| pinned?[i] == true).collect()
+  keep[0] = true
+  keep[n - 1] = true
+  # each run between two kept vertices is simplified on its own
+  mut stack = range(n)
+    .filter(|i| keep[i])
+    .windows(2)
+    .map(|w| (w[0], w[1]))
+    .collect()
+  while !stack.empty() {
+    let (a, b) = stack.pop()
+    mut (far, at) = (0.0, -1)
+    for i in a + 1..b {
+      let d = poly.seg_dist(
+        pts[2 * i],
+        pts[2 * i + 1],
+        pts[2 * a],
+        pts[2 * a + 1],
+        pts[2 * b],
+        pts[2 * b + 1],
+      )
+      if d > far {
+        far = d
+        at = i
+      }
+    }
+    if at >= 0 && far > tol {
+      keep[at] = true
+      stack.push((a, at))
+      stack.push((at, b))
+    }
+  }
+  range(n)
+    .filter(|i| keep[i])
+    .flat_map(|i| [pts[2 * i], pts[2 * i + 1]])
+    .collect()
+}
+
+# A closed ring simplified the same way (the closing edge is not repeated in
+# the array); fewer than 3 vertices left means the ring is gone: [].
+fn simplify_ring(pts, tol, *, pinned = nil) {
+  let n = pts.size() / 2
+  return [] if n < 3
+  let open = simplify(
+    pts + [pts[0], pts[1]],
+    tol,
+    pinned: pinned == nil ? nil : pinned + [pinned[0]],
+  )
+  let out = open.slice(0, open.size() - 2)
+  out.size() >= 6 ? out : []
+}
+
+# Cut the ring to every tile of the area it touches: [(tile, ring), ...], the
+# ring in plane coordinates, the cut ring dropped when it has less than 3
+# vertices. Columns first and rows within them, so a coastline of 100k
+# vertices is not walked once per tile.
+fn ring_tiles(pts) {
+  let (lo_x, hi_x, lo_y, hi_y) = extent(pts)
+  let (i0, i1) = tile_range(lo_x, hi_x, area.X0, area.NX)
+  let (j0, j1) = tile_range(lo_y, hi_y, area.Y0, area.NY)
+  # a ring inside one tile is that tile's, uncut
+  if i0 == i1 && j0 == j1 && within(lo_x, hi_x, lo_y, hi_y, j0 * area.NX + i0) {
+    let k = area.tile_at(i0, j0)
+    return k == nil ? [] : [(k, pts)]
+  }
+  mut out = []
+  for i in i0..=i1 {
+    let x0 = area.X0 + to_float(i) * area.TILE
+    let col = poly.clip_slab(pts, 0, x0, x0 + area.TILE)
+    continue if col.size() < 6
+    for j in j0..=j1 {
+      let k = area.tile_at(i, j)
+      continue if k == nil
+      let (_, y0) = area.tile_origin(k)
+      let cell = poly.clip_slab(col, 1, y0, y0 + area.TILE)
+      out.push((k, cell)) if cell.size() >= 6
+    }
+  }
+  out
+}
+
+# Whether the box lies inside the grid's cell `k` (a box that sticks out of
+# the grid is clamped into its edge cell by tile_range or tiles_over, so it must be
+# checked).
+fn within(lo_x, hi_x, lo_y, hi_y, k) {
+  let (x0, y0) = area.tile_origin(k)
+  lo_x >= x0 && hi_x <= x0 + area.TILE && lo_y >= y0 && hi_y <= y0 + area.TILE
+}
+
+# Cell indices (first, last) along one axis of the grid for the extent
+# lo..hi, clamped to the grid; an empty range (first > last) when it is
+# outside.
+fn tile_range(lo, hi, origin, count) {
+  let a = Math.max(0, to_long(Math.floor((lo - origin) / area.TILE)))
+  let b = Math.min(count - 1, to_long(Math.floor((hi - origin) / area.TILE)))
+  (a, b)
+}
+
+# The part of one segment inside the rectangle, Liang-Barsky: nil when it
+# is entirely outside, else (t0, t1) along the segment.
+fn clip_segment(x0, y0, x1, y1, xmin, ymin, xmax, ymax) {
+  mut (t0, t1) = (0.0, 1.0)
+  let (dx, dy) = (x1 - x0, y1 - y0)
+  for (
+    p,
+    q,
+  ) in [(-dx, x0 - xmin), (dx, xmax - x0), (-dy, y0 - ymin), (dy, ymax - y0)] {
+    if p == 0.0 {
+      return nil if q < 0.0
+    } else {
+      let r = q / p
+      if p < 0.0 {
+        return nil if r > t1
+        t0 = Math.max(t0, r)
+      } else {
+        return nil if r < t0
+        t1 = Math.min(t1, r)
+      }
+    }
+  }
+  (t0, t1)
+}
+
+# The polyline cut to the rectangle: an array of (polyline, start), a line
+# that leaves and comes back in pieces, `start` how far along the whole line
+# (metres) the piece begins.
+fn clip_polyline(pts, xmin, ymin, xmax, ymax) {
+  mut out = []
+  mut cur = []
+  mut start = 0.0
+  mut run = 0.0  # along the line to the segment's start
+  let n = pts.size() / 2
+  for i in 0..n - 1 {
+    let (
+      x0,
+      y0,
+      x1,
+      y1,
+    ) = (pts[2 * i], pts[2 * i + 1], pts[2 * i + 2], pts[2 * i + 3])
+    let len = Math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2)
+    let c = clip_segment(x0, y0, x1, y1, xmin, ymin, xmax, ymax)
+    # a segment that only touches the rectangle at a point is outside it
+    if c == nil || c[1] <= c[0] {
+      if cur.size() >= 4 {
+        out.push((cur, start))
+      }
+      cur = []
+      run += len
+      continue
+    }
+    let (t0, t1) = c
+    if t0 > 0.0 && cur.size() >= 4 {
+      out.push((cur, start))
+      cur = []
+    }
+    if cur.empty() {
+      cur.push(x0 + t0 * (x1 - x0))
+      cur.push(y0 + t0 * (y1 - y0))
+      start = run + t0 * len
+    }
+    cur.push(x0 + t1 * (x1 - x0))
+    cur.push(y0 + t1 * (y1 - y0))
+    if t1 < 1.0 {
+      out.push((cur, start)) if cur.size() >= 4
+      cur = []
+    }
+    run += len
+  }
+  out.push((cur, start)) if cur.size() >= 4
+  out
+}
+
+# Cut the polyline to every tile of the area it touches (each tile grown by `margin`
+# metres, so a wide line does not end short at a tile's edge):
+# [(tile, polyline, start), ...] in plane coordinates, `start` how far along
+# the whole line (metres) the piece begins.
+fn polyline_tiles(pts, margin) {
+  let (lo_x, hi_x, lo_y, hi_y) = extent(pts)
+  let (
+    x0,
+    x1,
+    y0,
+    y1,
+  ) = (lo_x - margin, hi_x + margin, lo_y - margin, hi_y + margin)
+  let tiles = area.tiles_over(x0, x1, y0, y1)
+  # a line inside one tile, margin and all, is that tile's, uncut
+  if tiles.size() == 1 && within(x0, x1, y0, y1, tiles[0]) {
+    return [(tiles[0], pts, 0.0)]
+  }
+  mut out = []
+  for k in tiles {
+    let (ox, oy) = area.tile_origin(k)
+    for (
+      piece,
+      start,
+    ) in clip_polyline(pts, ox - margin, oy - margin, ox + area.TILE + margin, oy + area.TILE + margin) {
+      out.push((k, piece, start))
+    }
+  }
+  out
+}
+
+# Metres as whole decimetres, the unit every asset stores lengths in
+# (world/data.cul's DM reads them back).
+fn dm(metres) {
+  to_long(Math.round(metres * 10.0))
+}
+
+# A flat array of plane coordinates as i16 decimetres from the tile's
+# south-west corner.
+fn rel_dm(k, pts) {
+  let (ox, oy) = area.tile_origin(k)
+  range(pts.size() / 2)
+    .flat_map(|i| [dm(pts[2 * i] - ox), dm(pts[2 * i + 1] - oy)])
+    .collect()
+}
+
+# (min x, max x, min y, max y) of the vertices.
+fn extent(pts) {
+  mut (lo_x, hi_x, lo_y, hi_y) = (1.0e12, -1.0e12, 1.0e12, -1.0e12)
+  for i in 0..pts.size() / 2 {
+    lo_x = Math.min(lo_x, pts[2 * i])
+    hi_x = Math.max(hi_x, pts[2 * i])
+    lo_y = Math.min(lo_y, pts[2 * i + 1])
+    hi_y = Math.max(hi_y, pts[2 * i + 1])
+  }
+  (lo_x, hi_x, lo_y, hi_y)
+}
+
+# Whether boxes `a` and `b`, each (lo_x, hi_x, lo_y, hi_y), come within `gap`
+# of each other.
+fn boxes_near((ax0, ax1, ay0, ay1), (bx0, bx1, by0, by1), gap) {
+  ax1 >= bx0 - gap && ax0 <= bx1 + gap && ay1 >= by0 - gap && ay0 <= by1 + gap
+}
+
+# The average of the vertices.
+fn centroid(pts) {
+  let n = pts.size() / 2
+  mut (sx, sy) = (0.0, 0.0)
+  for i in 0..n {
+    sx += pts[2 * i]
+    sy += pts[2 * i + 1]
+  }
+  (sx / to_float(n), sy / to_float(n))
+}
+
+# Twice the signed area of a ring: positive counter-clockwise.
+fn area2(pts) {
+  mut s = 0.0
+  let n = pts.size() / 2
+  for i in 0..n {
+    let j = (i + 1) % n
+    s += pts[2 * i] * pts[2 * j + 1] - pts[2 * j] * pts[2 * i + 1]
+  }
+  s
+}
+
+# Flat [lon, lat, ...] (a shapefile part) to flat plane [x, y, ...].
+fn project(lonlat) {
+  range(lonlat.size() / 2).flat_map(fn (i) {
+    let (x, y) = geo.to_xy(lonlat[2 * i + 1], lonlat[2 * i])
+    [x, y]
+  }).collect()
+}
+
+# GeoJSON [[lon, lat], ...] to flat plane [x, y, ...].
+fn project_pairs(pairs) {
+  project(pairs.flat_map(|p| [p[0], p[1]]))
+}
+
+# A GeoJSON ring (closing point repeated) as an open flat ring.
+fn open_ring(pairs) {
+  project_pairs(pairs.slice(0, pairs.size() - (pairs[0] == pairs[-1] ? 1 : 0)))
+}
+
+export {simplify, simplify_ring, ring_tiles, clip_segment, clip_polyline, polyline_tiles, dm, rel_dm, extent, boxes_near, centroid, area2, project, project_pairs, open_ring}

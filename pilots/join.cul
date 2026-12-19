@@ -1,0 +1,164 @@
+# How a final is joined: the one rule the scripted bot (taken over in the
+# air, start_air) and the autopilot's NAV share.
+#
+#   of_end(end)         the final down the runway end `end`'s centre line
+#   of(end, ils)        the same, or with an ILS (world/ils.cul) down its
+#                       localizer's course
+#   f.entry()           where the final begins: FINAL_OUT_M short of the
+#                       runway's physical end, on the final's course
+#   f.aim()             the aim point, on the final's course
+#   f.on(o)             whether `o` is on the final already
+#   f.legs(o, radius, clear:)
+#                       the points to fly to before the final, for an
+#                       aircraft turning at `radius` (m), keeping `clear` m
+#                       (0 unless given) more clear of it
+#   f.route(o, radius, clear:)
+#                       the points a route into the final joins: from `o`
+#                       by the legs and down the final to its aim point, or
+#                       on the final already, from its entry
+#   lead(inbound, out, radius)
+#                       how far short of a leg's end the turn onto the next
+#                       begins
+#   turn_due(dist, inbound, out, radius)
+#                       whether to turn onto the next leg now
+#
+# The final's course is a line: a runway end's centre line, or an offset
+# localizer's course from its antenna (both give frame, point and course,
+# the same way). On the final already is within ON_FINAL_CROSS_M of the
+# course, headed within ON_FINAL_DEG of it, from OUTER_SHORT_M further out
+# than the entry to the aim point: it joins the course there. Not on it,
+# and not that far out (between there and the runway, beside it or past
+# it), it first rounds a point further out than the entry on the side it is
+# on, so it turns onto the course from outside, not head on (as the
+# controllers' vectors take an aircraft out); further out, it flies to the
+# entry. Neither looks at the height: the bot adds its own (it rounds again
+# when too high to come down the path), as a real NAV mode is lateral only.
+# The bot flies the final itself; NAV gives it to a localizer that captures
+# it from a way off, so the point is as much further aside: the turn there
+# brings it in no nearer than that way off, where the localizer's law can
+# still turn it onto the course (from nearer, square on, no turn could).
+# The point is never further aside than out, so the turn onto the final
+# from it is never more than 45 deg.
+
+import geo from '../world/geo.cul'
+import units from '../sim/units.cul'
+import runways from '../world/runways.cul'
+
+let D2R = units.D2R
+
+# On the final: this far either side of its course, headed within this
+# many degrees of it, from OUTER_SHORT_M further out than the entry
+let ON_FINAL_CROSS_M = 1000.0
+let ON_FINAL_DEG = 45.0
+# Not this far further out than the entry, it rounds a point this far
+# further out and this far aside first, or as many of its turns' radii
+# where that is more (and aside, as much further as it is to stay clear of
+# the final; out, never less than aside)
+let OUTER_SHORT_M = 2000.0
+let OUTER_OUT_M = 6000.0
+let OUTER_ASIDE_M = 3000.0
+let OUTER_OUT_TURNS = 4.0
+let OUTER_ASIDE_TURNS = 2.0
+# The most a turn onto the next leg is led by (a turn nearly back on
+# itself, tan of half of it, would lead it from anywhere), and the
+# distance added to the lead
+let TURN_LEAD_MAX_DEG = 150.0
+let TURN_LEAD_SPARE_M = 100.0
+
+# The final down `line` (frame, point, course: a RunwayEnd or an Ils),
+# beginning at `entry_along` along it and ending at its aim point
+# `aim_along`. `near_along` is where on the final begins, OUTER_SHORT_M
+# further out than the entry.
+class Final {
+  new(@line, @entry_along, @aim_along) {
+    @near_along = @entry_along - OUTER_SHORT_M
+  }
+
+  get course() {
+    @line.course
+  }
+
+  entry() {
+    @line.point(@entry_along, 0.0)
+  }
+
+  aim() {
+    @line.point(@aim_along, 0.0)
+  }
+
+  on(o) {
+    let (along, cross) = @line.frame(o.x, o.y)
+    along > @near_along &&
+      along < @aim_along &&
+      Math.abs(cross) < ON_FINAL_CROSS_M &&
+      Math.abs(geo.diff_deg(o.heading, @line.course)) < ON_FINAL_DEG
+  }
+
+  # The entry as its line's frame reads it back (the bot's height for it)
+  entry_along_read() {
+    let (x, y) = self.entry()
+    let (along, _) = @line.frame(x, y)
+    along
+  }
+
+  # Before the final: the entry, rounding a point further out first when
+  # not as far out as the final begins. The point is as far out and aside
+  # as the turns at `radius` ask (a jet's are wide), aside `clear` further,
+  # and out at least as far as aside. (Reckoned from the
+  # entry as its frame reads it back, not from near_along, as the bot
+  # always reckoned it: the same to a millionth of a millimetre, and the
+  # bot's flights the same to the last digit.)
+  legs(o, radius, *, clear = 0.0) {
+    let entry = self.entry()
+    let (along, cross) = @line.frame(o.x, o.y)
+    let along_i = self.entry_along_read()
+    return [entry] unless along > along_i - OUTER_SHORT_M
+    let aside = Math.max(OUTER_ASIDE_M, OUTER_ASIDE_TURNS * radius + clear)
+    let out = Math.max(OUTER_OUT_M, OUTER_OUT_TURNS * radius, aside)
+    [@line.point(along_i - out, (cross >= 0.0 ? 1.0 : -1.0) * aside), entry]
+  }
+
+  route(o, radius, *, clear = 0.0) {
+    self.on(o)
+      ? [self.entry(), self.aim()]
+      : [(o.x, o.y), ...self.legs(o, radius, clear:), self.aim()]
+  }
+}
+
+# The final down the runway end `end`'s centre line
+fn of_end(end) {
+  Final(end, -runways.FINAL_OUT_M, end.aim_m)
+}
+
+# The final to the runway end `end` down its ILS `ils`'s localizer course,
+# its entry and aim the centre line's carried across onto it; nil `ils`,
+# of_end's
+fn of(end, ils) {
+  return of_end(end) if ils == nil
+  let at = |d| {
+    let (x, y) = end.along(d)
+    let (along, _) = ils.frame(x, y)
+    along
+  }
+  Final(ils, at(-runways.FINAL_OUT_M), at(end.aim_m))
+}
+
+# The lead (m) of a turn of `radius` (m) from `inbound` onto `out` (deg):
+# the radius times the tangent of half the angle between them (at most
+# TURN_LEAD_MAX_DEG), and TURN_LEAD_SPARE_M
+fn lead(inbound, out, radius) {
+  let turn = Math.min(TURN_LEAD_MAX_DEG, Math.abs(geo.diff_deg(out, inbound)))
+  radius * Math.tan(turn * D2R / 2.0) + TURN_LEAD_SPARE_M
+}
+
+# Whether a leg `dist` m from its end, come in along `inbound` (deg), is to
+# turn onto the next, `out` (deg), now: within its lead. Each pilot gives
+# the distance and the way in as it flies the leg: the bot, which steers
+# for the leg's end itself, the straight distance to it and the bearing;
+# NAV, which flies the leg's line, the distance along it and its course
+# (so a leg's end passed wide is passed all the same).
+fn turn_due(dist, inbound, out, radius) {
+  dist < lead(inbound, out, radius)
+}
+
+export {ON_FINAL_CROSS_M, ON_FINAL_DEG, OUTER_SHORT_M, OUTER_OUT_M, OUTER_ASIDE_M, OUTER_OUT_TURNS, OUTER_ASIDE_TURNS, Final, of_end, of, lead, turn_due}

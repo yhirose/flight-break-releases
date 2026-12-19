@@ -1,0 +1,47 @@
+# The ny package as the game reads it (world/data_dir.cul), for the scripts
+# that make and put it beside an executable:
+#
+#   culebra --vm dev/lib/ny.cul write DIR VERSION   DIR/package.toml, the
+#                                                   package's mark: the id and
+#                                                   format the game reads, the
+#                                                   version VERSION
+#   culebra --vm dev/lib/ny.cul check DIR           whether DIR is the package
+#                                                   laid out as the game reads
+#                                                   it: its version printed,
+#                                                   or exit 1 with why
+
+import data_dir from '../../world/data_dir.cul'
+
+let args = Sys.argv
+if args.size() == 3 && args[0] == 'write' {
+  let toml = FS.join(args[1], 'package.toml')
+  # (written whole, then put in its place: never a mark half written)
+  FS.write(
+    "{toml}.new",
+    TOML.stringify({
+      id: data_dir.ID,
+      title: 'New York',
+      author: 'Flight Break in NY',
+      version: args[2],
+      format: data_dir.FORMAT,
+      location: data_dir.LOCATION,
+      license: 'see NOTICE.md',
+    }),
+  )
+  FS.rename("{toml}.new", toml)
+} else if args.size() == 2 && args[0] == 'check' {
+  try {
+    data_dir.check(args[1])
+    let version = TOML
+      .parse(FS.read(FS.join(args[1], 'package.toml')))
+      .get('version', nil)
+    throw "{args[1]}/package.toml has no version" unless version is String
+    println(version)
+  } catch e {
+    IO.eprintln(e)
+    Sys.exit(1)
+  }
+} else {
+  IO.eprintln('usage: culebra --vm dev/lib/ny.cul write DIR VERSION | check DIR')
+  Sys.exit(2)
+}

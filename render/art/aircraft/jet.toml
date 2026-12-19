@@ -1,0 +1,163 @@
+# The single-engine light jet seen from outside:
+# a low wing, the engine on the fuselage's back, a V-tail, a retractable
+# gear. Body axes about the centre of gravity (x forward, y right, z down,
+# metres), the form in README.md; the sizes follow sim/aircraft/jet.toml
+# (the span, the wing low under the CG, the contact points).
+aircraft = "jet"
+
+[colours]
+body = 27       # white
+stripe = 8      # steel blue
+glass = 0       # tinted glass
+dark = 1
+tyre = 1
+metal = 5
+
+# the fuselage, nose to tail: the nose, the windshield, the cabin and its
+# windows, the tail cone
+[[body]]
+colour = "body"
+stations = [
+  [3.95, 0.05, 0.05, 0.15],
+  [3.60, 0.35, -0.20, 0.45],
+  [3.00, 0.55, -0.45, 0.65],
+  [2.30, 0.70, -0.95, 0.72],
+  [1.50, 0.78, -1.15, 0.75],
+  [-0.50, 0.78, -1.15, 0.72],
+  [-1.60, 0.68, -1.00, 0.62],
+  [-3.20, 0.42, -0.75, 0.42],
+  [-5.00, 0.20, -0.50, 0.12],
+  [-5.70, 0.08, -0.40, -0.15],
+]
+paint = [
+  { bands = [4, 5, 6, 7, 8], edges = [3, 7], colour = "stripe" },
+  { bands = [2], edges = [0, 1, 9], colour = "glass" },
+  { bands = [3, 4], edges = [1, 9], colour = "glass" },
+]
+
+# the engine on the back, its intake ahead
+[[body]]
+colour = "body"
+stations = [
+  [-1.00, 0.30, -1.55, -0.95],
+  [-1.40, 0.38, -1.65, -0.95],
+  [-3.00, 0.36, -1.60, -0.85],
+  [-3.90, 0.22, -1.45, -1.00],
+]
+paint = [{ bands = [0], colour = "dark" }, { bands = [1, 2], edges = [3, 7], colour = "stripe" }]
+
+# the wing: the root, the panel ahead of the flap, the flap, the outer panel
+[[surface]]
+colour = "body"
+mirror = true
+stations = [
+  [0.900, -1.10, 0.0, 0.500, 0.28],
+  [0.781, -1.10, 0.7, 0.465, 0.27],
+]
+
+[[surface]]
+colour = "body"
+mirror = true
+stations = [
+  [0.781, -0.630, 0.7, 0.465, 0.27],
+  [0.256, -0.761, 3.8, 0.310, 0.20],
+]
+
+[[surface]]
+colour = "body"
+mirror = true
+moves = "flap"
+pivot = [-0.630, 0.7, 0.465]
+axis = [-0.042, 0.998, -0.050]
+stations = [
+  [-0.630, -1.10, 0.7, 0.465, 0.06],
+  [-0.761, -1.10, 3.8, 0.310, 0.05],
+]
+
+[[surface]]
+colour = "body"
+mirror = true
+stations = [
+  [0.256, -1.10, 3.8, 0.310, 0.20],
+  [-0.100, -1.10, 5.9, 0.205, 0.12],
+]
+paint = [{ bands = [0], edges = [0], colour = "stripe" }]
+
+# the V-tail
+[[surface]]
+colour = "body"
+mirror = true
+stations = [
+  [-4.30, -5.50, 0.15, -0.45, 0.12],
+  [-5.25, -5.95, 1.80, -1.75, 0.08],
+]
+
+# the gear: each main folds in under the wing, the nose forward
+[[beam]]
+colour = "metal"
+mirror = true
+moves = "gear"
+pivot = [-0.40, 1.45, 0.50]
+axis = [1.0, 0.0, 0.0]
+up = 90.0
+from = [-0.40, 1.45, 0.50]
+to = [-0.40, 1.50, 0.95]
+width = 0.08
+
+[[wheel]]
+colour = "tyre"
+mirror = true
+moves = "gear"
+pivot = [-0.40, 1.45, 0.50]
+axis = [1.0, 0.0, 0.0]
+up = 90.0
+at = [-0.40, 1.50, 1.028]
+radius = 0.24
+width = 0.16
+
+[[beam]]
+colour = "metal"
+moves = "gear"
+pivot = [2.80, 0.0, 0.55]
+axis = [0.0, 1.0, 0.0]
+up = 90.0
+from = [2.80, 0.0, 0.55]
+to = [2.80, 0.0, 1.00]
+width = 0.07
+
+[[wheel]]
+colour = "tyre"
+moves = "gear"
+pivot = [2.80, 0.0, 0.55]
+axis = [0.0, 1.0, 0.0]
+up = 90.0
+at = [2.80, 0.0, 1.074]
+radius = 0.19
+width = 0.12
+
+# its own lights (README.md, [[light]]): the position lights and strobes a
+# little out of the wingtips (the outer panel's tip), the white light at the
+# tail cone's end, the beacon under the belly (the engine on its back would
+# hide one on top from behind), the landing light in the left wing's leading
+# edge
+[[light]]
+kind = "nav"
+mirror = true
+at = [-0.15, 5.95, 0.205]
+
+[[light]]
+kind = "strobe"
+mirror = true
+at = [-0.40, 5.95, 0.205]
+
+[[light]]
+kind = "tail"
+at = [-5.75, 0.0, -0.28]
+
+[[light]]
+kind = "beacon"
+at = [-1.00, 0.0, 0.73]
+
+[[light]]
+kind = "landing"
+at = [0.75, -1.2, 0.44]

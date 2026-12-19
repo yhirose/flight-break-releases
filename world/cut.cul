@@ -1,0 +1,1043 @@
+# The terrain's cells cut along lines. The terrain meshes are a grid of
+# square cells, two triangles each (tools/mesh.cul); a cell a line crosses is
+# cut along it instead, into faces each of which has a rule for its height: a
+# lake's shore (world/shore.cul), so the lake's side is flat at its surface
+# and the land's side climbs from the shore to the grid's nodes, and a steep
+# road's bench and banks (world/benches.cul), so the road lies level across.
+# `cut_tile` makes a tile's cells for the mesh tool, every line in one cut
+# (it alone says which cells are cut); `CutCells` looks the finest of them up
+# from cut_cells.bin for world/terrain.cul, so the ground the wheels touch
+# there is the ground that is drawn.
+#
+# Cutting works in the units the lines' vertices are whole numbers of (the
+# decimetres of the water polygons and of the benches, from the tile's
+# south-west corner), so a vertex on a grid line is exactly on it and a point
+# two cells share is the same pair of numbers in both.
+
+import area from './area.cul'
+import data from './data.cul'
+import poly from './polygon.cul'
+
+# How near, in the cutting units, a point counts as on a line or another
+# point: far under the decimetre the vertices are on, far over a rounding.
+let EPS = 1.0e-6
+
+# --- a cell cut along lines ---------------------------------------------------
+
+# The points of one cut, each once: a point made once and handed round is
+# found again by its coordinates (written out in full: a Float prints as the
+# shortest text that reads back as itself).
+class Points {
+  new() {
+    @xy = []
+    @z = []
+    @at = {}
+  }
+
+  # the point's index; its height `z` is kept from the first that gives one
+  add(x, y, z = nil) {
+    let key = "{x},{y}"
+    let i = @at.get(key, nil)
+    if i != nil {
+      @z[i] ??= z
+      return i
+    }
+    let n = @xy.size() / 2
+    @xy.push(x)
+    @xy.push(y)
+    @z.push(z)
+    @at[key] = n
+    n
+  }
+
+  # The index of a point worked out (where two lines cross): one there is
+  # within EPS of it, or a new one. Where three lines cross at about one
+  # point, each pair's crossing comes out a rounding apart from the others'.
+  near(x, y, z = nil) {
+    for i in 0..self.size() {
+      if Math.abs(@xy[2 * i] - x) <= EPS &&
+          Math.abs(@xy[2 * i + 1] - y) <= EPS {
+        @z[i] ??= z
+        return i
+      }
+    }
+    self.add(x, y, z)
+  }
+
+  size() {
+    @xy.size() / 2
+  }
+}
+
+# Twice the signed area of the cycle `ids` of points `xy`.
+fn area2(xy, ids) {
+  let n = ids.size()
+  mut s = 0.0
+  for k in 0..n {
+    let (a, b) = (ids[k], ids[(k + 1) % n])
+    s += xy[2 * a] * xy[2 * b + 1] - xy[2 * b] * xy[2 * a + 1]
+  }
+  s
+}
+
+# Whether (x, y) is inside the cycle `ids` (even-odd).
+fn inside_cycle(xy, ids, x, y) {
+  data.inside([ids.flat_map(|i| [xy[2 * i], xy[2 * i + 1]])], x, y)
+}
+
+# The sign of the turn a -> b -> c: positive counter-clockwise.
+fn turn(ax, ay, bx, by, cx, cy) {
+  (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+# Where a -> b crosses c -> d, both strictly inside their ends: (the
+# parameter along a -> b, the parameter along c -> d), or nil.
+fn crossing(ax, ay, bx, by, cx, cy, dx, dy) {
+  let d1 = turn(ax, ay, bx, by, cx, cy)
+  let d2 = turn(ax, ay, bx, by, dx, dy)
+  let d3 = turn(cx, cy, dx, dy, ax, ay)
+  let d4 = turn(cx, cy, dx, dy, bx, by)
+  return nil if !(d1 > 0.0 && d2 < 0.0 || d1 < 0.0 && d2 > 0.0)
+  return nil if !(d3 > 0.0 && d4 < 0.0 || d3 < 0.0 && d4 > 0.0)
+  (d3 / (d3 - d4), d1 / (d1 - d2))
+}
+
+# The parameter of (px, py) along a -> b when it lies on the segment strictly
+# between its ends, or nil.
+fn on_segment(ax, ay, bx, by, px, py) {
+  let (dx, dy) = (bx - ax, by - ay)
+  let len2 = dx * dx + dy * dy
+  return nil if len2 == 0.0
+  let t = ((px - ax) * dx + (py - ay) * dy) / len2
+  return nil if t <= 0.0 || t >= 1.0
+  let (ex, ey) = (ax + t * dx - px, ay + t * dy - py)
+  ex * ex + ey * ey <= EPS * EPS ? t : nil
+}
+
+# The cycles of the planar graph of `edges` (pairs of point indices, each
+# once, no two crossing) on points `xy`: each with the face on its left, so a
+# bounded face's cycle runs counter-clockwise and the outside of a connected
+# piece clockwise.
+fn cycles(xy, edges) {
+  let around = {}
+  for (a, b) in edges {
+    around.get_or_put(a, []).push(b)
+    around.get_or_put(b, []).push(a)
+  }
+  # a point a shore ends at with nothing beyond it (a spike) is no face's
+  while true {
+    let ends = around.keys().filter(|v| around[v].size() == 1)
+    break if ends.empty()
+    for v in ends {
+      continue if around[v].size() != 1
+      let w = around[v][0]
+      around[w] = around[w].filter(|u| u != v)
+      around[v] = []
+    }
+  }
+  for v, ns in around {
+    let angle = |u| Math.atan2(
+      xy[2 * u + 1] - xy[2 * v + 1],
+      xy[2 * u] - xy[2 * v],
+    )
+    around[v] = ns.sorted_by(angle)
+  }
+  let seen = Set()
+  let out = []
+  for a, ns in around {
+    for b in ns {
+      continue if seen.contains(a * 1_000_000 + b)
+      let cycle = []
+      mut (p, q) = (a, b)
+      while !seen.contains(p * 1_000_000 + q) {
+        seen.add(p * 1_000_000 + q)
+        cycle.push(p)
+        # the edge out of q next clockwise from q -> p
+        let ring = around[q]
+        let at = ring.index_of(p)
+        let r = ring[(at + ring.size() - 1) % ring.size()]
+        (p, q) = (q, r)
+      }
+      out.push(cycle)
+    }
+  }
+  out
+}
+
+# Whether the segment from point h to point m crosses or touches any edge of
+# the cycles `rings` other than at h and m.
+fn blocked(xy, h, m, rings) {
+  let (hx, hy, mx, my) = (xy[2 * h], xy[2 * h + 1], xy[2 * m], xy[2 * m + 1])
+  for ring in rings {
+    let n = ring.size()
+    for k in 0..n {
+      let (a, b) = (ring[k], ring[(k + 1) % n])
+      let (
+        ax,
+        ay,
+        bx,
+        by,
+      ) = (xy[2 * a], xy[2 * a + 1], xy[2 * b], xy[2 * b + 1])
+      if a != h &&
+          a != m &&
+          b != h &&
+          b != m &&
+          crossing(hx, hy, mx, my, ax, ay, bx, by) != nil {
+        return true
+      }
+      if a != h && a != m && on_segment(hx, hy, mx, my, ax, ay) != nil {
+        return true
+      }
+    }
+  }
+  false
+}
+
+# Whether d is inside the circle through a, b, c (counter-clockwise), by more
+# than a rounding.
+fn in_circle(xy, a, b, c, d) {
+  let (dx, dy) = (xy[2 * d], xy[2 * d + 1])
+  let (ax, ay) = (xy[2 * a] - dx, xy[2 * a + 1] - dy)
+  let (bx, by) = (xy[2 * b] - dx, xy[2 * b + 1] - dy)
+  let (cx, cy) = (xy[2 * c] - dx, xy[2 * c + 1] - dy)
+  let (a2, b2, c2) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy)
+  let det = ax * (by * c2 - b2 * cy) -
+    ay * (bx * c2 - b2 * cx) +
+    a2 * (bx * cy - by * cx)
+  det > 1.0e-9 * (a2 + b2 + c2) * (a2 + b2 + c2)
+}
+
+# The key of the edge between points a and b, either way round.
+fn edge_key(a, b) {
+  Math.min(a, b) * 1_000_000 + Math.max(a, b)
+}
+
+# The triangles `tris` of one face made Delaunay by flipping the edges
+# between two of them that `fixed` (edge_key of the shore's and the cell's
+# edges) does not hold: the ear clipping leaves slivers, a corner of the cell nearly
+# in line with a short piece of the shore, which stand far steeper than the
+# ground they span.
+fn delaunay(xy, tris, fixed) {
+  let n = tris.size() / 3
+  mut flips = 0
+  mut again = true
+  while again && flips < 10 * n {
+    again = false
+    # each edge's triangles, as (triangle, its corner opposite the edge)
+    let by_edge = {}
+    for t in 0..n {
+      for e in 0..3 {
+        let (a, b) = (tris[3 * t + e], tris[3 * t + (e + 1) % 3])
+        by_edge
+          .get_or_put(edge_key(a, b), [])
+          .push((t, tris[3 * t + (e + 2) % 3], a, b))
+      }
+    }
+    for k, sides in by_edge {
+      continue if sides.size() != 2 || fixed.contains(k)
+      let ((t, c, a, b), (u, d, _, _)) = (sides[0], sides[1])
+      # the quadrilateral a d b c must be convex, and d in a b c's circle
+      let across = |v| turn(
+        xy[2 * c],
+        xy[2 * c + 1],
+        xy[2 * d],
+        xy[2 * d + 1],
+        xy[2 * v],
+        xy[2 * v + 1],
+      )
+      continue if across(a) >= 0.0 || across(b) <= 0.0
+      continue if !in_circle(xy, a, b, c, d)
+      tris[3 * t] = a
+      tris[3 * t + 1] = d
+      tris[3 * t + 2] = c
+      tris[3 * u] = d
+      tris[3 * u + 1] = b
+      tris[3 * u + 2] = c
+      flips += 1
+      again = true
+      break
+    }
+  }
+  tris
+}
+
+# The face `outer` (counter-clockwise) with its holes (clockwise) joined to
+# it by a bridge each, as one ring that goes in and out along every bridge
+# (the ear clipping cuts it as one polygon).
+fn bridged(xy, outer, holes) {
+  mut ring = outer
+  let left = holes.sorted_by(|h| h.map(|v| xy[2 * v]).min())
+  for i, hole in left.enumerate() {
+    # the hole's leftmost point, to the nearest point of the ring it sees
+    let at = range(hole.size()).min_by(|q| (
+      xy[2 * hole[q]],
+      xy[2 * hole[q] + 1],
+    ))
+    let h = hole[at]
+    let others = [ring, hole] + left.slice(i + 1, left.size())
+    let d2 = |w| (xy[2 * w] - xy[2 * h]) ** 2 +
+      (xy[2 * w + 1] - xy[2 * h + 1]) ** 2
+    let order = range(ring.size()).collect().sorted_by(|q| d2(ring[q]))
+    let m = order.find(|q| !blocked(xy, h, ring[q], others))
+    throw "no bridge from a hole to its face" if m == nil
+    let round = range(hole.size())
+      .map(|j| hole[(at + j) % hole.size()])
+      .collect()
+    ring = ring.slice(0, m + 1) +
+      round +
+      [h, ring[m]] +
+      ring.slice(m + 1, ring.size())
+  }
+  ring
+}
+
+# The edges of a cut, each once: pairs of point indices, each with the
+# surface of the lake whose shore it is a piece of (nil for a road's line and
+# the cell's sides), and their keys (edge_key).
+class Edges {
+  new() {
+    # the edges by number (nil for one split away) and their surfaces
+    @ends = []
+    @levels = []
+    # the edges' keys, and the number of the edge of each
+    @keys = Set()
+    @at = {}
+  }
+
+  # The edge from point a to point b, on a line at surface `level`, unless
+  # it is one already (a shore's piece along a road's keeps its surface).
+  add(a, b, level) {
+    return if a == b
+    let key = edge_key(a, b)
+    let e = @at.get(key, nil)
+    if e != nil {
+      @levels[e] ??= level
+      return
+    }
+    @keys.add(key)
+    @at[key] = @ends.size()
+    @ends.push((a, b))
+    @levels.push(level)
+  }
+
+  # Edge e split at point p, if p is not an end of it: its two pieces, each
+  # an edge unless it is one already, the first in its place (so the edges
+  # of lines that need no splitting keep their order).
+  split(e, p) {
+    let (a, b) = @ends[e]
+    return if p == a || p == b
+    let level = @levels[e]
+    let key = edge_key(a, b)
+    @keys.remove(key)
+    @at.remove(key)
+    let first = edge_key(a, p)
+    let there = @at.get(first, nil)
+    if there == nil {
+      @ends[e] = (a, p)
+      @keys.add(first)
+      @at[first] = e
+    } else {
+      @ends[e] = nil
+      @levels[there] ??= level
+    }
+    self.add(p, b, level)
+  }
+
+  # edge e, (a, b), or nil where it was split away
+  of(e) {
+    @ends[e]
+  }
+
+  # the surface of edge e's line, or nil
+  level(e) {
+    @levels[e]
+  }
+
+  size() {
+    @ends.size()
+  }
+
+  # the edges, in order
+  get list() {
+    @ends.filter(|e| e != nil)
+  }
+
+  # the edges' keys
+  get keys() {
+    @keys
+  }
+}
+
+# The edges `edges` (Edges, of the Points `pts`) made a planar graph: where
+# three lines pass nearly through one point, each pair's crossing is worked
+# out apart, and the pieces between can still cross another line, end on one
+# or lie along one from an end they share. Such an edge is split where it
+# crosses (Points.near) or where a point lies on it, and the edges looked at
+# again, until none does. A point made where an edge of a shore crosses is
+# at its lake's surface, which its edge carries.
+fn planar(pts, edges) {
+  let xy = pts.xy
+  mut fixes = 0
+  mut again = true
+  while again {
+    again = false
+    search: for e in 0..edges.size() {
+      let ab = edges.of(e)
+      continue if ab == nil
+      let (a, b) = ab
+      let (
+        ax,
+        ay,
+        bx,
+        by,
+      ) = (xy[2 * a], xy[2 * a + 1], xy[2 * b], xy[2 * b + 1])
+      for f in e + 1..edges.size() {
+        let qr = edges.of(f)
+        continue if qr == nil
+        let (q, r) = qr
+        let (
+          qx,
+          qy,
+          rx,
+          ry,
+        ) = (xy[2 * q], xy[2 * q + 1], xy[2 * r], xy[2 * r + 1])
+        # apart: neither crosses nor touches the other
+        continue if Math.max(qx, rx) < Math.min(ax, bx) - EPS ||
+          Math.min(qx, rx) > Math.max(ax, bx) + EPS ||
+          Math.max(qy, ry) < Math.min(ay, by) - EPS ||
+          Math.min(qy, ry) > Math.max(ay, by) + EPS
+        # two that share an end cross nowhere (`crossing` is strictly inside
+        # both), but one can lie along the other from it
+        let tu = crossing(ax, ay, bx, by, qx, qy, rx, ry)
+        if tu != nil {
+          let p = pts.near(
+            ax + tu[0] * (bx - ax),
+            ay + tu[0] * (by - ay),
+            edges.level(e) ?? edges.level(f),
+          )
+          edges.split(e, p)
+          edges.split(f, p)
+          again = true
+        } else {
+          for (g, p) in [(e, q), (e, r), (f, a), (f, b)] {
+            let (u, v) = edges.of(g)
+            if on_segment(xy[2 * u], xy[2 * u + 1], xy[2 * v], xy[2 * v + 1], xy[2 * p], xy[2 * p + 1]) != nil {
+              edges.split(g, p)
+              again = true
+              break
+            }
+          }
+        }
+        if again {
+          fixes += 1
+          throw "a cell's lines do not come apart: {fixes} splits" if fixes >
+            10000
+          break search
+        }
+      }
+    }
+  }
+}
+
+# The square cell (x0, y0)-(x0 + c, y0 + c) cut along the segments `segs`
+# ([ax, ay, bx, by, level, ...], inside the cell, none along its sides; the
+# surface of the lake whose shore each is, or nil for a line whose points
+# take their height from the faces round them: a road's) with the points
+# `sides` ([x, y, z, ...], z nil as a segment's) on its sides, corners left
+# out: every point a neighbouring cell has on the side it shares with this
+# one, so the two meet without a crack. Returns {xy, z, faces}: the points,
+# the corners first (south-west, south-east, north-east, north-west), their
+# heights (nil for a corner and a point that no shore or side gives one), and
+# each face as {tris, x, y}: its triangles (indices into the points,
+# counter-clockwise) and a point inside it, which the caller asks which side
+# of the lines it is.
+fn cut(segs, sides, x0, y0, c) {
+  let pts = Points()
+  let (x1, y1) = (x0 + c, y0 + c)
+  let corners = [
+    pts.add(x0, y0),
+    pts.add(x1, y0),
+    pts.add(x1, y1),
+    pts.add(x0, y1),
+  ]
+  # the sides' points, counter-clockwise round the cell
+  let on = |cond, key| range(sides.size() / 3)
+    .filter(|k| cond(sides[3 * k], sides[3 * k + 1]))
+    .collect()
+    .sorted_by(|k| key(sides[3 * k], sides[3 * k + 1]))
+    .map(|k| pts.add(sides[3 * k], sides[3 * k + 1], sides[3 * k + 2]))
+  let boundary = [corners[0]] +
+    on(|x, y| y == y0 && x > x0 && x < x1, |x, y| x) +
+    [corners[1]] +
+    on(|x, y| x == x1 && y > y0 && y < y1, |x, y| y) +
+    [corners[2]] +
+    on(|x, y| y == y1 && x > x0 && x < x1, |x, y| -x) +
+    [corners[3]] +
+    on(|x, y| x == x0 && y > y0 && y < y1, |x, y| -y)
+  # the shore's segments, split where they cross or touch each other
+  let n = segs.size() / 5
+  let at = |s| (segs[5 * s], segs[5 * s + 1], segs[5 * s + 2], segs[5 * s + 3])
+  let ends = range(n)
+    .map(|s| (
+      pts.add(segs[5 * s], segs[5 * s + 1], segs[5 * s + 4]),
+      pts.add(segs[5 * s + 2], segs[5 * s + 3], segs[5 * s + 4]),
+    ))
+    .collect()
+  let cuts = range(n).map(|_| []).collect()
+  for s in 0..n {
+    let (ax, ay, bx, by) = at(s)
+    for r in s + 1..n {
+      let (cx, cy, dx, dy) = at(r)
+      let tu = crossing(ax, ay, bx, by, cx, cy, dx, dy)
+      continue if tu == nil
+      let (t, u) = tu
+      # on a shore where either is one
+      let p = pts.near(
+        ax + t * (bx - ax),
+        ay + t * (by - ay),
+        segs[5 * s + 4] ?? segs[5 * r + 4],
+      )
+      cuts[s].push((t, p))
+      cuts[r].push((u, p))
+    }
+  }
+  let xy = pts.xy
+  for s in 0..n {
+    let (a, b) = ends[s]
+    for p in 0..pts.size() {
+      continue if p == a || p == b
+      let t = on_segment(
+        xy[2 * a],
+        xy[2 * a + 1],
+        xy[2 * b],
+        xy[2 * b + 1],
+        xy[2 * p],
+        xy[2 * p + 1],
+      )
+      cuts[s].push((t, p)) if t != nil
+    }
+  }
+  let edges = Edges()
+  for k in 0..boundary.size() {
+    edges.add(boundary[k], boundary[(k + 1) % boundary.size()], nil)
+  }
+  for s in 0..n {
+    let (a, b) = ends[s]
+    let along = [a] + cuts[s].sorted_by(|(t, _)| t).map(|(_, p)| p) + [b]
+    for k in 0..along.size() - 1 {
+      edges.add(along[k], along[k + 1], segs[5 * s + 4])
+    }
+  }
+  # a cell's shores have no three of them through about one point; a road's
+  # bench's lines do, where roads meet
+  planar(pts, edges) if range(n).any(|s| segs[5 * s + 4] == nil)
+  let have = edges.keys
+  # the faces: the cycles counter-clockwise; a clockwise one is the outside
+  # of a piece, the cell's own boundary or a hole in a face (an island, or
+  # a lake inside the cell)
+  let found = cycles(xy, edges.list)
+  let faces = found.filter(|f| area2(xy, f) > 0.0)
+  let holes = found
+    .filter(|f| area2(xy, f) < 0.0)
+    .sorted_by(|f| area2(xy, f))
+    .slice(1, found.size())  # the most negative: the cell's boundary
+  let held = faces.map(|_| [])
+  for hole in holes {
+    # just left of its leftmost point is outside it, in the face that holds it
+    let v = hole.min_by(|w| xy[2 * w])
+    let (x, y) = (xy[2 * v] - 1.0e3 * EPS, xy[2 * v + 1])
+    let holding = range(faces.size())
+      .filter(|f| inside_cycle(xy, faces[f], x, y))
+      .collect()
+    continue if holding.empty()
+    held[holding.min_by(|f| area2(xy, faces[f]))].push(hole)
+  }
+  let out = []
+  for f, face in faces.enumerate() {
+    let ring = bridged(xy, face, held[f])
+    let flat = ring.flat_map(|v| [xy[2 * v], xy[2 * v + 1]])
+    let tris = delaunay(xy, poly.triangulate(flat).map(|q| ring[q]), have)
+    continue if tris.empty()
+    # inside: the middle of its biggest triangle
+    let big = range(tris.size() /
+      3).max_by(|t| poly.cross(
+      xy,
+      tris[3 * t],
+      tris[3 * t + 1],
+      tris[3 * t + 2],
+    ))
+    let (i, j, k) = (tris[3 * big], tris[3 * big + 1], tris[3 * big + 2])
+    out.push({
+      tris,
+      x: (xy[2 * i] + xy[2 * j] + xy[2 * k]) / 3.0,
+      y: (xy[2 * i + 1] + xy[2 * j + 1] + xy[2 * k + 1]) / 3.0,
+    })
+  }
+  {xy, z: pts.z, faces: out}
+}
+
+# --- a tile's cells -----------------------------------------------------------
+
+# Whether `v` is on a line of the grid of `c`.
+fn on_line(v, c) {
+  v == Math.round(v / c) * c
+}
+
+# `v` on the line of the grid of `c` it is within EPS of, else itself
+fn snap(v, c) {
+  let line = Math.round(v / c) * c
+  Math.abs(v - line) < EPS ? line : v
+}
+
+# The cells of a tile's n x n grid of cells `c` across that the lines cross
+# or touch, cut along them (`cut`), in the units of the lines, from the
+# tile's south-west corner. `lines`: [{pts, closed, level, shared}], `pts` a
+# flat [x, y, ...] inside the tile, a ring when `closed` (a lake's piece, cut
+# to the tile: its edges along the tile's border are that cut, no shore),
+# else a polyline, or a lone point on the tile's border, which is only a
+# point of the cells' sides (a road's line's, where it touches the border or
+# runs along it: world/benches.cul clipped); `level` the surface of the lake
+# whose shore it is, or nil for a line whose points the faces round them
+# give a height (a road's, world/benches.cul); `shared` the edges
+# (poly.edge_key) that are no shore (where two pieces of a body meet).
+# `corner_z(i, j)`: the ground at the grid's node (i, j). Keywords:
+#   level_at(x, y)  the surface of the lake at (x, y), or nil on land
+#   land_at(x, y)   the land's height where it is set (an airport's flat
+#                   ground, to its very shore: a pier or a sea wall), or nil
+#   ground(x, y)    the ground at a road's point before its bench, metres
+#   roads           the benches: `cones_at(x, y)`, the benches whose ground
+#                   (x, y) is on, and `height(x, y, base, cones)`, the ground
+#                   they make of `base` there (world/benches.cul TileBenches)
+#   hold(shore, node_z, on_v, on_h)  the points of the cells' sides the
+#                   shores hold to their banks, [(x, y, z)] (world/shore.cul
+#                   holds): `shore` the shores' points [(x, y, level)],
+#                   `node_z(i, j)` a node's height, `on_v` and `on_h` the
+#                   points with a height of each vertical and horizontal line
+#   keep(i, j, z)   for a cell no line crosses, whose corners are at `z`:
+#                   nil, or {water} to have it among the cells as its two
+#                   triangles (all water or not)
+#
+# Returns {cell (j * n + i): {xy, z, tris, water, wall, free}}: the points
+# with their heights, the triangles (counter-clockwise), whether each is the
+# water (flat at its lake's surface) and whether it is a wall's (`walled`),
+# and whether each point's height is its face's (a road's point) rather than
+# set (a corner, a shore's, a side's). Where two lakes at different surfaces
+# meet, a point at each and a wall between them; where the land is set at its
+# shore, a wall from the water up to it; at a bench's outer line where its
+# bank has not come down (or up) to the ground, a retaining wall. A node the
+# shore runs through is at the lake's surface in every cell round it, and a
+# node on a bench's ground at the bench's height.
+fn cut_tile(
+  n,
+  c,
+  corner_z,
+  lines,
+  *,
+  level_at = |_, _| nil,
+  land_at = |_, _| nil,
+  ground = nil,
+  roads = nil,
+  hold = nil,
+  keep = nil,
+) {
+  # the tile's side, where its border lines are
+  let edge = to_float(n) * c
+  let cells = {}
+  let at = |i, j| cells.get_or_put(
+    j * n + i,
+    || {segs: [], sides: [], have: Set()},
+  )
+  # the nodes the shore runs through: their surface
+  let nodes = {}
+  # The height a point of the land given the height `z` (a node, a side's
+  # point held to a bank) has: the ground the benches make of it there.
+  let benched = fn (x, y, z) {
+    return z if roads == nil || level_at(x, y) != nil
+    roads.ground(x, y, z)
+  }
+  # a node on land where the land is set is at its height there, so the
+  # cells round it meet it
+  let ground_z = fn (i, j) {
+    let (x, y) = (to_float(i) * c, to_float(j) * c)
+    return corner_z(i, j) if level_at(x, y) != nil
+    land_at(x, y) ?? benched(x, y, corner_z(i, j))
+  }
+  let node_z = |i, j| nodes.get(j * (n + 1) + i, nil) ?? ground_z(i, j)
+  # the points with a height on each line between its nodes: vertical line i
+  # [(y, z)], horizontal line j [(x, z)]
+  let on_v = {}
+  let on_h = {}
+  # a point on a grid line, put in the cells on both sides
+  let side = fn (x, y, z) {
+    let (vx, vy) = (on_line(x, c), on_line(y, c))
+    if vx && vy {
+      nodes[to_long(Math.round(y / c)) * (n + 1) +
+        to_long(Math.round(x / c))] ??= z
+      return
+    }
+    let put = fn (i, j) {
+      return if i < 0 || j < 0 || i >= n || j >= n
+      let cell = at(i, j)
+      let key = "{x},{y}"
+      return if cell.have.contains(key)
+      cell.have.add(key)
+      cell.sides.extend([x, y, z])
+    }
+    if vx {
+      let (i, j) = (to_long(Math.round(x / c)), to_long(Math.floor(y / c)))
+      on_v.get_or_put(i, []).push((y, z)) if z != nil
+      put(i - 1, j)
+      put(i, j)
+    } else if vy {
+      let (i, j) = (to_long(Math.floor(x / c)), to_long(Math.round(y / c)))
+      on_h.get_or_put(j, []).push((x, z)) if z != nil
+      put(i, j - 1)
+      put(i, j)
+    }
+  }
+  # the shores' points, for their banks
+  let shore = []
+  for line in lines {
+    let (ring, level) = (line.pts, line.level)
+    # an edge two pieces of a body share (a county line across water) is no
+    # shore (`shared`, as the caller found them)
+    let shared = line.shared ?? Set()
+    let m = ring.size() / 2
+    if m == 1 {
+      side(ring[0], ring[1], level)
+      continue
+    }
+    for k in 0..(line.closed ? m : m - 1) {
+      let l = (k + 1) % m
+      let (
+        ax,
+        ay,
+        bx,
+        by,
+      ) = (ring[2 * k], ring[2 * k + 1], ring[2 * l], ring[2 * l + 1])
+      continue if ax == bx && ay == by
+      continue if !shared.empty() &&
+        shared.contains(poly.edge_key(ax, ay, bx, by))
+      # where it crosses the grid's lines, in order along it: worked out
+      # from its ends in one order whichever way the ring walks it, so an
+      # edge two pieces share (a county line, a tile's cut) crosses at the
+      # same points in both, and they are one point
+      let flip = (bx, by) < (ax, ay)
+      let (ux, uy, vx, vy) = flip ? (bx, by, ax, ay) : (ax, ay, bx, by)
+      let hits = []
+      for i in to_long(Math.floor(Math.min(ux, vx) / c)) + 1..to_long(Math.ceil(Math.max(ux, vx) / c)) {
+        let t = (to_float(i) * c - ux) / (vx - ux)
+        hits.push((t, to_float(i) * c, snap(uy + t * (vy - uy), c)))
+      }
+      for j in to_long(Math.floor(Math.min(uy, vy) / c)) + 1..to_long(Math.ceil(Math.max(uy, vy) / c)) {
+        let t = (to_float(j) * c - uy) / (vy - uy)
+        hits.push((t, snap(ux + t * (vx - ux), c), to_float(j) * c))
+      }
+      let along = [(ax, ay)] +
+        hits.sorted_by(|(t, _, _)| flip ? -t : t).map(|(_, x, y)| (x, y)) +
+        [(bx, by)]
+      if level != nil {
+        for (x, y) in along.slice(0, along.size() - 1) {
+          shore.push((x, y, level))
+        }
+      }
+      for q in 0..along.size() - 1 {
+        let ((px, py), (qx, qy)) = (along[q], along[q + 1])
+        continue if px == qx && py == qy
+        # along a line: the cells' sides, not a cut. Along the tile's
+        # border it is the cut to the tile (and the bridges the cut leaves
+        # over land), whose ends are the shore's only where a shore's edge
+        # meets them; along a line inside the tile it is a shore, its ends
+        # on both cells' sides.
+        let vertical = px == qx && on_line(px, c)
+        let horizontal = !vertical && py == qy && on_line(py, c)
+        let border = vertical && (px == 0.0 || px == edge) ||
+          horizontal && (py == 0.0 || py == edge)
+        if !border {
+          side(px, py, level)
+          side(qx, qy, level)
+        }
+        continue if vertical || horizontal
+        let i = Math.clamp(to_long(Math.floor((px + qx) / 2.0 / c)), 0, n - 1)
+        let j = Math.clamp(to_long(Math.floor((py + qy) / 2.0 / c)), 0, n - 1)
+        at(i, j).segs.extend([px, py, qx, qy, level])
+      }
+    }
+  }
+  if hold != nil {
+    for (x, y, z) in hold(shore, node_z, on_v, on_h) {
+      side(x, y, benched(x, y, z))
+    }
+  }
+  # A face's rule for its points' heights, by a point inside it: a lake's
+  # surface, or the land's, under the benches whose ground it is on.
+  let rule_of = fn (x, y) {
+    let lake = level_at(x, y)
+    {lake, cones: lake == nil && roads != nil ? roads.cones_at(x, y) : []}
+  }
+  # The height `rule` gives the point (x, y), whose height is `given` (nil
+  # for a road's point): the lake's surface; on land, its set height, the
+  # point's own, or the ground the benches make of the ground there.
+  let height_of = fn (rule, x, y, given) {
+    return rule.lake if rule.lake != nil
+    let set = land_at(x, y) ?? given
+    return set if set != nil
+    let base = ground(x, y)
+    rule.cones.empty() ? base : roads.height(x, y, base, rule.cones)
+  }
+  let out = {}
+  for key, cell in cells {
+    let (i, j) = (key % n, key / n)
+    let (x0, y0) = (to_float(i) * c, to_float(j) * c)
+    let made = cut(cell.segs, cell.sides, x0, y0, c)
+    let z = [...made.z]
+    for corner, (di, dj) in [(0, 0), (1, 0), (1, 1), (0, 1)].enumerate() {
+      z[corner] = nodes.get((j + dj) * (n + 1) + i + di, nil) ??
+        made.z[corner] ??
+        ground_z(i + di, j + dj)
+    }
+    out[key] = walled(made, z, rule_of, height_of)
+  }
+  if keep != nil {
+    for j in 0..n {
+      for i in 0..n {
+        let key = j * n + i
+        continue if out.has(key)
+        let z = [
+          (0, 0),
+          (1, 0),
+          (1, 1),
+          (0, 1),
+        ].map(|(di, dj)| node_z(i + di, j + dj))
+        let kept = keep(i, j, z)
+        continue if kept == nil
+        let (x0, y0) = (to_float(i) * c, to_float(j) * c)
+        out[key] = {
+          xy: [x0, y0, x0 + c, y0, x0 + c, y0 + c, x0, y0 + c],
+          z,
+          tris: [0, 1, 2, 0, 2, 3],
+          water: [kept.water, kept.water],
+          wall: [false, false],
+          free: [false, false, false, false],
+        }
+      }
+    }
+  }
+  out
+}
+
+# The cut cell `made` (`cut`) with its points' heights `z` (nil for a road's
+# point, the corners set), each face at the heights its rule gives
+# (`rule_of(x, y)` at a point inside it, {lake, ...}; `height_of(rule, x, y,
+# z)` a point's by it): a lake's face at its surface, the land's at its
+# points' heights, its set height or a bench's ground. A point two faces put
+# at different heights (on the line between two lakes whose surfaces differ:
+# a dam; at a pier's edge, the water and the pier's deck; on a bench's outer
+# line where its bank has not reached the ground) is a point for each, and a
+# wall stands between them along the edge the faces share, facing both ways.
+# The corners stay the first four points. Returns {xy, z, tris, water, wall,
+# free}, `water` and `wall` by triangle: the walls' are drawn concrete, not
+# the ground image (render/terrain.cul); `free` by point, whether its height
+# is its face's (a road's point) rather than set.
+fn walled(made, z, rule_of, height_of) {
+  let xy = []
+  let heights = []
+  let free = []
+  let index = {}
+  let take = fn (p, h) {
+    let key = "{p},{h}"
+    if !index.has(key) {
+      index[key] = heights.size()
+      xy.push(made.xy[2 * p])
+      xy.push(made.xy[2 * p + 1])
+      heights.push(h)
+      free.push(z[p] == nil)
+    }
+    index[key]
+  }
+  for corner in 0..4 {
+    take(corner, z[corner])
+  }
+  let tris = []
+  let water = []
+  let wall = []
+  # each edge of a face's triangles, by edge_key: (face, its two ends, the
+  # points they are in this face)
+  let edges = {}
+  for f, face in made.faces.enumerate() {
+    let rule = rule_of(face.x, face.y)
+    let mine = face.tris.map(|p| take(
+      p,
+      height_of(rule, made.xy[2 * p], made.xy[2 * p + 1], z[p]),
+    ))
+    tris.extend(mine)
+    for t in range(face.tris.size(), step: 3) {
+      water.push(rule.lake != nil)
+      wall.push(false)
+      for e in 0..3 {
+        let (a, b) = (face.tris[t + e], face.tris[t + (e + 1) % 3])
+        edges
+          .get_or_put(edge_key(a, b), || [])
+          .push((f, a, b, mine[t + e], mine[t + (e + 1) % 3]))
+      }
+    }
+  }
+  for _, sides in edges {
+    let (f, a, _, fa, fb) = sides[0]
+    let other = sides.find(|s| s[0] != f)
+    continue if other == nil
+    # the other face's points at the same ends
+    let (_, oa, _, pa, pb) = other
+    let (ga, gb) = oa == a ? (pa, pb) : (pb, pa)
+    continue if fa == ga && fb == gb
+    # where the faces meet at one end, the wall is a triangle a side
+    for (p, q, r) in [(fa, fb, gb), (fa, gb, ga), (fb, fa, gb), (gb, fa, ga)] {
+      continue if p == q || q == r || r == p
+      tris.extend([p, q, r])
+      water.push(false)
+      wall.push(true)
+    }
+  }
+  {xy, z: heights, tris, water, wall, free}
+}
+
+# --- the finest cells, looked up ----------------------------------------------
+
+# The tiles whose cut cells are kept, the last asked: what a flight asks about
+# each step lies within a kilometre of the aircraft, in its own tile and the
+# eight round it at the most (world/solids.cul's KEEP); the others that share
+# the terrain (the lee's looks upwind, sim/lee.cul; the street lamps) ask of
+# tiles between, which take the place of the one asked longest ago, not of
+# the aircraft's.
+let KEEP = 16
+
+# cut_cells.bin (tools/mesh.cul): the cut cells of the finest terrain mesh,
+# the grid's cells `step` metres across, for the ground's height there; `src`
+# the file's bytes or a data.Tiled of it, whose tile is read when one of its
+# cells is first asked, KEEP tiles kept; `rises`: what they rise, as `rises`
+# below gives it (the mesh tool keeps it in terrain_mesh.meta.toml).
+class CutCells {
+  new(@src, @step, @rises) {
+    @n = to_long(Math.round(area.TILE / step))
+    @row = area.NX * @n
+    # the tiles kept, their cells and when each was last asked of (a count
+    # of the asks); the next read takes the place of the one asked longest
+    # ago, an empty place first
+    @kept = repeat(KEEP, -1)
+    @tiles = repeat(KEEP, nil)
+    @asked = repeat(KEEP, 0)
+    @asks = 0
+    # how many tiles were read: what a test of what is read when counts
+    @reads = 0
+  }
+
+  # The cut cells of tile `k`: {cell: {xy, z, tris}}, the points in metres
+  # from the tile's south-west corner; those kept, or read now.
+  cells(k) {
+    @asks += 1
+    mut at = @kept.index_of(k)
+    if at < 0 {
+      at = range(KEEP).min_by(|s| @asked[s])
+      @kept[at] = k
+      @tiles[at] = data.cut_cells(@src, k).map(|c| (c.cell, c)).to_object()
+      @reads += 1
+    }
+    @asked[at] = @asks
+    @tiles[at]
+  }
+
+  # The height of the ground at (x, y) when it is in a cut cell, else nil.
+  height(x, y) {
+    let (
+      gi,
+      gj,
+    ) = (
+      to_long(Math.floor((x - area.X0) / @step)),
+      to_long(Math.floor((y - area.Y0) / @step)),
+    )
+    return nil if gi < 0 || gj < 0 || gi >= @row
+    let k = (gj / @n) * area.NX + gi / @n
+    return nil if !area.has(k)
+    let cell = self.cells(k).get((gj % @n) * @n + gi % @n, nil)
+    return nil if cell == nil
+    let (ox, oy) = area.tile_origin(k)
+    let (u, v) = (x - ox, y - oy)
+    let (xy, z, tris) = (cell.xy, cell.z, cell.tris)
+    # the triangle (u, v) is in, or the one it is least outside of (a point
+    # on a shared edge, a rounding)
+    mut (best, at) = (-Math.inf, nil)
+    for t in range(tris.size(), step: 3) {
+      let (a, b, c) = (tris[t], tris[t + 1], tris[t + 2])
+      let (ax, ay) = (xy[2 * a], xy[2 * a + 1])
+      let (bx, by) = (xy[2 * b], xy[2 * b + 1])
+      let (cx, cy) = (xy[2 * c], xy[2 * c + 1])
+      let d = turn(ax, ay, bx, by, cx, cy)
+      continue if d == 0.0
+      let wa = turn(u, v, bx, by, cx, cy) / d
+      let wb = turn(ax, ay, u, v, cx, cy) / d
+      let wc = 1.0 - wa - wb
+      let worst = Math.min(wa, Math.min(wb, wc))
+      if worst > best {
+        best = worst
+        at = wa * z[a] + wb * z[b] + wc * z[c]
+        break if worst >= 0.0
+      }
+    }
+    at
+  }
+}
+
+# A triangle steeper than this, metres a metre, is a wall: a dam between two
+# lakes whose surfaces differ, where the cell cannot lay a bank, and a
+# bench's retaining wall. The banks (world/surfaces.cul BANK_SLOPE, a bench's
+# world/benches.cul SLOPE) and the hills (tests/world/test_terrain.cul) are
+# gentler.
+let WALL_SLOPE = 2.0
+
+# What the ground of cut cells `cells` ({xy, z, tris}, in metres) can rise:
+# (the steepest triangle's rise per metre, of those no steeper than
+# WALL_SLOPE; the highest of the steeper ones, the walls). Within a reach the
+# ground climbs no more than the one times the reach and the other.
+fn rises(cells) {
+  mut (slope, wall) = (0.0, 0.0)
+  for cell in cells {
+    let (s, w) = rises_of(cell)
+    slope = Math.max(slope, s)
+    wall = Math.max(wall, w)
+  }
+  (slope, wall)
+}
+
+fn rises_of(cell) {
+  let (xy, z, tris) = (cell.xy, cell.z, cell.tris)
+  mut (slope, wall) = (0.0, 0.0)
+  for t in range(tris.size(), step: 3) {
+    let (a, b, c) = (tris[t], tris[t + 1], tris[t + 2])
+    let (
+      ux,
+      uy,
+      uz,
+    ) = (xy[2 * b] - xy[2 * a], xy[2 * b + 1] - xy[2 * a + 1], z[b] - z[a])
+    let (
+      vx,
+      vy,
+      vz,
+    ) = (xy[2 * c] - xy[2 * a], xy[2 * c + 1] - xy[2 * a + 1], z[c] - z[a])
+    let (nx, ny, nz) = (uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx)
+    let tilt = nz == 0.0
+      ? Math.inf
+      : Math.sqrt(nx * nx + ny * ny) / Math.abs(nz)
+    if tilt <= WALL_SLOPE {
+      slope = Math.max(slope, tilt)
+    } else {
+      wall = Math.max(
+        wall,
+        Math.max(z[a], Math.max(z[b], z[c])) -
+          Math.min(z[a], Math.min(z[b], z[c])),
+      )
+    }
+  }
+  (slope, wall)
+}
+
+export {EPS, KEEP, WALL_SLOPE, Points, Edges, planar, cut, cut_tile, walled, delaunay, edge_key, on_line, snap, turn, crossing, rises, CutCells}

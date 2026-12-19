@@ -1,0 +1,99 @@
+# TIGER/Line shapefiles of the counties the area touches (US Census Bureau,
+# no copyright), all of one year. The counties are those whose outline meets
+# a tile of the area (world/area.cul), read from the year's national county
+# file and cut to the tiles.
+
+import area from '../../world/area.cul'
+import common from './common.cul'
+import clip from './clip.cul'
+import shp from './shp.cul'
+
+let YEAR = 2025
+let URL = "https://www2.census.gov/geo/tiger/TIGER{YEAR}"
+
+# The five boroughs: NYC Open Data has the City's own roads and buildings,
+# so only their water comes from TIGER. Bronx, Kings, New York, Queens,
+# Richmond.
+let BOROUGHS = ['36005', '36047', '36061', '36081', '36085']
+
+# `kind`: 'areawater' or 'linearwater' of a county (`code` its five
+# digits), or 'arealm' (the area landmarks: parks, airports, ...), which
+# TIGER keeps a file per state of (`code` the state's two). Returns {shp,
+# dbf}: the zip is downloaded (cached) and its two files read.
+fn county(kind, code) {
+  let name = "tl_{YEAR}_{code}_{kind}"
+  let path = "{common.CACHE}/raw/tiger/{name}.zip"
+  common.fetch("{URL}/{kind.upper()}/{name}.zip", path, valid: common.zip_ok)
+  let z = Dir.zip(path)
+  {shp: z.read("{name}.shp"), dbf: z.read("{name}.dbf")}
+}
+
+# The year's national county file, downloaded (cached): {name, path}, the zip
+# at `path` holding `name`.shp and `name`.dbf.
+fn county_file() {
+  let name = "tl_{YEAR}_us_county"
+  let path = "{common.CACHE}/raw/tiger/{name}.zip"
+  common.fetch("{URL}/COUNTY/{name}.zip", path, valid: common.zip_ok)
+  {name, path}
+}
+
+# The duckdb statement (tools/lib/duckdb.cul) that makes the table
+# `boroughs` of one row, `g` the five boroughs' outline as one geometry in
+# lon, lat: what the tools that read a source of the whole area cut off,
+# where the City's own data stand.
+fn boroughs_table() {
+  let f = county_file()
+  let codes = BOROUGHS.map(|c| "'{c}'").join(',')
+  "CREATE TABLE boroughs AS SELECT ST_SetCRS(ST_Union_Agg(geom), 'OGC:CRS84') g
+  FROM ST_Read('/vsizip/{f.path}/{f.name}.shp') WHERE GEOID IN ({codes});"
+}
+
+# The counties whose outline meets a tile of the area, in order of GEOID:
+# [{geoid, cells}], `cells` the outline's rings cut to the tiles,
+# [(tile, ring)] (tools/lib/clip.cul ring_tiles). A county's land and water
+# reach its line at sea, 3 nautical miles out. And the vertices of their
+# lines, a Set of (lon, lat): the layers of one year are cut from one
+# database, so a vertex of a county line has the same coordinates in every
+# layer that follows the line.
+fn outlines() {
+  let {name, path} = county_file()
+  let z = Dir.zip(path)
+  let geoid = shp.column(z.read("{name}.dbf"), 'GEOID')
+  let counties = []
+  let vertices = Set()
+  shp.each_shape(z.read("{name}.shp"), fn (rec, parts) {
+    let rings = parts.map(shp.open_part)
+    let cells = rings.flat_map(|r| clip.ring_tiles(clip.project(r)))
+    return if cells.empty()
+    counties.push({geoid: geoid[rec], cells})
+    for r in rings {
+      for i in 0..r.size() / 2 {
+        vertices.add((r[2 * i], r[2 * i + 1]))
+      }
+    }
+  }, box: area.latlon_box())
+  (counties.sorted_by(|c| c.geoid), vertices)
+}
+
+let (OUTLINES, LINE_VERTICES) = outlines()
+let FOUND = OUTLINES.map(|c| c.geoid)
+
+# The boroughs first, then the others.
+let ALL_COUNTIES = BOROUGHS.filter(|c| FOUND.contains(c)) +
+  FOUND.filter(|c| !BOROUGHS.contains(c))
+# The states of those counties, in order.
+let STATES = FOUND
+  .map(|c| c.slice(0, 2).to_string())
+  .to_set()
+  .to_array()
+  .sorted()
+
+# Which vertices of a shapefile part (flat [lon, lat, ...]) lie on a county
+# line: a Bool each.
+fn on_county_line(part) {
+  range(part.size() / 2)
+    .map(|i| LINE_VERTICES.contains((part[2 * i], part[2 * i + 1])))
+    .collect()
+}
+
+export {YEAR, BOROUGHS, ALL_COUNTIES, STATES, OUTLINES, county, county_file, boroughs_table, on_county_line}

@@ -1,0 +1,332 @@
+# How a flight ends (where it is
+# forgiving). The Judge reads each step's Obs and decides, from where the
+# aircraft is, what ground it touches and how hard, whether the flight has
+# ended:
+#
+#   landed         at rest on a runway
+#   other_airport  at rest on a runway of an airport other than `dest`
+#   off_field      at rest off every runway, on open land, pavement or
+#                  (afloat on its hull) the water: a landing off the field
+#                  when it was never on a runway
+#                  since the last touchdown (`runway`), else one that
+#                  rolled off
+#   crashed        touched down, or hit the ground with a part other than a
+#                  wheel, faster than the aircraft's `crash_closing`; or
+#                  touched an obstacle (the woods, the houses) or the water
+#                  with any part but a hull afloat; or
+#                  came down with the gear the wrong way for where it did
+#                 : down on the water, up on
+#                  the land (`wreck`); or flew into a building or a
+#                  bridge with any part (Obs.building, Obs.struck: a
+#                  landmark that is no bridge is a building)
+#   left_area      flew out of the area (world/area.cul): past its edge the
+#                  ground is the edge's heights carried on, with no water,
+#                  no buildings and no kinds
+#
+# The kind of the ground is the flight model's (Obs.ground, the worst any
+# part touched this step), which world/ground.cul decides. A crash's
+# verdict names its `cause`, the debrief's finding (sim/debrief.cul).
+#
+# A hard touchdown and a scrape of a wingtip or the tail do not end the
+# flight: they are kept (`touchdowns`, `scrapes`) for the debrief. Nor does
+# rolling off the runway onto grass: the flight goes on until the aircraft
+# stops or hits something.
+#
+# Only a flight that has touched down is judged at rest: one that starts on
+# a runway rolls and takes off unjudged.
+
+import geo from '../world/geo.cul'
+import fdm from './fdm.cul'
+import kinds from '../world/kinds.cul'
+import area from '../world/area.cul'
+import units from './units.cul'
+import debrief from './debrief.cul'
+
+# At rest: under walking pace.
+let REST_GS = 1.0
+
+# Every kind of verdict the Judge gives
+let KINDS = ['landed', 'other_airport', 'off_field', 'crashed', 'left_area']
+
+class Judge {
+  # `ends`: the runway ends of every airport that can be landed on (the
+  # world/runways.cul RunwayEnds). `ac`: the aircraft's limits.
+  # `dest`: the airport the flight is for, or nil for any.
+  new(@ends, @ac, *, @dest = nil) {
+    # the verdict: {kind, why, tick, runway, airport, ground (the name of
+    # the worst kind of ground it touched then, world/kinds.cul, '' when
+    # none), cause (the finding in sim/debrief.cul of an end that is a
+    # fault, a crash's or a flight out of the area's; '' for any other
+    # end)}, nil while flying
+    @result = nil
+    # every touchdown after flying: {tick, sink (m/s), ias, pitch, nose_h (m
+    # the nose wheel is above the ground when the mains touch), water (on
+    # the hull, afloat: no wheel touched), runway
+    # (name, or '' off the runway), along (m past the threshold), aim (m past
+    # the threshold its approach path meets the runway at, world/runways.cul
+    # aim_past_m; 0 off the runway), cross (m),
+    # crab (degrees the nose points right of the runway), drift (m/s the
+    # track moves right of the centreline)}
+    @touchdowns = []
+    # the steps the bot flew (Coffee Break): the
+    # stretches ended, {from, to} ticks, and the first tick of one still on
+    # (nil: none); and whether the hands flew a step off the ground and the
+    # water
+    @bot_spans = []
+    @bot_from = nil
+    @hands_flew = false
+    # parts other than a wheel that touched the ground without wrecking the
+    # aircraft: name -> {tick (the first), speed (the fastest closing, m/s)}
+    @scrapes = {}
+    # how far off the centreline it got on the runway after the first
+    # touchdown (m), and the tick it did
+    @max_cross = 0.0
+    @max_cross_tick = nil
+    # the roll since the last touchdown and a runway: 'never' on one, 'on'
+    # one and never off them all since, or 'left' them all after being on
+    # one (rolled off, back onto one or not), and the tick it first left
+    # them since the last touchdown
+    @runway = 'never'
+    @left_tick = nil
+    # the airborne part of the landing attempt flown now, for the debrief,
+    # and those before it that ended in a go-around
+    @approach = debrief.Approach()
+    @attempts = []
+  }
+
+  # What the Judge carries from step to step, as plain data (the verdict, the
+  # touchdowns and scrapes are never changed once stored), and back, so a
+  # rewound flight is judged again from there.
+  save() {
+    {
+      result: @result,
+      touchdowns: @touchdowns.map(|t| t),
+      scrapes: @scrapes.iter().to_object(),
+      max_cross: @max_cross,
+      max_cross_tick: @max_cross_tick,
+      runway: @runway,
+      left_tick: @left_tick,
+      approach: @approach.save(),
+      attempts: @attempts.map(|a| a.save()),
+      bot_spans: @bot_spans.map(|s| s),
+      bot_from: @bot_from,
+      hands_flew: @hands_flew,
+    }
+  }
+
+  restore(v) {
+    @result = v.result
+    @touchdowns = v.touchdowns.map(|t| t)
+    @scrapes = v.scrapes.iter().to_object()
+    @max_cross = v.max_cross
+    @max_cross_tick = v.max_cross_tick
+    @runway = v.runway
+    @left_tick = v.left_tick
+    @approach.restore(v.approach)
+    @attempts = v.attempts.map(|a| debrief.Approach().restore(a))
+    @bot_spans = v.bot_spans.map(|s| s)
+    @bot_from = v.bot_from
+    @hands_flew = v.hands_flew
+    self
+  }
+
+  # The runway end under (x, y) that points the way the aircraft does, or nil
+  # off every runway. The runway's whole pavement, displaced thresholds too.
+  runway_under(o) {
+    mut best = nil
+    mut off = 360.0
+    for e in @ends {
+      continue unless e.covers(o.x, o.y)
+      let d = Math.abs(geo.diff_deg(o.heading, e.course))
+      if d < off {
+        off = d
+        best = e
+      }
+    }
+    best
+  }
+
+  # Judge one step: its Obs `o` and the Controls `c` it was flown with (nil
+  # when not known, the debrief then reads no throttle or flap stage of a
+  # go-around). `bot`: the bot flew it, not the hands. Returns the verdict
+  # once there is one, the same on every step after.
+  step(o, c, bot = false) {
+    return @result if @result != nil
+    if bot {
+      @bot_from ??= o.tick
+    } else {
+      if @bot_from != nil {
+        @bot_spans.push({from: @bot_from, to: o.tick - 1})
+        @bot_from = nil
+      }
+      @hands_flew = true if !@hands_flew && !fdm.supported(o)
+    }
+    @approach.step(o, c)
+    if @approach.went_around {
+      # a new attempt: its roll's farthest off the centreline its own
+      @attempts.push(@approach)
+      @approach = debrief.Approach()
+      @max_cross = 0.0
+      @max_cross_tick = nil
+    }
+    # a building or a bridge wrecks the aircraft whatever else the step met
+    if !o.building.empty() {
+      return self.crash(
+        o,
+        "the {o.building} hit a {o.struck}",
+        o.struck == 'bridge'
+          ? ('hit_bridge', 'flew into a bridge')
+          : ('hit_building', 'flew into a building'),
+      )
+    }
+    # what the ground under the aircraft wrecks, if anything: told after a
+    # touchdown onto it is kept, and a belly sliding where it wrecks the
+    # aircraft is that, not a scrape
+    let hit = wreck(o, @ac)
+    if !o.strike.empty() {
+      if o.strike_speed > @ac.crash_closing {
+        return self.crash(
+          o,
+          "{o.strike} hit the ground at {o.strike_speed * units.FPM:.0f} fpm",
+          hit,
+        )
+      }
+      if hit == nil {
+        let k = @scrapes.get(o.strike, {tick: o.tick, speed: 0.0})
+        @scrapes[o.strike] = {
+          tick: k.tick,
+          speed: Math.max(k.speed, o.strike_speed),
+        }
+      }
+    }
+    if o.touchdown {
+      # a new roll: a touch and go's runway is not this one's
+      @runway = 'never'
+      let rwy = self.runway_under(o)
+      let (along, cross) = rwy == nil ? (0.0, 0.0) : rwy.frame(o.x, o.y)
+      @touchdowns.push({
+        tick: o.tick,
+        sink: o.touchdown_sink,
+        ias: o.ias,
+        pitch: o.pitch,
+        nose_h: o.nose_h,
+        water: o.afloat > 0,
+        runway: rwy?.ident ?? '',
+        along: along - (rwy?.displaced_m ?? 0.0),
+        aim: rwy?.aim_past_m ?? 0.0,
+        cross: cross,
+        crab: rwy == nil ? 0.0 : geo.diff_deg(o.heading, rwy.course),
+        drift: rwy == nil
+          ? 0.0
+          : o.gs * Math.sin(geo.diff_deg(o.track, rwy.course) * units.D2R),
+      })
+      if o.touchdown_sink > @ac.crash_closing {
+        return self.crash(
+          o,
+          "touched down at {o.touchdown_sink * units.FPM:.0f} fpm",
+          hit,
+        )
+      }
+    }
+    # the ground any part touched, after the touchdown so that one onto an
+    # obstacle is kept
+    return self.crash(o, hit[1], hit) if hit != nil
+    if !area.contains(o.x, o.y) {
+      return self.end(o, 'left_area', 'flew out of the area', nil, 'left_area')
+    }
+    return nil if @touchdowns.empty() || !fdm.supported(o)
+    let rwy = self.runway_under(o)
+    if rwy != nil {
+      let cross = Math.abs(rwy.frame(o.x, o.y)[1])
+      if cross > @max_cross {
+        @max_cross = cross
+        @max_cross_tick = o.tick
+      }
+      @runway = 'on' if @runway == 'never'
+    } else if @runway == 'on' {
+      @runway = 'left'
+      @left_tick = o.tick
+    }
+    return nil if o.gs >= REST_GS
+    if rwy == nil {
+      let on = cond {
+        o.ground == kinds.PAVED => 'pavement',
+        o.ground == kinds.WATER => 'the water',
+        _ => 'open land',
+      }
+      return self.end(
+        o,
+        'off_field',
+        "at rest off the runways, on {on}",
+        nil,
+        '',
+      )
+    }
+    let elsewhere = @dest != nil && rwy.airport != @dest
+    self.end(
+      o,
+      elsewhere ? 'other_airport' : 'landed',
+      "at rest on {rwy.ident}",
+      rwy,
+      '',
+    )
+  }
+
+  # A crash, `why` in words: its cause is what the ground under the
+  # aircraft wrecks (`hit`, `wreck`'s answer) when that is any, else a
+  # crash of no kind more particular (sim/debrief.cul's findings)
+  crash(o, why, hit) {
+    self.end(o, 'crashed', why, nil, hit == nil ? 'crashed' : hit[0])
+  }
+
+  end(o, kind, why, rwy, cause) {
+    throw "judge: {kind} is no kind of KINDS" unless KINDS.contains(kind)
+    @result = {
+      kind: kind,
+      why: why,
+      tick: o.tick,
+      runway: rwy?.ident ?? '',
+      airport: rwy?.airport ?? '',
+      ground: kinds.name(o.ground),
+      cause: cause,
+    }
+  }
+}
+
+let NOSED_OVER = 'came down on the water with the gear down and nosed over'
+
+# Whether what the aircraft rests on this step (Obs `o`: the worst kind of
+# ground under its wheels, belly or hull, the worst under its wheels alone,
+# and the gear) wrecks the
+# aircraft `ac`: (cause, why), the debrief's finding and the verdict's
+# words, or nil when it does not. The one place the rules of
+# the ground's kinds, the landing place and the collision are kept:
+#
+#   an obstacle (the woods, the houses), by any part that rests
+#   the water under a wheel: an aircraft that floats has come down on it
+#     with the gear down and nosed over (its hull may be afloat as well;
+#     wheels on a ramp's pavement with the hull afloat are not this)
+#   the water under any other aircraft's wheels or belly: it has gone in
+#   the land under the belly with the gear not down and locked: a gear-up
+#     landing, the part that touched sliding (the wheels cannot touch then)
+#
+# A hull afloat on the water is none of these: that is the amphibian's
+# landing on it (o.afloat, the flight model's).
+fn wreck(o, ac) {
+  let g = o.ground
+  let on_land = g == kinds.PAVED || g == kinds.OPEN
+  let in_water = g == kinds.WATER
+  let gear_up = o.wheels == 0 && o.gear < 1.0
+  let nosed_over = ac.floats && o.wheel_ground == kinds.WATER
+  let part = o.strike.empty() ? 'belly' : o.strike
+  cond {
+    g == kinds.OBSTACLE => ('hit_obstacle', 'ran into the woods or the houses'),
+    nosed_over => ('gear_down_on_water', NOSED_OVER),
+    in_water && o.afloat == 0 => ('in_water', 'touched the water'),
+    on_land &&
+      gear_up => ('gear_up_on_land', "slid on its {part} with the gear up"),
+    _ => nil,
+  }
+}
+
+export {Judge, KINDS}

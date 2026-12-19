@@ -1,0 +1,11 @@
+source = "heights.bin, surfaces.bin and benches.bin"
+strides = [1, 2, 4]
+shore_tol_m = [0.0, 3.0, 6.0]
+skirt_m = 120.0
+raw_bytes = 129615806
+gzip_bytes = 76178458
+cut_cells = 93852
+cut_rise = 1.999939158151854
+cut_wall_m = 36.741615295410156
+cut_bytes = 34186066
+area = "f42bee69a16d"

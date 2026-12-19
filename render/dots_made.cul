@@ -1,0 +1,150 @@
+# Dots of render/dot_squares.cul made on a thread of their own: a tile's
+# dots at a level's share are asked of a render/pool.cul Pool, made there
+# from what the thread reads itself, and handed to the square as they come,
+# packed (render/window_worker.cul's Dots), so the frame only adds them to the
+# screen. A square asks for all its tiles as it begins (want), so the thread
+# makes them side by side with the frames, not one a frame.
+#
+#   let src = Made(pooled(name, begin))   # or here(name, begin): the tests'
+#   src.want(t, keep)   # tile t's dots at `keep` asked ahead (dot_squares)
+#   src.read(t, keep)   # its dots handed out a few at a time, nil until made
+#   src.wait(t, keep)   # read's, waited for (a call with no deadline)
+#   src.close()
+#
+# `begin()`, called once on the thread, reads what the dots are made of and
+# gives `|t, keep|` the tile's dots: [x, y, z, light, nx, ny, ...] (ds.DOT
+# numbers a dot), `light` an index of the square's colours. An answer is
+# kept until read once: a square made again asks again.
+
+import pool from './pool.cul'
+import ww from './window_worker.cul'
+
+# requests sent and not yet taken, at most: those past it wait here, in the
+# order wanted
+let DEPTH = 16
+
+# What a thread of dots does (render/pool.cul's start): begin() once, then
+# a request {t, keep} answered with its dots packed as f64
+fn start(begin) {
+  || {
+    let make = begin()
+    |req| {
+      t: req.t,
+      keep: req.keep,
+      bytes: String.pack('f64', make(req.t, req.keep)),
+    }
+  }
+}
+
+class Made {
+  # `maker` a Pool (or pool.Here) of start()'s; `left_out(t)` whether tile t
+  # is left out of its square, `moved()` the count that changes when what is
+  # left out does (render/dot_squares.cul's source)
+  new(@maker, *, left_out = |_| false, moved = || 0) {
+    @left_out_of = left_out
+    @moved_of = moved
+    # answers not yet read, by key; the keys asked and not yet answered; the
+    # requests not yet sent; how many are sent and not yet taken
+    @ready = {}
+    @asked = Set()
+    @queue = []
+    @out = 0
+  }
+
+  # Ask for tile t's dots at `keep`, unless they are made or asked already.
+  want(t, keep) {
+    let key = key_of(t, keep)
+    return if @ready.has(key) || @asked.contains(key)
+    @asked.add(key)
+    @queue.push({t, keep})
+    self.send()
+  }
+
+  # Tile t's dots at `keep`, handed out a few at a time (ww.Dots); nil while
+  # they are made (and asked for, if they were not).
+  read(t, keep) {
+    self.receive()
+    let key = key_of(t, keep)
+    if !@ready.has(key) {
+      self.want(t, keep)
+      return nil
+    }
+    let bytes = @ready[key]
+    @ready.remove(key)
+    ww.Dots(bytes)
+  }
+
+  # read's, waited for
+  wait(t, keep) {
+    while true {
+      let dots = self.read(t, keep)
+      return dots if dots != nil
+      self.hold(@maker.wait())
+    }
+  }
+
+  # the dots of what a Dots handed out
+  dots(handed, _keep) {
+    ww.unpack(handed)
+  }
+
+  left_out(t) {
+    @left_out_of(t)
+  }
+
+  get moved() {
+    @moved_of()
+  }
+
+  # let the thread go: what it was asked is not answered
+  close() {
+    @maker.close()
+  }
+
+  # send what waits, while the maker has room
+  send() {
+    while !@queue.empty() && @out < @maker.depth {
+      @maker.send(@queue.remove_at(0))
+      @out += 1
+    }
+  }
+
+  # take every answer made
+  receive() {
+    while true {
+      let a = @maker.take()
+      break if a == nil
+      self.hold(a)
+    }
+  }
+
+  hold(answer) {
+    @out -= 1
+    let key = key_of(answer.t, answer.keep)
+    @asked.remove(key)
+    @ready[key] = answer.bytes
+    self.send()
+  }
+}
+
+fn key_of(t, keep) {
+  "{t} {keep}"
+}
+
+# begin's dots made on a thread of their own, `name` what its failures are
+# told as
+fn pooled(name, begin) {
+  pool.Pool(
+    name,
+    start(begin),
+    depth: DEPTH,
+    about: |req| "tile {req.t} at {req.keep}",
+  )
+}
+
+# The same made here as each is asked for (render/pool.cul's Here): the tests
+fn here(name, begin) {
+  pool.Here(name, start(begin), depth: DEPTH)
+}
+
+export {Made, start, pooled, here, DEPTH}

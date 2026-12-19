@@ -1,0 +1,6 @@
+source = "made of the landmarks (render/art/landmarks/) and the airports (world/airports.cul)"
+deck_rings = 1067
+airports = 7
+flat_rings = 1256
+format = "tools/lib/keepouts.cul"
+area = "f42bee69a16d"

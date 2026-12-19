@@ -1,0 +1,33 @@
+# The FAA's NASR, the one edition every tool reads (tools/runways.cul the
+# airports' runway ends, tools/ils.cul their ILS): the 28-day subscription's
+# CSV files. nfdc.faa.gov keeps the editions back to 2023, so a machine
+# without the cache downloads the same one. Apart from tools/lib/common.cul,
+# whose code every bake's ledger keeps: a new edition makes stale only the
+# bakes that read NASR.
+
+import common from './common.cul'
+
+let EDITION = '26_Nov_2026'
+
+# The zip of the edition's CSV set `set` (APT, ILS, ...), downloaded to the
+# cache unless it is there, as a Dir of its files.
+fn csv_zip(set) {
+  let name = "{EDITION}_{set}_CSV.zip"
+  let path = "{common.CACHE}/raw/faa/nasr/{name}"
+  common.fetch(
+    "https://nfdc.faa.gov/webContent/28DaySub/extra/{name}",
+    path,
+    valid: common.zip_ok,
+  )
+  Dir.zip(path)
+}
+
+# The key of `airport`'s runway end `ident`, '<airport> <ident>' with the
+# ident's leading zeros dropped: NASR's and runways.toml's alike
+# (OurAirports, which runways.toml takes its idents from, has TEB's '1',
+# NASR '01')
+fn end_key(airport, ident) {
+  "{airport} {ident.replace(re`^0+`, '')}"
+}
+
+export {EDITION, csv_zip, end_key}

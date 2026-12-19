@@ -1,0 +1,419 @@
+# What the land is where NLCD's land cover does not say it as the game
+# needs it, the one
+# place that decides it: the ground images (tools/lib/ground_base.cul) and
+# the kind of the ground (tools/cover.cul) both read landcover.bin with
+# these cells put over it (world/data.cul `land`).
+#
+# - The water on the land: a cell NLCD calls water or no data whose centre
+#   is outside every water polygon (the polygons say where the water is) is
+#   the shore's edge, a pier's deck or a marsh, as tools/land.toml says.
+# - An airport's grounds: its developed and grassy land is its mown grass,
+#   but for its developed land of medium and high intensity off the
+#   runways' and the taxiways' object free areas and the grass
+#   OpenStreetMap maps (tools/lib/osm.cul): the forecourts, the car parks
+#   and the cargo yards.
+# - A park: the land of the classes render/art/ground.toml's [parks] names
+#   (its lawns and paths, as the land is put above) whose cell's centre a
+#   park's polygon (world/data/parks.bin) holds is the park's (LAND_PARK),
+#   open ground, where the images paint the park.
+#
+# Writes world/data/land.bin (world/data.cul `land` has the layout), the
+# airports' outlines it read, world/data/grounds.toml, and OpenStreetMap's
+# grass and taxiways it mowed the built-up land by, world/data/
+# airport_osm.toml (for the tests, which have no extracts).
+#
+#   culebra --jit tools/land.cul
+
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import clip from './lib/clip.cul'
+import duckdb from './lib/duckdb.cul'
+import osm from './lib/osm.cul'
+import shp from './lib/shp.cul'
+import tiger from './lib/tiger.cul'
+import area from '../world/area.cul'
+import art from '../render/ground_art.cul'
+import data from '../world/data.cul'
+import ground from '../world/ground.cul'
+import poly from '../world/polygon.cul'
+import runways from '../world/runways.cul'
+
+let t0 = Time.monotonic()
+let TABLE = TOML.parse(FS.read("{common.ROOT}/tools/land.toml"))
+let WOL = TABLE.water_on_land
+
+let cover = data.landcover(data.load('landcover.bin'))
+let (nx, ny, step) = (cover.nx, cover.ny, cover.step)
+let n = nx * ny
+let NLCD = cover.values
+
+# the classes put over landcover.bin, cell -> class
+let put = {}
+let class_of = |k| put.has(k) ? put[k] : NLCD[k]
+
+# The neighbours of cell k inside the grid, the four sides first, then the
+# corners (so the nearest comes first), each in a fixed order.
+let SIDES = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+let AROUND = SIDES + [(1, 1), (-1, 1), (1, -1), (-1, -1)]
+fn neighbours(k, offsets) {
+  let (i, j) = (k % nx, k / nx)
+  offsets.filter(fn ((di, dj)) {
+    i + di >= 0 && i + di < nx && j + dj >= 0 && j + dj < ny
+  }).map(fn ((di, dj)) {
+    k + dj * nx + di
+  })
+}
+let around = |k| neighbours(k, AROUND)
+
+# The water on the land: the wet cells of the tiles whose centres no water
+# polygon holds.
+let water = ground.Water(data.load('water_strips.bin'))
+let on_land = []
+for k in 0..n {
+  continue unless data.wet(NLCD[k])
+  let (x, y) = cover.centre(k)
+  continue if area.tile_of(x, y) == nil || water.holds(x, y)
+  on_land.push(k)
+}
+let is_on_land = on_land.to_set()
+# a cell that is land: dry in NLCD, or water on the land put to a class
+let is_land = |k| !data.wet(NLCD[k]) || put.has(k)
+
+# The shore's edge: the cells the land grows over, as the land they grew
+# from until they are all grown, then the open land's its beach.
+let shore = []
+# Grows the land over the water on the land `cells`, at most `rings` rings:
+# each cell of a ring takes the class of the land cell nearest it, of the
+# rings before its own.
+fn grow(cells, rings) {
+  mut left = cells.filter(|k| !put.has(k))
+  mut r = 0
+  while r < rings && !left.empty() {
+    let ring = left.map(|k| (k, around(k).find(is_land))).filter(fn ((_, m)) {
+      m != nil
+    })
+    break if ring.empty()
+    for (k, m) in ring {
+      put[k] = class_of(m)
+      shore.push(k)
+    }
+    left = left.filter(|k| !put.has(k))
+    r += 1
+  }
+}
+grow(on_land, WOL.fringe)
+
+# The rest, a piece (8-neighbours) at a time: a deck if it meets the land and
+# no cell of it is farther than pier_half from its edge, a marsh otherwise.
+# A cell's distance from the edge is counted in cells from the piece's cells
+# that touch anything outside it (0), by the 8-neighbours.
+let seen = Set()
+let counts = {
+  mut floor: 0,
+  mut marsh: 0,
+  mut floor_pieces: 0,
+  mut marsh_pieces: 0,
+}
+for start in on_land {
+  continue if put.has(start) || seen.contains(start)
+  let piece = [start]
+  seen.add(start)
+  mut at = 0
+  while at < piece.size() {
+    for m in around(piece[at]) {
+      if is_on_land.contains(m) && !put.has(m) && !seen.contains(m) {
+        seen.add(m)
+        piece.push(m)
+      }
+    }
+    at += 1
+  }
+  let inside = piece.to_set()
+  mut layer = piece.filter(fn (k) {
+    let a = around(k)
+    a.size() < 8 || a.any(|m| !inside.contains(m))
+  })
+  let reached = layer.to_set()
+  mut deepest = -1
+  while !layer.empty() {
+    deepest += 1
+    let next = []
+    for k in layer {
+      for m in around(k) {
+        if inside.contains(m) && !reached.contains(m) {
+          reached.add(m)
+          next.push(m)
+        }
+      }
+    }
+    layer = next
+  }
+  let thin = (to_float(deepest) + 0.5) * step <= WOL.pier_half
+  mut deck = false
+  if thin {
+    # a thin piece along the land, much of its outline on it, is more of the
+    # shore's edge: the land grows over it, nearest first
+    let outline = piece.flat_map(|k| neighbours(
+      k,
+      SIDES,
+    ).filter(|m| !inside.contains(m)))
+    let land_sides = to_float(outline.filter(is_land).size())
+    if land_sides > WOL.along * to_float(outline.size()) {
+      grow(piece, n)
+      continue
+    }
+    # the shore's edge counts as the land it grew from, not yet its beach
+    let meets_built = piece.any(|k| around(k).any(|m| is_land(m) &&
+      WOL.built.contains(class_of(m))))
+    deck = meets_built || land_sides <= WOL.root * to_float(outline.size())
+  }
+  let c = deck ? data.LAND_FLOOR : WOL.marsh
+  for k in piece {
+    put[k] = c
+  }
+  if deck {
+    counts.floor += piece.size()
+    counts.floor_pieces += 1
+  } else {
+    counts.marsh += piece.size()
+    counts.marsh_pieces += 1
+  }
+}
+
+# the open land's edge is its beach (tools/land.toml)
+for k in shore {
+  put[k] = WOL.beach if WOL.beach_from.contains(put[k])
+}
+
+# The airports' outlines in the plane, {name, rings}: TIGER's area
+# landmarks of [airports] mtfcc that hold the middle of a runway of
+# runways.toml, so not a field long closed or made a park.
+let MIDDLES = runways.ENDS.values().map(|e| e.point(e.len / 2.0, 0.0)).collect()
+let airports = []
+for st in tiger.STATES {
+  let f = tiger.county('arealm', st)
+  let mtfcc = shp.column(f.dbf, 'MTFCC')
+  let name = shp.column(f.dbf, 'FULLNAME')
+  shp.each_shape(f.shp, fn (rec, parts) {
+    return unless mtfcc[rec] == TABLE.airports.mtfcc
+    # to a tenth of a metre, as grounds.toml keeps them
+    let rings = parts.map(|p| clip
+      .project(shp.open_part(p))
+      .map(|v| Math.round(v * 10.0) / 10.0))
+    return unless MIDDLES.any(fn ((x, y)) {
+      poly.inside(rings, x, y)
+    })
+    airports.push({name: name[rec], rings})
+  }, box: area.latlon_box())
+}
+airports.sort_by(|a| a.name)
+# Each runway end's Runway Object Free Area (world/runways.cul rofa)
+let rofas = runways.ENDS.values().map(fn (e) {
+  let r = runways.rofa(e.width_m)
+  {
+    name: "{e.ident} ({r.code})",
+    rings: [e.ring(before: r.beyond, after: r.beyond, half: r.half)],
+  }
+}).collect()
+
+# The cells whose centre is inside one of `areas`.
+fn cells_in(areas) {
+  let found = Set()
+  for a in areas {
+    let (x0, x1, y0, y1) = poly.extent(a.rings.flat_map(|r| r))
+    let (lo, hi) = (cover.index(x0, y0), cover.index(x1, y1))
+    for j in lo / nx..=hi / nx {
+      for i in lo % nx..=hi % nx {
+        let (x, y) = cover.centre(j * nx + i)
+        found.add(j * nx + i) if poly.inside(a.rings, x, y)
+      }
+    }
+  }
+  found
+}
+
+# Each airport's Taxiway Object Free Area's half width: the widest of its
+# runways' design codes (world/runways.cul rofa), the runways whose middle
+# is inside its outline.
+let taxiway_halves = airports.map(fn (a) {
+  runways.ENDS.values().filter(fn (e) {
+    let (x, y) = e.point(e.len / 2.0, 0.0)
+    poly.inside(a.rings, x, y)
+  }).map(|e| runways.rofa(e.width_m).taxiway_half).collect().max()
+})
+# each outline's box (x0, x1, y0, y1)
+let boxes = airports.map(|a| poly.extent(a.rings.flat_map(|r| r)))
+
+# From OpenStreetMap, each state's extract: the areas it tags as grass
+# ([airports] grass_landuse), {id, rings, box}, and the taxiways' centre
+# lines ([airports] taxiways), {id, line, half, box}, half the Taxiway
+# Object Free Area of the airport whose outline's box the line meets (the
+# widest), its box widened by that; of those that meet an airport's box.
+# each line of a cut of tools/lib/osm.cul: its fields, and its WKT (the
+# third) in the plane, with that's box
+fn osm_rows(path) {
+  FS.read(path).lines().filter(|l| !l.empty()).map(fn (l) {
+    let f = l.split("\t")
+    let pts = clip.project_pairs(duckdb.wkt_pairs(f[2]))
+    (f, pts, poly.extent(pts))
+  })
+}
+let osm_versions = {}
+# the ids taken: the extracts of neighbouring states overlap at the border
+let osm_ids = Set()
+let grass = []
+let taxiways = []
+for code in tiger.STATES {
+  continue unless osm.EXTRACTS.has(code)
+  let (areas, version) = osm.landuse_areas(code, TABLE.airports.grass_landuse)
+  osm_versions[osm.EXTRACTS[code]] = version
+  for (f, ring, box) in osm_rows(areas) {
+    let id = "{f[0]}{f[1]}"
+    continue if osm_ids.contains(id) ||
+      !boxes.any(|b| clip.boxes_near(box, b, 0.0))
+    osm_ids.add(id)
+    grass.push({id, rings: [ring], box})
+  }
+  let (ways, _) = osm.aeroways(code, TABLE.airports.taxiways)
+  for (f, pts, box) in osm_rows(ways) {
+    let id = "w{f[0]}"
+    continue if osm_ids.contains(id)
+    let (x0, x1, y0, y1) = box
+    let at = range(airports.size())
+      .filter(|i| clip.boxes_near(box, boxes[i], 0.0))
+      .collect()
+    continue if at.empty()
+    osm_ids.add(id)
+    let half = at.map(|i| taxiway_halves[i]).max()
+    taxiways.push({
+      id,
+      line: pts,
+      half,
+      box: (x0 - half, x1 + half, y0 - half, y1 + half),
+    })
+  }
+}
+
+# the grass area (x, y) is in, or nil
+fn grass_at(x, y) {
+  grass.find(fn (g) {
+    let (x0, x1, y0, y1) = g.box
+    x >= x0 && x <= x1 && y >= y0 && y <= y1 && poly.inside(g.rings, x, y)
+  })
+}
+# the taxiway whose object free area (x, y) is in, or nil
+fn taxiway_at(x, y) {
+  taxiways.find(fn (t) {
+    let (x0, x1, y0, y1) = t.box
+    return false unless x >= x0 && x <= x1 && y >= y0 && y <= y1
+    poly.line_dist(x, y, t.line) <= t.half
+  })
+}
+
+# The mown grass: the classes the table names, of the land as the water on
+# it was put (an airport's pond's edge takes the grass round it); on an
+# airport's grounds off the runways' object free areas, its built-up
+# classes too where OpenStreetMap maps grass or in a taxiway's object free
+# area. The areas and taxiways that mowed a cell are kept, by id.
+let mown = {
+  mut rofa: 0,
+  mut airport: 0,
+  mut airport_grass: 0,
+  mut airport_taxiway: 0,
+}
+let used = Set()
+let in_rofa = cells_in(rofas)
+for k in in_rofa {
+  if TABLE.rofa.mown.contains(class_of(k)) {
+    put[k] = data.LAND_MOWN
+    mown.rofa += 1
+  }
+}
+for k in cells_in(airports).diff(in_rofa) {
+  let c = class_of(k)
+  if TABLE.airports.mown.contains(c) {
+    put[k] = data.LAND_MOWN
+    mown.airport += 1
+  } else if TABLE.airports.built.contains(c) {
+    let (x, y) = cover.centre(k)
+    let g = grass_at(x, y)
+    let (
+      by,
+      hit,
+    ) = g != nil ? ('airport_grass', g) : ('airport_taxiway', taxiway_at(x, y))
+    continue if hit == nil
+    put[k] = data.LAND_MOWN
+    mown[by] += 1
+    used.add(hit.id)
+  }
+}
+
+# The parks: of the land as it was put above, the classes of ground.toml's
+# [parks] in a park's polygon; the mown grass a park takes is counted apart
+# (the mowing's counts above still hold it).
+let PARK_OVER = art.ART.parks.over.to_set()
+let PARKS = data.load('parks.bin')
+let parks = area.TILES.flat_map(|k| data.polygons(PARKS, k))
+mut park_cells = 0
+mut park_over_mown = 0
+for k in cells_in(parks) {
+  let c = class_of(k)
+  if PARK_OVER.contains(c) {
+    park_over_mown += 1 if c == data.LAND_MOWN
+    put[k] = data.LAND_PARK
+    park_cells += 1
+  }
+}
+
+let cells = put.keys().filter(|k| put[k] != NLCD[k]).sorted()
+FS.write(
+  "{common.DATA}/land.bin",
+  String.pack('u32', [cells.size()]) +
+    String.pack('u32', cells) +
+    String.pack('u8', cells.map(|k| put[k])),
+)
+FS.write(
+  "{common.DATA}/grounds.toml",
+  "# The airports' outlines tools/land.cul mows the land of\n# (TIGER area landmarks; x, y metres in the plane, flat)\n" +
+    TOML.stringify({airport: airports.map(|a| {name: a.name, rings: a.rings})}),
+)
+FS.write(
+  "{common.DATA}/airport_osm.toml",
+  "# OpenStreetMap's areas of grass and taxiways' centre lines that tools/land.cul\n# mowed some of the airports' built-up land by, each with the half width of\n# its object free area (x, y metres in the plane, flat, as the tool read\n# them: a cell's centre may lie a few centimetres from a side; ODbL)\n" +
+    TOML.stringify({
+      grass: grass
+        .filter(|g| used.contains(g.id))
+        .map(|g| {id: g.id, ring: g.rings[0]}),
+      taxiway: taxiways
+        .filter(|t| used.contains(t.id))
+        .map(|t| {id: t.id, half: t.half, line: t.line}),
+    }),
+)
+notes.write(
+  'land',
+  {
+    source: 'landcover.bin (USGS NLCD 2021) and water_strips.bin (US Census Bureau TIGER/Line hydrography), as tools/land.toml has it; the airports from US Census Bureau TIGER/Line Area Landmarks; their grass and taxiways from OpenStreetMap (ODbL); the parks from parks.bin (NYC Parks Properties)',
+    osm: osm_versions,
+    osm_grass_areas: grass.size(),
+    osm_taxiways: taxiways.size(),
+    tiger_year: tiger.YEAR,
+    tiger_states: tiger.STATES,
+    airports: airports.map(|a| a.name),
+    rofas: rofas.map(|a| a.name),
+    water_on_land_cells: on_land.size(),
+    shore_cells: shore.size(),
+    floor_cells: counts.floor,
+    floor_pieces: counts.floor_pieces,
+    marsh_cells: counts.marsh,
+    marsh_pieces: counts.marsh_pieces,
+    rofa_cells_mown: mown.rofa,
+    airport_cells_mown: mown.airport,
+    airport_cells_mown_in_grass: mown.airport_grass,
+    airport_cells_mown_by_taxiways: mown.airport_taxiway,
+    park_polygons: parks.size(),
+    park_cells,
+    park_cells_over_mown: park_over_mown,
+    cells: cells.size(),
+  },
+)
+println("land.bin: {cells.size()} cells put over landcover.bin ({on_land.size()} water on the land: {shore.size()} shore, {counts.floor} deck in {counts.floor_pieces} pieces, {counts.marsh} marsh in {counts.marsh_pieces}; {mown.rofa + mown.airport + mown.airport_grass + mown.airport_taxiway} mown, {mown.airport_grass} of them in OpenStreetMap's grass, {mown.airport_taxiway} by its taxiways; {park_cells} park, {park_over_mown} of them mown before), {Time.monotonic() - t0:.1f} s")

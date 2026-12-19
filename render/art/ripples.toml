@@ -1,0 +1,26 @@
+# The fine ripples over the water near the eye, and the grain of the land
+# there, which render/ripples.cul
+# makes when the terrain starts: where the ground images' 8 m grain of the
+# water and their 4 m pixels of the land are too large to read the height
+# by, they still stream past, finer as the eye nears. Value noise over a
+# square of `tile` metres, `px` pixels a side, wrapping so it repeats
+# without a seam: the sum of `octaves`, each of `cell` metres weighed by
+# `weight`, coarse to fine, so the coarse one breaks up the ground images'
+# grain at a hundred feet and the fine one streams past the last tens of
+# feet. 2 km (a ground tile) is a whole number of tiles and `tile` a whole
+# number of each octave's cells. Laid as ground.toml's [water] step, a share
+# `water` of it on the water and `land` on the land, up and down in
+# [water]'s share each, so the ground's colour stays its mean and they melt
+# into it away from the eye (the GPU's mip levels). The ground's bake reads
+# none of this, so a change here bakes no ground.
+tile = 80.0
+px = 256
+octaves = [{cell = 2.5, weight = 1.0}, {cell = 1.25, weight = 0.6}]
+water = 2.0
+land = 2.0
+
+# How much of the sky the water mirrors, at every level of the ground near
+# and afar (Scene's reflect_sky: Schlick's Fresnel of water, 0.02 seen head
+# on, all of it at grazing, times this), where the ground images mark their
+# water in their alpha (tools/ground.cul's mark_water).
+mirror = 0.5

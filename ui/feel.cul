@@ -1,0 +1,205 @@
+# The player's feel: what the keys do to the
+# surfaces, the trim and the throttle (input/pilot.cul's KEYS: the rate
+# held, a surface's most and how fast it goes back, and the trim's and the
+# throttle's step at a press), and how
+# far behind the HUD's readings and its ball are (render/hud.cul's LAG_S
+# and BALL_LAG_S). Those are the defaults; the player changes them in
+# flight on the controls feel's strip (C, ui/tune.cul) a step at a time, and
+# what differs from them is kept in the player's data folder, so a default
+# put right reaches every value the player left alone. Makes values only:
+# the hand pilot reads `keys` each step, the HUD `lags` each frame. None of
+# it reaches the physics: how the keys are taken, how the
+# instruments are seen.
+#
+#   let f = Feel.load(user_path())   # the defaults with the player's file's
+#   Feel.load(nil)                   # the defaults, kept nowhere (a script's)
+#   f.warnings                       # what the file had that was passed over
+#   f.keys                           # KEYS' shape, the same object each time
+#   f.lags                           # (readings' s, ball's s)
+#   ROWS                             # the rows the strip shows: {group, field}
+#   f.value(r); f.changed(r)         # a row's value; whether off its default
+#   f.step(r, 1)                     # a step on (-1 back): whether it moved
+#   f.save()                         # kept where it was read from: nil, or
+#                                    # why it could not be written
+#
+# The file holds a table for each group of rows, with only the fields that
+# differ ([elevator] move = 0.8, [hud] readout_s = 0.6). A row that does
+# not read (no such group or field, not a number, out of its steps' span)
+# is passed over and told, and a file that does not parse is the defaults:
+# a stale or broken file never keeps the game from starting.
+
+import pilotm from '../input/pilot.cul'
+import hud from '../render/hud.cul'
+import menum from './menu.cul'
+import app from '../world/app.cul'
+
+# The groups of what the keys move, in the order the strip shows them
+let SURFACES = pilotm.KEYS.keys()
+# Each field's steps: steps a unit, and the least and the most, in steps.
+# A press's step 0 to 30% by 0.5%, a second held 0.05 to 5 by 0.05 (1 a
+# surface's whole way from centre), a surface's most 0.05 to 1 by 0.05,
+# its way back a second as its way out, a lag 0 to 3 s by 0.1 s.
+let STEPS = {
+  tap: (200, 0, 60),
+  move: (20, 1, 100),
+  most: (20, 1, 20),
+  back: (20, 1, 100),
+  readout_s: (10, 0, 30),
+  ball_s: (10, 0, 30),
+}
+# The rows, in the order the strip shows them: each thing the keys move,
+# its fields in KEYS' order (a surface's rate, most and way back; the
+# trim's and the throttle's step and rate), then the readings' lag and the
+# ball's
+let ROWS = [
+  ...SURFACES.flat_map(|s| {
+    pilotm.KEYS[s].keys().map(|field| {group: s, field})
+  }),
+  {group: 'hud', field: 'readout_s'},
+  {group: 'hud', field: 'ball_s'},
+]
+
+# Where the player's feel is kept
+fn user_path() {
+  app.data('feel.toml')
+}
+
+# The defaults as a fresh object of groups, their values changeable: KEYS'
+# copied, and the HUD's
+fn defaults() {
+  mut out = {}
+  for s in SURFACES {
+    out[s] = {...pilotm.KEYS[s]}
+  }
+  out.hud = {mut readout_s: hud.LAG_S, mut ball_s: hud.BALL_LAG_S}
+  out
+}
+# the defaults to compare with and set back from, never changed
+let DEFAULTS = defaults()
+
+# Row `r`'s least and most value
+fn span(r) {
+  let (per, least, most) = STEPS[r.field]
+  menum.span(per, least, most)
+}
+
+# Row `r`'s default
+fn default_of(r) {
+  DEFAULTS[r.group][r.field]
+}
+
+# Why `v` cannot be the `group`'s `field`, or nil when it can
+fn row_error(group, field, v) {
+  let known = ROWS.any(|r| r.group == group && r.field == field)
+  return "{group}.{field} is no feel" unless known
+  return "{group}.{field} is not a number" unless v is Long | Float
+  let (lo, hi) = span({group, field})
+  let x = to_float(v)
+  x >= lo && x <= hi ? nil : "{group}.{field} {v} is out of {lo}..{hi}"
+}
+
+class Feel {
+  # The defaults with `changes` (the file's tables: group -> field -> value)
+  # over them, those that do not read passed over and told (warnings); kept
+  # at `path` (nil: nowhere)
+  new(*, changes = {}, @path = nil) {
+    @values = defaults()
+    @warnings = []
+    for group, rows in changes {
+      if !(rows is Object) {
+        @warnings.push("feel: {group} is not a table, passed over")
+        continue
+      }
+      for field, v in rows {
+        let e = row_error(group, field, v)
+        if e == nil {
+          @values[group][field] = to_float(v)
+        } else {
+          @warnings.push("feel: {e}, passed over")
+        }
+      }
+    }
+  }
+
+  # The feel kept at `path` over the defaults, and kept there from now on:
+  # none there, the defaults; a file that cannot be read or does not parse,
+  # the defaults, told. A nil `path`, the defaults kept nowhere.
+  static load(path) {
+    return Feel(path:) unless path != nil && FS.exists(path)
+    let (changes, warn) = try {
+      (TOML.parse(FS.read(path)), nil)
+    } catch e {
+      ({}, "feel: {path} does not read ({e.message ?? e}), passed over")
+    }
+    let f = Feel(changes:, path:)
+    f.warnings.push(warn) if warn != nil
+    f
+  }
+
+  get warnings() {
+    @warnings
+  }
+
+  # What the keys do, KEYS' shape: the same object for the flight's whole
+  # life, its values changed in place, so a hand pilot given it reads each
+  # change at its next step
+  get keys() {
+    @values
+  }
+
+  # The HUD's lags: the readings', the ball's (s)
+  get lags() {
+    (@values.hud.readout_s, @values.hud.ball_s)
+  }
+
+  value(r) {
+    @values[r.group][r.field]
+  }
+
+  # whether row `r` is off its default
+  changed(r) {
+    self.value(r) != default_of(r)
+  }
+
+  # Row `r` a step `by` (-1 or 1) on, within its steps: whether it moved
+  step(r, by) {
+    let (per, least, most) = STEPS[r.field]
+    let v = self.value(r)
+    let next = menum.stepped(v, by, per, least, most)
+    @values[r.group][r.field] = next
+    next != v
+  }
+
+  # What differs from the defaults: group -> field -> value
+  changes() {
+    mut out = {}
+    for r in ROWS {
+      continue unless self.changed(r)
+      out[r.group] = out.get(r.group, {})
+      out[r.group][r.field] = self.value(r)
+    }
+    out
+  }
+
+  # Kept where it was read from (nothing done with no path): what differs
+  # from the defaults, the file gone when nothing does. nil, or why it could
+  # not be written (the flight goes on)
+  save() {
+    let path = @path
+    return nil if path == nil
+    let changes = self.changes()
+    try {
+      if changes.empty() {
+        FS.remove(path) if FS.exists(path)
+      } else {
+        FS.mkdir(FS.dirname(path))
+        FS.write(path, TOML.stringify(changes, sort_keys: true))
+      }
+      nil
+    } catch e {
+      "feel: {path} unwritten ({e.message ?? e})"
+    }
+  }
+}
+
+export {Feel, ROWS, SURFACES, user_path, span, default_of}

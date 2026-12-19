@@ -1,0 +1,152 @@
+# USGS NLCD 2021 from MRLC's WMS: the class of the land at any place of a box,
+# read back from the styled PNG (tools/landcover.cul says why). `every` takes
+# one source cell in so many each way, for a coarser reading (tools/far.cul).
+#
+#   let land = nlcd.fetch(area.latlon_box(100.0))
+#   land.at(lat, lon)    # the class, NO_DATA where there is none
+
+import common from './common.cul'
+
+let LAYER = 'NLCD_2021_Land_Cover_L48'
+let WMS = 'https://www.mrlc.gov/geoserver/mrlc_display/wms'
+# The source grid (the layer's own, from its WCS DescribeCoverage): the
+# north-west corner in Web Mercator metres and the 30 m cell.
+let SRC_X0 = -14497437.099297844
+let SRC_Y0 = 6960312.266433059
+let SRC_STEP = 30.0
+let CHUNK = 1000  # cells per request side
+let R = 6378137.0
+
+# The NLCD legend: colour -> class.
+let LEGEND = [
+  (0x466b9f, 11),
+  (0xd1def8, 12),
+  (0xdec5c5, 21),
+  (0xd99282, 22),
+  (0xeb0000, 23),
+  (0xab0000, 24),
+  (0xb3ac9f, 31),
+  (0x68ab5f, 41),
+  (0x1c5f2c, 42),
+  (0xb5c58f, 43),
+  (0xccb879, 52),
+  (0xdfdfc2, 71),
+  (0xdcd939, 81),
+  (0xab6c28, 82),
+  (0xb8d9eb, 90),
+  (0x6c9fb8, 95),
+]
+# The service's PNG palette is the legend within a few steps per channel
+# (water 476ba0 for 466b9f): a colour is the legend entry it is nearest to,
+# if that is within TOLERANCE on every channel.
+let TOLERANCE = 6
+
+fn channel_diff(a, b) {
+  Math.max(
+    Math.abs((a >> 16) - (b >> 16)),
+    Math.max(
+      Math.abs((a >> 8 & 0xff) - (b >> 8 & 0xff)),
+      Math.abs((a & 0xff) - (b & 0xff)),
+    ),
+  )
+}
+
+# The class where NLCD has no data: the service leaves those pixels
+# transparent.
+let NO_DATA = 0
+
+# The class of the pixel 0xRRGGBBAA: NO_DATA when it is transparent, the
+# legend's class when it is opaque and its colour is in the legend, nil
+# otherwise.
+fn classify(rgba) {
+  let alpha = rgba & 0xff
+  return NO_DATA if alpha == 0
+  return nil if alpha != 0xff
+  let rgb = rgba >> 8
+  let best = LEGEND.min_by(|e| channel_diff(e[0], rgb))
+  channel_diff(best[0], rgb) <= TOLERANCE ? best[1] : nil
+}
+
+# Web Mercator (x, y) of a lat/lon.
+fn mercator(lat, lon) {
+  (
+    R * lon * Math.pi / 180.0,
+    R * Math.log(Math.tan(Math.pi / 4.0 + lat * Math.pi / 360.0)),
+  )
+}
+
+# The classes of the box {south, north, west, east}: {at(lat, lon)}.
+fn fetch(box, *, every = 1) {
+  let step = SRC_STEP * to_float(every)
+  # source cell (column, row) of Web Mercator point (mx, my), `every` in one
+  let cell = |mx, my| (
+    to_long(Math.floor((mx - SRC_X0) / step)),
+    to_long(Math.floor((SRC_Y0 - my) / step)),
+  )
+  let (mx0, my0) = mercator(box.south, box.west)
+  let (mx1, my1) = mercator(box.north, box.east)
+  let (c0, r1) = cell(mx0, my0)  # west column, south row
+  let (c1, r0) = cell(mx1, my1)  # east column, north row
+  let (w, h) = (c1 - c0 + 1, r1 - r0 + 1)
+  println("cells {w} x {h}, one source cell in {every} each way")
+
+  # class per cell of the covered rectangle, row 0 north
+  let classes = repeat(w * h, 0)
+  let chunks_x = (w + CHUNK - 1) / CHUNK
+  let chunks_y = (h + CHUNK - 1) / CHUNK
+  # a finer reading's cache keeps its name; a coarser one says how coarse
+  let tag = every == 1 ? '' : "x{every}_"
+  for cy in 0..chunks_y {
+    for cx in 0..chunks_x {
+      let (ca, ra) = (c0 + cx * CHUNK, r0 + cy * CHUNK)
+      let (
+        cw,
+        rh,
+      ) = (Math.min(CHUNK, c0 + w - ca), Math.min(CHUNK, r0 + h - ra))
+      let bx0 = SRC_X0 + step * to_float(ca)
+      let by1 = SRC_Y0 - step * to_float(ra)
+      let bbox = "{bx0},{by1 - step * to_float(rh)},{bx0 + step * to_float(cw)},{by1}"
+      let path = "{common.CACHE}/raw/nlcd/2021_{tag}{ca}_{ra}_{cw}x{rh}_transparent.png"
+      let png = common.fetch(
+        WMS,
+        path,
+        params: {
+          'service': 'WMS',
+          'version': '1.1.1',
+          'request': 'GetMap',
+          'layers': LAYER,
+          'styles': '',
+          'srs': 'EPSG:3857',
+          'bbox': bbox,
+          'width': to_string(cw),
+          'height': to_string(rh),
+          'format': 'image/png',
+          'transparent': 'true',
+        },
+        valid: common.png_ok,
+      )
+      let img = Scene.Image.from_png(png)
+      let (iw, ih) = (to_long(img.width()), to_long(img.height()))
+      throw "{path}: {iw} x {ih}, wanted {cw} x {rh}" if iw != cw || ih != rh
+      # a chunk uses a dozen colours: classify each once
+      mut palette = {}
+      for py in 0..rh {
+        for px in 0..cw {
+          let rgba = img.get(px, py)
+          palette[rgba] ??= classify(rgba)
+          let cls = palette[rgba]
+          throw "{path}: colour {rgba:08x} at {px}, {py} is not in the NLCD legend" if cls ==
+            nil
+          classes[(ra - r0 + py) * w + (ca - c0 + px)] = cls
+        }
+      }
+    }
+  }
+  {at: fn (lat, lon) {
+    let (mx, my) = mercator(lat, lon)
+    let (c, r) = cell(mx, my)
+    classes[(r - r0) * w + (c - c0)]
+  }}
+}
+
+export {LAYER, LEGEND, NO_DATA, fetch}

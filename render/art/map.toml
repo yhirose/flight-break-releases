@@ -1,0 +1,74 @@
+# What tools/map.cul draws into the map, and in which order: a
+# colour is a palette index of render/art/palette.toml, or `{mix = [a, b],
+# t = 0.3}` as render/art/ground.toml has them. The colours and the kinds
+# of line are art: change them here and run the tool again (tools/map.cul),
+# the tool stays. A place elsewhere gets its own kinds of line here
+# (its railways, say) and the same tool draws them.
+
+# Under it all: the land, and the cells that are no tile of the area
+[ground]
+land = 19
+beyond = 6
+
+# The water polygons (world/data/water.bin), as the ground images have them:
+# a pixel all water is water, a pixel water and land is the shore, so a
+# coast is a line of its own and a river narrower than a pixel is one too
+[water]
+fill = 10
+shore = 9
+
+# The airports: their taxiways and aprons (pavement.bin), a pixel the share
+# `pavement_share` of which they cover or more, and the runways over them
+[airport]
+pavement = 6
+pavement_share = 0.25
+runway = 1
+
+# The lines, drawn in this order, each `px` pixels wide (at least one): the
+# roads of roads.bin of the `classes` listed (1 highway, 2 major road, 3
+# street, 4 ramp), with `bridges` only those on a bridge, whose whole road is
+# `min_length_m` long or longer (a bridge over the water, not an overpass),
+# and with `decks` the plans of the bridges built as landmarks
+# (render/landmarks.cul), whose roads roads.bin does not carry across the
+# water
+[[line]]
+kind = 'major'
+classes = [2]
+colour = 5
+px = 1
+
+[[line]]
+kind = 'highway'
+classes = [1]
+colour = 23
+px = 1
+
+[[line]]
+kind = 'bridge'
+classes = [1, 2, 3, 4]
+bridges = true
+min_length_m = 300.0
+decks = true
+colour = 23
+px = 1
+
+# Where each landmark that is not a bridge stands, a dot `px` pixels a side
+[landmark]
+colour = 7
+px = 1
+
+# Each kind's colour at night (render/art/daytime.toml's overlay.map 1; a time
+# between takes the day's and the night's mixed), as 'rrggbb': the map's dark
+# times' own colours, darker than the palette goes, as the HUD's are its own
+# (render/map_view.cul's KINDS). Every kind above has one.
+[night]
+beyond = '0b0e16'
+land = '1c1f29'
+shore = '2d5a8a'
+water = '0e1e3c'
+pavement = '3b3f4f'
+major = '575e78'
+highway = 'c08a3e'
+bridge = 'c08a3e'
+runway = 'e6e8ee'
+landmark = '7fd0e8'

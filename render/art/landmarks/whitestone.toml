@@ -1,0 +1,70 @@
+# The Bronx-Whitestone Bridge: x from the Bronx to Queens. Towers of two
+# plain legs 115 m, 701 m apart; the thin girder deck (its trusses taken off)
+# at 42 m, hung over the side spans (224 m) too.
+#
+# On the middle of its bridge roads (roads.bin, class 5) between its towers,
+# and along them.
+name = "Bronx-Whitestone Bridge"
+at = [40.802053, -73.829748]
+angle = -63.94
+kind = "suspension"
+main = 701
+side = 224
+
+# Three lanes each way with hardly a shoulder, a narrow steel median
+# barrier, a low steel railing right outside the edge lines, and outside it
+# a band of the suspenders and lamps (photographed from the main cable:
+# Commons "LED Lights Installed at Bronx-Whitestone Bridge
+# (26383711714).jpg"). Its walks became lanes in the 1940s; no walks
+# (Wikipedia, Bronx-Whitestone Bridge).
+[deck]
+width = 23
+z = [42, 45.5]
+look = "grey_green"
+roadways = [
+  # three lanes of about 11 ft (3.35 m) (estimated: the approaches' were
+  # widened to 12 ft, Wikipedia)
+  { y = -5.35, width = 10.1, lanes = 3, way = 1 },
+  { y = 5.35, width = 10.1, lanes = 3, way = -1 },
+]
+strips = [
+  # the median barrier (the photograph above); its size estimated
+  { y = 0, width = 0.6, z = [0, 0.8], look = "steel" },
+  # the railings outside the edge lines (the photograph above); estimated
+  { y = -10.55, width = 0.2, z = [0, 1.0], look = "steel" },
+  { y = 10.55, width = 0.2, z = [0, 1.0], look = "steel" },
+]
+
+[approach]
+ends = [[[690, 0, 4]], [[560, 0, 12]]]
+look = "steel"
+
+[tower]
+type = "legged"
+legs = [-11.3, 11.3]
+foot = [7, 6]
+head = [5, 5]
+top = 115
+struts = [[106, 115, 5], [34, 40, 5]]
+look = "grey_green"
+
+[cables]
+y = [-11.3, 11.3]
+top = 113
+low = 50
+anchor = 42
+segments = 8
+radius = 0.6
+look = "grey_green"
+
+[anchorage]
+length = 55
+width = 34
+look = "stone"
+
+# At night (render/art/landmarks/README.md, [lights]): the necklace of cool
+# white lamps along the main cables, and the deck's lamps along its edges,
+# the highways' orange (render/art/lights.toml's street lamps)
+[lights]
+cables = { every = 20, colour = { mix = [27, 12], t = 0.3 } }
+deck = { every = 40, colour = 25 }

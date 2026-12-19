@@ -1,0 +1,52 @@
+# The Woolworth Building: cream terra cotta, a 115 m block round its light
+# courts, the tower on Broadway (east) set back twice to the copper pyramid
+# and its lantern, 241 m.
+name = "Woolworth Building"
+at = [40.7124, -74.0083]
+bins = [1087167]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 115]
+look = "whitewall"
+tint = 2
+
+# the tower, 16 m east of the middle
+[[part]]
+kind = "group"
+at = [16, 0]
+
+[[part.part]]
+kind = "prism"
+ring = { square = 26 }
+z = [115, 175]
+look = "whitewall"
+tint = 2
+
+[[part.part]]
+kind = "prism"
+ring = { square = 22 }
+z = [175, 200]
+look = "whitewall"
+tint = 2
+
+[[part.part]]
+kind = "prism"
+ring = { square = 18 }
+z = [200, 213]
+look = "whitewall"
+tint = 2
+
+[[part.part]]
+kind = "loft"
+ring = { square = 18 }
+upper = { square = 5 }
+z = [213, 233]
+look = "verdigris"
+
+[[part.part]]
+kind = "mast"
+radius = [1.4, 0.3]
+z = [233, 241]
+look = "verdigris"

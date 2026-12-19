@@ -1,0 +1,6 @@
+source = "made of roads.bin, water.bin, buildings.bin and buildings_out.bin"
+buildings = 2763871
+blocks = 101928
+on_road_or_water = 1157
+found_no_block = 9
+area = "f42bee69a16d"

@@ -1,0 +1,81 @@
+# One of the Goethals Bridge's two spans (the replacement, 2017), the south
+# (the I-278 carriageway to Staten Island, on the right): its towers 274 m
+# apart, each two legs leaning in to the head at 83 m (the aircraft's
+# limit), standing in the Arthur Kill; the deck 16 m wide at 42 to 45 m (the
+# channel's clearance of 138 ft), hung from them by eight stays a side, on
+# over the side spans and down to the shores on piers.
+#
+# On its carriageway's line in OpenStreetMap (© OpenStreetMap contributors),
+# the middle of the Arthur Kill between the shores of the water polygons. The
+# approaches' stations measured once along that line: the line down from the
+# deck's top at 6 per cent to the marsh at 3 m.
+name = "Goethals Bridge, south span"
+at = [40.633903, -74.194721]
+angle = -35.1
+kind = "cable_stayed"
+main = 274
+side = 153
+
+# Three 12 ft lanes, a 12 ft shoulder on the right and a 5 ft one on the
+# left, 53 ft (16.15 m) between the barriers (HNTB, "Goethals Bridge
+# Replacement Program"); no walk.
+[deck]
+# 53 ft between the barriers (HNTB) and the barriers (estimated)
+width = 17.4
+z = [42, 45]
+look = "concrete"
+roadways = [
+  # three 12 ft lanes between the 5 ft and the 12 ft shoulders (HNTB)
+  { y = 1.05, width = 11.0, lanes = 3, way = 1 },
+]
+strips = [
+  # the barriers along the edges, as the north span's (photographed:
+  # Commons "Goethals Br empty walkway jeh.jpg"); their size estimated
+  { y = -8.35, width = 0.55, z = [0, 1.07], look = "concrete" },
+  { y = 8.35, width = 0.55, z = [0, 1.07], look = "concrete" },
+]
+
+# each station [beyond the deck's end, across, height], west then east
+[approach]
+ends = [
+  [
+    [293, 0.1, 27.4],
+    [367, 0.6, 23.0],
+    [441, 4.9, 18.5],
+    [535, 16.4, 12.9],
+    [606, 29.7, 8.5],
+    [676, 47.1, 4.2],
+    [695, 52.0, 3.0],
+  ],
+  [
+    [20, 0.0, 43.3],
+    [93, 0.2, 39.0],
+    [166, 2.0, 34.6],
+    [238, 5.4, 30.3],
+    [311, 10.0, 25.9],
+    [588, 35.2, 9.2],
+    [691, 44.6, 3.0],
+  ],
+]
+look = "concrete"
+piers = { every = 60, size = 3, look = "concrete" }
+
+[tower]
+type = "legged"
+legs = [-8.5, 8.5]
+foot = [5, 4]
+head = [3.5, 3]
+lean = 3
+top = 83
+struts = [[60, 64, 3]]
+look = "concrete"
+pier = { top = 6, look = "concrete" }
+
+[stays]
+y = [-8.5, 8.5]
+count = 8
+from = [48, 80]
+main = [25, 130]
+side = [25, 120]
+radius = 0.3
+look = "white"

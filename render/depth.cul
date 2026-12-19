@@ -1,0 +1,74 @@
+# What is drawn over the ground, each in front of the ground's own mesh by
+# Scene's depth bias (slope, units: mat.depth_bias, glPolygonOffset's
+# factor and units) rather than lifted off it or cut into it, in one order
+# from the ground up:
+#
+#   road_layer(n)   render/road_field.cul's LAYERS over a near tile's ground
+#   MARKS           the lane markings on the roads (render/road_paint.cul),
+#                   and on the bridges' decks with them
+#   TREE_SHADOWS    the street trees' shadows near the eye
+#                   (render/standing_trees.cul), darkening the roads and
+#                   their markings
+#   TAXIWAYS        the taxiways and aprons (render/pavement.cul)
+#   runway(rank)    a runway's pavement and markings (render/runways.cul),
+#                   the longer of two crossing runways in front, so its
+#                   markings run through the crossing as on the airport
+#   on_runways(n)   what lies on the runways in front of all of them: the
+#                   airports' lights, an aircraft's shadow, the clouds'
+#
+# Each is in front of the one before it, in its slope and in its units. The
+# street lamps (LAMPS, render/lamps.cul) stand by the roads, not on the
+# airports' pavement: in front of the roads and their markings only
+# (tests/render/test_depth.cul).
+
+import fields from './road_field.cul'
+
+# (slope, units) of one step in front of the surface behind
+let STEP = (-1.0, -4.0)
+
+# The depth bias `n` steps of STEP in front of the ground
+fn steps(n) {
+  (STEP[0] * to_float(n), STEP[1] * to_float(n))
+}
+
+# The depth bias of the `n`th of the road layers: the ground's own mesh
+# again, at its very depths, so with no slope, each a unit in front of the
+# last
+fn road_layer(n) {
+  (0.0, -to_float(n + 1))
+}
+
+# The lane markings: a step of STEP in its slope, so they hold over the road
+# seen at a slant as every marking on the ground does, and a unit in front
+# of the last of the road layers in its units, so they hold seen from
+# overhead, where the slope is none
+let MARKS = (STEP[0], road_layer(fields.LAYERS.size() - 1)[1] - 1.0)
+
+# The street trees' shadows: as the lane markings in their slope, a unit in
+# front of them in its units
+let TREE_SHADOWS = (MARKS[0], MARKS[1] - 1.0)
+
+# The taxiways and aprons, and the shortest runway at an airport after
+# them, in steps of STEP (the depths they were tuned at)
+let TAXIWAY_STEPS = 2
+let RUNWAY_STEPS = 3
+let TAXIWAYS = steps(TAXIWAY_STEPS)
+
+# A runway's pavement, `rank` its place by length at its airport (the
+# shortest 0)
+fn runway(rank) {
+  steps(RUNWAY_STEPS + rank)
+}
+
+# What lies on the runways: a step in front of the runway of rank `most`,
+# the most any runway has
+fn on_runways(most) {
+  runway(most + 1)
+}
+
+# The street lamps, as a marking on the ground is in its slope and four
+# steps in its units: far off a step of the depth is metres, and a lamp a
+# few metres over the ground would come and go behind it as the eye moves
+let LAMPS = (STEP[0], STEP[1] * 4.0)
+
+export {STEP, steps, road_layer, MARKS, TREE_SHADOWS, TAXIWAYS, runway, on_runways, LAMPS}

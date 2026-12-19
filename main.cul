@@ -1,0 +1,311 @@
+# Flight Break in NY: the game's way in.
+#
+#   culebra --jit main.cul [--seed N] [--bot] [--mute] [--fullscreen]
+#     [--scale 2] [--shots DIR] [--at LAT,LON [--alt FT] [--heading DEG]]
+#     [--startup [--settle]] [--lang ja]
+#   culebra --jit main.cul --check-scenery PATH
+#
+# The title, the flight's settings and the flights they set, back to the
+# title or the settings from a flight's debrief: the way
+# there is ui/flow.cul, drawn by ui/title_screen.cul, a
+# flight's screen ui/flight.cul. The scenery is made at the first flight
+# and kept for the next at the same time of day, its sky set again for each;
+# a flight at another time takes a new one (render/scenery.cul). A scenery's
+# detail or a screen chosen in the settings other than the one drawn starts
+# the game again in place of this process, at the title, to draw it
+# (ui/restart.cul; culebra's Proc.exec). The player's scenery packages are
+# read at each flight's start: what they hold changed, the scenery is made
+# again over them (render/package_marks.cul).
+
+import lens from './render/lens.cul'
+import scenerym from './render/scenery.cul'
+import bindings from './input/bindings.cul'
+import controls from './input/controls.cul'
+import flowm from './ui/flow.cul'
+import titlem from './ui/title_screen.cul'
+import loading from './ui/loading.cul'
+import screenm from './ui/flight.cul'
+import stamp from './ui/stamp.cul'
+import settings from './ui/settings.cul'
+import restart from './ui/restart.cul'
+import profile from './render/profile.cul'
+import marks from './render/package_marks.cul'
+import voicem from './audio/voice.cul'
+
+let spec = {
+  name: 'flight-break',
+  args: [
+    {
+      name: 'seed',
+      type: 'Long',
+      default: -1,
+      doc: "the first flight's wind and sky, each next one's on (default from the clock)",
+    },
+    {
+      name: 'bot',
+      type: 'Bool',
+      default: false,
+      doc: 'the bot flies from the start (6 takes over or hands back)',
+    },
+    {name: 'mute', type: 'Bool', default: false, doc: 'no sound'},
+    {name: 'fullscreen', type: 'Bool', default: false, doc: 'start fullscreen'},
+    {
+      name: 'startup',
+      type: 'Bool',
+      default: false,
+      doc: "quit once the first flight's first frame is shown, saying how long each step to it took from the start (with --at, as without it the title waits for a flight to be chosen; dev/startup.cul)",
+    },
+    {
+      name: 'settle',
+      type: 'Bool',
+      default: false,
+      doc: "with --startup, after the first frame keep drawing with the flight held still until the scenery has made all the eye calls for, saying how long each part took (dev/startup.cul --settle)",
+    },
+    {
+      name: 'scale',
+      type: 'Long',
+      default: 1,
+      doc: "window points a standard frame's pixel at the start (the frame follows the window, its dots whole)",
+    },
+    {
+      name: 'shots',
+      type: 'String',
+      default: '',
+      doc: "where \\ saves a screenshot (default the player's own data's place)",
+    },
+    {
+      name: 'at',
+      type: 'String',
+      default: nil,
+      doc: 'fly first in the air over lat,lon (degrees, as a map app copies them), the settings kept as they were',
+    },
+    {
+      name: 'alt',
+      type: 'Float',
+      default: nil,
+      doc: "with --at: feet above sea level (default the settings')",
+    },
+    {
+      name: 'heading',
+      type: 'Float',
+      default: nil,
+      doc: "with --at: degrees from true north (default the settings')",
+    },
+    {
+      name: 'check-scenery',
+      type: 'String',
+      default: nil,
+      doc: 'check the scenery package at PATH (a folder or a zip) as a flight reads it, say what of it is passed over and why, and quit (1 if any is)',
+    },
+    {
+      name: 'lang',
+      type: 'String',
+      default: nil,
+      doc: "the language the game is in: a table of ui/i18n/ (en, ja); default the title's, kept",
+    },
+  ],
+}
+let a = Args.parse(Sys.argv, spec)
+# (a name with a hyphen is a field of that name: a['check-scenery'])
+let check = a['check-scenery']
+if check != nil {
+  let got = marks.check(check)
+  for p in got.landmarks {
+    println("{p.ref}: {p.mark.parts.size()} parts")
+  }
+  for c in got.checkpoints {
+    println("{c.ref}: {c.name} at {c.lat}, {c.lon}")
+  }
+  for w in got.warnings {
+    IO.eprintln(w)
+  }
+  println("{check}: {got.landmarks.size()} landmarks and {got.checkpoints.size()} checkpoints read, {got.warnings.size()} passed over")
+  Sys.exit(got.warnings.empty() ? 0 : 1)
+}
+# with --startup, the steps to the first flight's first frame: (name, seconds
+# from the process's start as it ended)
+let steps = []
+fn step(name) {
+  steps.push((name, Time.monotonic())) if a.startup
+}
+# a start in the air the arguments set, refused before the window opens
+let at = try {
+  if a.at == nil {
+    throw '--alt and --heading go with --at' if a.alt != nil || a.heading != nil
+    nil
+  } else {
+    settings.air_at(settings.load(), a.at, a.alt, a.heading)
+  }
+} catch e {
+  IO.eprintln("error: {e}")
+  Sys.exit(2)
+}
+# --settle: frames drawn after the first, the flight held still (no time
+# passes in it), until the scenery's making has no part pending
+# (render/budget.cul's pending) or SETTLE_S has gone; then
+# "settle 6.12 s, 371 frames: city 6.12, windows-outlines 2.30", each part's
+# seconds from the first frame to the end of the last frame it was pending
+# in, one never pending left out, and "unsettled" before the parts still
+# pending at the end; then the seconds each part's making (and the choosing)
+# took in those frames, in all
+let SETTLE_S = 120.0
+fn settle(view, screen, scenery) {
+  let t0 = Time.monotonic()
+  let last = {}
+  let spent = {}
+  mut frames = 0
+  mut pending = scenery.making.pending()
+  while !pending.empty() && Time.monotonic() - t0 < SETTLE_S {
+    screen.frame(0.0)
+    view.present()
+    frames += 1
+    for name, ms in screen.made {
+      spent[name] = spent.get(name, 0.0) + ms
+    }
+    pending = scenery.making.pending()
+    for name in pending {
+      last[name] = Time.monotonic() - t0
+    }
+  }
+  let took = last.values().reduce(0.0, |m, s| Math.max(m, s))
+  let parts = last.keys().map(|name| "{name} {last[name]:.2f}")
+  let left = pending.empty() ? '' : " unsettled {pending.join(', ')}"
+  println("settle {took:.2f} s, {frames} frames: {parts.join(', ')}{left}")
+  let made = spent.keys().map(|name| "{name} {spent[name] / 1000.0:.2f}")
+  println("  making, s in all: {made.join(', ')}")
+}
+
+# the standard's frame, whatever the screen: a fine one's 1920 x 1080 would
+# not go whole into a 1080p screen's window; its frame follows the window
+# made larger (render/lens.cul's fitted)
+let view = Scene.View.new(
+  lens.OPEN_W * a.scale,
+  lens.OPEN_H * a.scale,
+  'Flight Break in NY',
+)
+step('window')
+view.resizable(true)
+view.fullscreen(true) if a.fullscreen
+let seed = a.seed >= 0 ? a.seed : to_long(Time.now().unix()) % 1000000
+# the devices' actions, the menus' and the flights' alike
+let input = controls.Input(dir: bindings.user_dir())
+# the landmarks and checkpoints of the player's scenery packages, laid at
+# each flight's start, or as the start's search opens if before
+let packages = marks.Kept()
+# the flow holds the game's text (and so the fonts it is drawn in), in the
+# language the title's row has, its callouts in the voice the row under it
+# has of those recorded
+let flow = flowm.Flow(
+  input,
+  view,
+  lang: a.lang,
+  voices: voicem.languages(),
+  seed:,
+  at:,
+  packages:,
+)
+let titles = titlem.TitleScreen(view, flow.text)
+mut scenery = nil
+mut screen = nil
+mut last = view.time()
+while !view.closing() && !flow.quit && !flow.restart {
+  mut now = view.time()
+  if screen == nil {
+    flow.frame(now - last)
+    # every frame is presented, the one a flight is chosen in too: what was
+    # pressed in it is used up there, not read again by the flight
+    let f = flow.take_flight()
+    if f == nil {
+      titles.draw(flow, now)
+    } else {
+      # the flight chosen: its card shown at once, as its scenery and screen
+      # are made, and drawn again for the frame presented after them, till
+      # the flight's first
+      let card = loading.card(flow.text, f)
+      titles.loading(card)
+      view.present()
+      step('card')
+      # a scenery is made in one time's light (render/scenery.cul) over the
+      # packages' landmarks: a flight at another time, or with the packages
+      # changed, takes another
+      let laid = packages.now()
+      # (what a laying passes over told once, by the first scenery over it)
+      let changed = scenery?.laid?.key != laid.key
+      if changed {
+        for w in laid.warnings {
+          IO.eprintln("scenery: {w}")
+        }
+      }
+      if scenery != nil && (scenery.time != f.time || changed) {
+        scenery.unload()
+        scenery = nil
+      }
+      if scenery == nil {
+        scenery = scenerym.Scenery(
+          view,
+          clouds: f.clouds,
+          seed: f.seed,
+          fit: true,
+          time: f.time,
+          look: f.look,
+          laid:,
+        )
+      } else {
+        scenery.sky(f.clouds, f.seed)
+        scenery.film(f.look)
+      }
+      step('scenery')
+      screen = screenm.Screen(
+        view,
+        f.setup,
+        tier: f.tier,
+        approach_guide: f.approach_guide,
+        bot: a.bot,
+        mute: a.mute,
+        stats: f.stats,
+        input:,
+        scenery:,
+        text: flow.text,
+        shots: a.shots == '' ? stamp.shots_dir() : a.shots,
+      )
+      step('screen')
+      titles.loading(card)
+      # the time the making took is not the flight's
+      now = view.time()
+    }
+  } else {
+    screen.frame(now - last)
+    flow.keep_guide(screen.play.approach_guide)
+    if a.startup {
+      view.present()
+      step('frame')
+      # "startup 3.43 s: window 0.30, card 0.02, scenery 1.42, screen 0.27,
+      # frame 1.42", each step from the one before (the window from the
+      # process's start, the loading card with the input's, the flow's and the
+      # title's making before it); what quitting takes after is not the start's
+      mut from = 0.0
+      let parts = []
+      for (name, t) in steps {
+        parts.push("{name} {t - from:.2f}")
+        from = t
+      }
+      println("startup {from:.2f} s: {parts.join(', ')}")
+      settle(view, screen, scenery) if a.settle
+      Sys.exit(0)
+    }
+    if screen.outcome != nil {
+      screen.stop()
+      flow.back(screen.outcome)
+      screen = nil
+    }
+  }
+  last = now
+  view.present()
+}
+screen?.stop()
+if flow.restart {
+  Proc.exec(
+    restart.command(Sys.executable, Sys.script, Sys.argv, flow.text.code),
+    env: restart.env(settings.drawn_of(flow.settings), profile.NAME),
+  )
+}

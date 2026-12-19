@@ -1,0 +1,44 @@
+# Indian Point at Buchanan, on the Hudson: two concrete containments, 44 m
+# (144 ft) across, their walls 47.5 m (156 ft) above grade and hemispherical
+# domes over them to 69 m (Consolidated Edison's description, in the NRC's
+# docket), and between them Unit 1's steel sphere, the top of it showing over
+# its building. Where the domes stand and how wide Unit 1's is are from New
+# York State's orthophoto; how high it rises, from the shadows beside the
+# others (an estimate). The frame is at the south-west containment, x east.
+# Each stands on the terrain under its middle: the plant's graded yard, where
+# the outline's edge reaches down the bank toward the river. The concrete is
+# weathered as pale as the stone.
+name = "Indian Point"
+at = [41.269249, -73.953100]
+angle = 0
+ground = 8.1
+
+[[part]]
+kind = "prism"
+ring = { ngon = 24, radius = 21.9 }
+z = [0, 47.5]
+ground = "terrain"
+ground_at = [0, 0]
+look = "stone"
+roof = { dome = 21.6, look = "stone" }
+
+[[part]]
+kind = "prism"
+at = [135.1, 128.1]
+ring = { ngon = 24, radius = 21.9 }
+z = [0, 47.5]
+ground = "terrain"
+ground_at = [0, 0]
+look = "stone"
+roof = { dome = 21.6, look = "stone" }
+
+# Unit 1
+[[part]]
+kind = "prism"
+at = [107.9, 36.0]
+ring = { ngon = 24, radius = 27.8 }
+z = [0, 12]
+ground = "terrain"
+ground_at = [0, 0]
+look = "grey"
+roof = { dome = 23, look = "grey" }

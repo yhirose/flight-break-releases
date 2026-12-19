@@ -1,0 +1,157 @@
+# The ground beyond the flyable area on screen: each node
+# of world/far.cul within reach of the eye is one mesh (render/far_mesh.cul)
+# wearing its image (tools/ground_far.cul), its slopes lit as the area's
+# terrain's are. Nodes come into reach nearest first within the frame's share
+# of render/budget.cul's time, a step for a node's mesh, one for each of its
+# image's (render/terrain.cul's Coming) and one to put the two on screen, and
+# go once the eye leaves them behind, so what is held follows the distance the
+# eye sees. A start or a warp makes all of them at once.
+#
+#   let beyond = Far(view, light, root)    # light: render/daytime.cul's, a time's
+#   beyond.choose(eye, fwd)    # every frame, the eye in the world
+#   beyond.make(until)    # then, until a deadline (render/budget.cul)
+
+import data from '../world/data.cul'
+import far from '../world/far.cul'
+import budget from './budget.cul'
+import detail from './detail.cul'
+import far_mesh from './far_mesh.cul'
+import ground from './ground.cul'
+import lens from './lens.cul'
+import space from './space.cul'
+import terrain from './terrain.cul'
+
+# A node is made once it comes within REACH of the eye, as far as the data
+# goes past the area but no farther than a pixel can be (render/lens.cul's
+# REACH, the machine's far plane's: past the data on the Mac and the PC), and
+# kept until it is KEEP away.
+let REACH = Math.min(far.MARGIN, lens.REACH)
+let KEEP = REACH + far.NODE / 2.0
+
+class Far {
+  # `root` the node its meshes hang from (a node, or the view itself)
+  new(@view, @light, @root) {
+    let held = data.far_heights(data.load('far_heights.bin'))
+    @heights = held.heights
+    # the ground drawn here, as asked of a point (a cloud's shadow's)
+    @ground = far.Ground(held)
+    @nodes = held.nodes.map(fn (node) {
+      {
+        x0: node.x0,
+        y0: node.y0,
+        mut mat: nil,
+        # on its way on screen: its mesh, then its image (terrain's Coming)
+        mut mesh: nil,
+        mut coming: nil,
+        mut tex: nil,
+        mut shown: nil,
+        mut d: 0.0,
+      }
+    })
+    # the nodes wanted and not on screen, nearest first
+    @missing = []
+    @warped = true
+  }
+
+  # how wrong the screen is where the ground beyond most wants making
+  # (render/budget.cul's rank): a HOLE while a node within the far plane's
+  # distance of the eye has nothing on screen; the farther ones, in view only
+  # toward its sides, wait their turn with what only makes the screen finer
+  wrong() {
+    !@missing.empty() && @nodes[@missing[0]].d <= lens.FAR
+      ? budget.HOLE
+      : budget.FINER
+  }
+
+  get ground() {
+    @ground
+  }
+
+  warp() {
+    @warped = true
+  }
+
+  # Which nodes the eye at world `eye` (x, y, z) wants; those it left go.
+  choose((ex, ey, _), _fwd) {
+    let missing = []
+    for k, node in @nodes.enumerate() {
+      node.d = detail.distance((ex, ey, 0.0), node.x0, node.y0, far.NODE)
+      if node.shown != nil {
+        self.let_go(node) if node.d > (@warped ? REACH : KEEP)
+      } else if node.d <= REACH {
+        missing.push(k)
+      } else {
+        self.forget(node)
+      }
+    }
+    @missing = missing.sorted_by(|k| @nodes[k].d)
+  }
+
+  make(until) {
+    let until = @warped ? Math.inf : until
+    @warped = false
+    mut at = 0
+    while at < @missing.size() && Time.monotonic() < until {
+      let k = @missing[at]
+      let node = @nodes[k]
+      if node.mesh == nil {
+        node.mesh = far_mesh.mesh(node.x0, node.y0, (@heights)(k))
+      } else if node.tex == nil {
+        node.coming ??= terrain.Coming(far.image(k))
+        node.tex = node.coming.step(|img| terrain.ground_texture(@view, img))
+      } else {
+        self.put(node)
+        at += 1
+      }
+    }
+    @missing = @missing.slice(at, @missing.size())
+  }
+
+  # a node's mesh and image, made, on screen
+  put(node) {
+    node.mat ??= terrain.imaged_material(@view)
+    node.mat.texture(node.tex)
+    let half = far.NODE / 2.0
+    let (x, y, z) = space.scene(node.x0 + half, node.y0 + half, 0.0)
+    let m = node.mesh
+    let shown = @root.add_mesh().move(x, y, z).material(node.mat)
+    shown.load(
+      m.positions,
+      m.indices,
+      uvs: m.uvs,
+      colours: ground.colours(m.normals, @light),
+    )
+    node.shown = {drawn: shown, tris: m.index_count / 3, r: m.r}
+    self.forget(node)
+  }
+
+  # what a node not on screen made on its way there, let go
+  forget(node) {
+    node.mesh = nil
+    node.coming = nil
+    node.tex = nil
+  }
+
+  let_go(node) {
+    @view.remove(node.shown.drawn)
+    node.mat.texture(nil)
+    node.shown = nil
+  }
+
+  # What Scene may draw: each node on screen as {x, y, z, r, tris}, its place
+  # in the world and the radius culling takes of it.
+  shown() {
+    let half = far.NODE / 2.0
+    @nodes
+      .filter(|n| n.shown != nil)
+      .map(|n| {
+        x: n.x0 + half,
+        y: n.y0 + half,
+        z: 0.0,
+        r: n.shown.r,
+        tris: n.shown.tris,
+      })
+  }
+}
+
+export {Far}

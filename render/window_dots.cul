@@ -1,0 +1,196 @@
+# The lit windows of the buildings seen from afar as dots:
+# past the facades' tiles a wall is drawn in its colours alone, the mean of
+# its windows lit and dark (render/facade.cul's night_far), and a lit window
+# comes back as a dot of its light on the walls the city draws there, as
+# render/window_lights.cul draws them: the real outlines' walls
+# (render/city.cul's walls_of) where it draws those, the faces of the boxes
+# made ahead (render/boxes.cul) past them. Values only:
+# draws nothing, tests read it.
+#
+#   dots(boxes, keep)             # [x, y, z, light, nx, ny, ...] of the boxes'
+#   outline_dots(buildings, keep) # or the buildings' lit windows kept
+#   walls_dots(outline_walls(buildings), keep)  # the same, the walls kept
+#
+# A wall (a box's face, or an edge of a building's outline) of a style with
+# windows, its floors [windows.far]'s `min_m` tall or more, has as many lit windows as its bays across (facade.TILE_M a bay) by
+# its floors, times the style's share lit (lights.toml's [windows.style]),
+# and their light, facade.lit_m2's a window. A level keeps `keep` dots of
+# each square metre of it (FAR's levels: [windows.far]'s `light` over a dot's
+# width squared): a number of dots whose fraction is drawn from the wall's
+# own stream, so a wall keeps at a level every dot it keeps at a coarser
+# one (a far tile's dots are some of a near one's), each
+# dot somewhere on the wall on a floor's middle, in a light drawn as a wall's
+# lit window draws its own (lamps.light_of), `offset_m` out of the wall so
+# that it is not lost in it, and facing out of the wall as it does, so that
+# it is not seen past the wall's edge from behind (render/dot_squares.cul).
+
+import counter from '../sim/counter.cul'
+import footings from '../world/footings.cul'
+import city from './city.cul'
+import facade from './facade.cul'
+import lamps from './lamps.cul'
+
+# [windows.far], each level with the dots it keeps of a square metre of lit
+# windows' light: `light` of it again, in dots its width a side
+let ART = lamps.look().windows.far
+let FAR = {
+  ...ART,
+  levels: ART.levels.map(|l| {...l, keep: ART.light / (l.width * l.width)}),
+}
+# the light of a lit window of each style with windows, m2
+let LIT_M2 = lamps
+  .look()
+  .windows
+  .style
+  .keys()
+  .map(|style| (style, facade.lit_m2(style)))
+  .to_object()
+
+# The stream of face `f` of the box centred at (cx, cy): the same box, the
+# same dots, whatever tile or level draws it
+fn face_key(cx, cy, f) {
+  let key = counter.draw(
+    to_long(Math.floor(cx * 10.0)),
+    to_long(Math.floor(cy * 10.0)),
+  )
+  counter.draw(key, f)
+}
+
+# How many dots a face of `light` m2 of lit windows keeps at `keep`:
+# `light * keep` whole, and one more with the chance of what is left, drawn
+# once for the face
+fn kept(light, keep, key) {
+  to_long(Math.floor(light * keep + counter.uniform(key, 0)))
+}
+
+# The windows of `style` lit afar (lights.toml's [windows.style]), or nil where a wall
+# from z0 to z1 has no dots: a style with no windows, or too low a wall
+# (lamps.dots_on)
+fn lit_style(style, z0, z1) {
+  let w = lamps.look().windows.style.get(style, nil)
+  w == nil || !lamps.dots_on(z0, z1) ? nil : w
+}
+
+# Onto `out`, the dots the wall from (x0, y0) to (x1, y1), `len` long, facing
+# out along (nx, ny), from z0 to z1, of `style` (its windows `w`, lit_style's) keeps at
+# `keep`, drawn from the stream `key`
+fn wall(out, x0, y0, x1, y1, len, nx, ny, z0, z1, style, w, key, keep) {
+  let tall = z1 - z0
+  let floors = Math.max(1, to_long(Math.round(tall / facade.TILE_M)))
+  let floor_m = tall / floors
+  let light = len / facade.TILE_M * floors * w.share * LIT_M2[style]
+  for i in 0..kept(light, keep, key) {
+    let t = counter.uniform(key, 3 * i + 1)
+    let fl = Math.min(
+      floors - 1,
+      to_long(Math.floor(counter.uniform(key, 3 * i + 2) * floors)),
+    )
+    out.extend([
+      x0 + t * (x1 - x0) + nx * FAR.offset_m,
+      y0 + t * (y1 - y0) + ny * FAR.offset_m,
+      z0 + (fl + 0.5) * floor_m,
+      lamps.light_of(style, counter.draw(key, 3 * i + 3)),
+      nx,
+      ny,
+    ])
+  }
+}
+
+# [x, y, z, light, nx, ny, ...] (ds.DOT numbers a dot) of the lit windows
+# `boxes` (city.Stood's, or Sorting's: {cx, cy, ux, uy, hu, hv, z0, z1,
+# style}) keep at `keep`, in world metres, `light` an index of
+# lamps.look().window_lights, (nx, ny) the way the face it is on faces
+fn dots(boxes, keep) {
+  let out = []
+  return out if keep <= 0.0
+  for b in boxes {
+    # its floors start a plinth over its foot, its lowest building's (city
+    # foot: none off the ground has windows, a canopy has no walls and a
+    # skybridge is a storey)
+    let z0 = b.z0 + footings.PLINTH_M
+    let w = lit_style(b.style, z0, b.z1)
+    continue if w == nil
+    # the corners counter-clockwise and each wall's outward normal, as
+    # city.box has them
+    let (ax, ay, bx, by) = (b.ux * b.hu, b.uy * b.hu, -b.uy * b.hv, b.ux * b.hv)
+    let c = [
+      (b.cx - ax - bx, b.cy - ay - by),
+      (b.cx + ax - bx, b.cy + ay - by),
+      (b.cx + ax + bx, b.cy + ay + by),
+      (b.cx - ax + bx, b.cy - ay + by),
+    ]
+    let normals = [(b.uy, -b.ux), (b.ux, b.uy), (-b.uy, b.ux), (-b.ux, -b.uy)]
+    for f in 0..4 {
+      let ((x0, y0), (x1, y1)) = (c[f], c[(f + 1) % 4])
+      let (nx, ny) = normals[f]
+      let key = face_key(b.cx, b.cy, f)
+      let len = 2.0 * (f % 2 == 0 ? b.hu : b.hv)
+      wall(out, x0, y0, x1, y1, len, nx, ny, z0, b.z1, b.style, w, key, keep)
+    }
+  }
+  out
+}
+
+# The real outlines' walls of those of `buildings` (world/data.cul's) that
+# have dots, as the city raises them (city.walls_of; a canopy has none):
+# [{pts (the building's own), z0 (where its floors start, at the ground:
+# walls_of's contact), z1, style, w (lit_style's), at (the stream
+# its walls' are drawn from)}], all outline_dots reads of them, so a tile's
+# are made once for the dots of every level (render/window_worker.cul's make)
+fn outline_walls(buildings) {
+  let out = []
+  for b in buildings {
+    # none as tall as min_m: its walls rise its floors over where it meets the
+    # ground at most (city.walls_of's contact), and need not be worked out
+    continue if facade.floors_of(b) * facade.TILE_M + city.BELOW_M < FAR.min_m
+    let ws = city.walls_of(b)
+    continue if ws == nil || ws.slab
+    let w = lit_style(ws.style, ws.contact, ws.z1)
+    continue if w == nil
+    out.push({
+      pts: b.pts,
+      z0: ws.contact,
+      z1: ws.z1,
+      style: ws.style,
+      w,
+      at: counter.draw(b.bin, 0),
+    })
+  }
+  out
+}
+
+# The dots of `walls` (outline_walls') kept at `keep`, as dots has them, each
+# wall's stream its building's and its edge's
+fn walls_dots(walls, keep) {
+  let out = []
+  return out if keep <= 0.0
+  for o in walls {
+    city.edges(o.pts, fn (k, ax, ay, bx, by, nx, ny, len) {
+      let key = counter.draw(o.at, k)
+      wall(
+        out,
+        ax,
+        ay,
+        bx,
+        by,
+        len,
+        nx,
+        ny,
+        o.z0,
+        o.z1,
+        o.style,
+        o.w,
+        key,
+        keep,
+      )
+    })
+  }
+  out
+}
+
+# The same of buildings on their real outlines' walls
+fn outline_dots(buildings, keep) {
+  keep <= 0.0 ? [] : walls_dots(outline_walls(buildings), keep)
+}
+
+export {FAR, dots, outline_walls, walls_dots, outline_dots}

@@ -1,0 +1,78 @@
+# Land cover of the whole area: USGS NLCD 2021 (public domain, MRLC), a class
+# per 30 m cell of the local plane. Written to world/data/landcover.bin.
+#
+#   culebra --jit tools/landcover.cul [--refresh]
+#
+# landcover.bin, little-endian: u32 nx, u32 ny, f32 x0, f32 y0, f32 step,
+# then nx * ny u8 NLCD class codes (11 water, 21..24 developed from open
+# space to high intensity, 31 barren, 41 deciduous, 42 evergreen, 43 mixed,
+# 52 shrub, 71 grass, 81 pasture, 82 crops, 90 woody wetland, 95 herbaceous
+# wetland), or 0 where NLCD has no data (out at sea, beyond its extent south
+# of JFK: the water polygons say what is there, tools/water.cul). Cell
+# (i, j) covers x0 + step * i .. +step, y0 + step * j .. +step (south row
+# first) and takes the class of the NLCD cell its centre is in.
+#
+# MRLC serves the data in Web Mercator at 30 m. Its WCS cannot cut that
+# projection ("Unable to map projection"), so the cells come from the WMS
+# as the styled PNG: the requests are aligned to the source's own pixel grid
+# and drawn 1:1, so every source cell is one pixel, and the class is read
+# back from the legend colour. The PNG is transparent where there is no
+# data, so that any other colour (a white blank, an error drawn in) stops
+# the conversion. An answer left wholly transparent reads as no data here;
+# tools/ground_check.cul fails it where it lies on land (the cached PNG then
+# wants `--refresh`).
+
+import geo from '../world/geo.cul'
+import area from '../world/area.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import nlcd from './lib/nlcd.cul'
+
+let STEP = 30.0
+
+let t0 = Time.monotonic()
+let land = nlcd.fetch(area.latlon_box(100.0))
+
+let {x0: X0, y0: Y0, nx, ny} = area.lattice_grid(STEP)
+let cells = repeat(nx * ny, 0)
+mut histogram = {}
+for j in 0..ny {
+  for i in 0..nx {
+    let (
+      la,
+      lo,
+    ) = geo.to_latlon(
+      X0 + (to_float(i) + 0.5) * STEP,
+      Y0 + (to_float(j) + 0.5) * STEP,
+    )
+    let cls = land.at(la, lo)
+    cells[j * nx + i] = cls
+    histogram[to_string(cls)] = histogram.get(to_string(cls), 0) + 1
+  }
+}
+
+FS.write(
+  "{common.DATA}/landcover.bin",
+  String.pack('u32', [nx, ny]) +
+    String.pack('f32', [X0, Y0, STEP]) +
+    String.pack('u8', cells),
+)
+notes.write(
+  'landcover',
+  {
+    source: 'USGS National Land Cover Database 2021 (MRLC)',
+    url: 'https://www.mrlc.gov/data/nlcd-2021-land-cover-conus',
+    layer: nlcd.LAYER,
+    nx,
+    ny,
+    x0: X0,
+    y0: Y0,
+    step: STEP,
+    cells_by_class: histogram
+      .keys()
+      .sorted()
+      .map(|k| (k, histogram[k]))
+      .to_object(),
+  },
+)
+println("landcover.bin: {nx} x {ny}, {histogram}, {Time.monotonic() - t0:.1f} s")

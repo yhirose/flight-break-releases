@@ -1,0 +1,78 @@
+# NYC Open Data (Socrata) datasets inside the area's lat/lon box, a page at a
+# time. Pages are cached under the raw downloads, so a rerun converts the same
+# bytes; `--refresh` fetches them again.
+
+import area from '../../world/area.cul'
+import common from './common.cul'
+
+let PAGE = 20000
+let HOST = 'https://data.cityofnewyork.us'
+
+# Call f(rows) for every page of dataset `id` (the resource as `ext`, rows
+# picked out of a page's parsed body by `rows`), selecting `select` where
+# `where` holds, in the order of `order`. Returns the version of the rows read
+# (`version`).
+fn pages(id, ext, select, where, order, rows, f) {
+  # a different query (area, columns) is a different directory
+  let dir = "{common.CACHE}/raw/nyc/{id}-{Hash.sha256("{select}|{where}").slice(0, 8)}"
+  let v = version(id, dir, "{dir}/0.{ext}")
+  mut k = 0
+  while true {
+    let path = "{dir}/{k}.{ext}"
+    let body = common.fetch(
+      "{HOST}/resource/{id}.{ext}",
+      path,
+      params: {
+        '$select': select,
+        '$where': where,
+        '$order': order,
+        '$limit': to_string(PAGE),
+        '$offset': to_string(k * PAGE),
+      },
+      valid: common.json_ok,
+    )
+    let page = rows(JSON.parse(body))
+    f(page)
+    break if page.size() < PAGE
+    k += 1
+  }
+  v
+}
+
+# Call f(features) for every page of GeoJSON features of dataset `id`,
+# selecting `select` and filtering the geometry column `geom` to the area's
+# box (grown by `margin` metres). Returns the version of the rows read.
+fn each_page(id, select, geom, margin, f) {
+  let box = area.latlon_box(margin)
+  let where = "within_box({geom}, {box.north}, {box.west}, {box.south}, {box.east})"
+  pages(id, 'geojson', select, where, 'objectid', |v| v.features, f)
+}
+
+# Call f(rows) for every page of rows of dataset `id`, a dataset of points
+# with no geometry column: its number columns `lat` and `lon` filtered to the
+# area's box (grown by `margin` metres), and `where` besides; in the order of
+# the column `order`. Returns the version of the rows read.
+fn each_point_page(id, select, lat, lon, margin, where, order, f) {
+  let box = area.latlon_box(margin)
+  let inside = "{lat} between {box.south} and {box.north} and {lon} between {box.west} and {box.east}"
+  pages(id, 'json', select, "{inside} and {where}", order, |v| v, f)
+}
+
+# The dataset's version as the City asks a reuser to name it: the day its
+# rows were last updated. The dataset keeps only its latest version, so the
+# view is cached in the query's directory `dir` with its pages, and fetched
+# again when they are: a view cached apart would name other rows once the
+# pages are fetched under another query. Pages (`first`, the first page)
+# cached before the view went beside them take the view cached with them then,
+# `<id>_view.json`.
+fn version(id, dir, first) {
+  let path = "{dir}/view.json"
+  let before = "{common.CACHE}/raw/nyc/{id}_view.json"
+  if !common.REFRESH && !FS.exists(path) && FS.exists(first) && FS.exists(before) {
+    FS.copy(before, path)
+  }
+  let view = JSON.parse(common.fetch("{HOST}/api/views/{id}.json", path, valid: common.json_ok))
+  "rows updated {Time.from_unix(view.rowsUpdatedAt).format('%Y-%m-%d', utc: true)}"
+}
+
+export {each_page, each_point_page}

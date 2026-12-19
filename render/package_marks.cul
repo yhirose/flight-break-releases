@@ -1,0 +1,335 @@
+# The landmarks of the scenery laid in its layers, and the packages' visual
+# checkpoints (world/checkpoints.cul): the built-in landmarks
+# (render/landmarks.cul's ALL), the lowest layer, and over them those of the
+# player's packages (world/packages.cul's layers, the highest first), each a
+# file of the package's landmarks/ in the built-in form. A landmark is
+# called <package id>/<key> outside its package; one with `replaces` stands
+# in place of that landmark of a lower layer.
+#
+# Where two layers disagree (both replace one landmark, one replaces a
+# landmark of a higher layer, both stand on one footprint), the higher's is
+# read and the lower's is not, and `warnings` says so. A package's landmark
+# that does not read or cannot be placed (a mistake in its file, a footprint
+# the data does not have) is passed over, told by its package, file, part
+# and key; so is what is past the limits (MOST_LANDMARKS, MOST_PARTS). The
+# built-in ones are the game's own: a mistake there stops it as before.
+#
+#   let laid = package_marks.lay(packages.collect().layers, bytes)
+#   laid.placed     # every landmark placed (landmarks.stand's), built-in first
+#   laid.added      # those of `placed` the packages add, each with its name
+#   laid.left_out   # the keys of the built-in ones packages replace
+#   laid.pieces     # the packages' landmarks as the aircraft meets them
+#   laid.base_skip  # the buildings the built-in ones alone stand in place
+#                   # of (nil: no package changes them), and the tiles
+#   laid.fresh      # where the packages change it (a Set)
+#   laid.styles     # the packages' facade styles their landmarks wear
+#   laid.checkpoints  # the packages' checkpoints (world/checkpoints.cul's lay)
+#   laid.warnings
+#   package_marks.names(laid)    # what the start's search adds of them
+#   package_marks.chars(laid)    # the characters of the names on the map
+#   package_marks.solids(laid)   # the buildings and these landmarks, met
+#
+# A package's landmark is met as a built-in one is: its pieces made with the
+# function that makes the built-in ones' asset (world/landmark_solids.cul's
+# pieces), which this reaches and no asset's tool reaches back.
+#
+# Reads files and draws nothing: the tests read it.
+
+import area from '../world/area.cul'
+import checkpoints from '../world/checkpoints.cul'
+import data from '../world/data.cul'
+import gaz from '../world/gazetteer.cul'
+import marks from '../world/landmark_solids.cul'
+import packages from '../world/packages.cul'
+import solidsm from '../world/solids.cul'
+import terrain from '../world/terrain.cul'
+import landmarks from './landmarks.cul'
+import pstyles from './package_styles.cul'
+
+# the most landmarks all the packages may add, the most parts they may have
+# between them, and the most work their pieces may take between them
+# (world/landmark_solids.cul's work): about as much again as the built-in
+# landmarks have, which a frame, the memory and the start carry (as the
+# heaviest views measure them)
+let MOST_LANDMARKS = 100
+let MOST_PARTS = 16000
+let MOST_WORK = 400000
+
+# `f()` in an array, or none when it throws, `warnings` told why: whatever a
+# package's landmark makes is made through here, so nothing of a package
+# stops the game
+fn told(warnings, f) {
+  try {
+    [f()]
+  } catch x {
+    warnings.push("{x.message ?? x}, passed over")
+    []
+  }
+}
+
+# The files of layer `l` (a package) its landmarks are read from, by their
+# paths in it
+fn landmark_files(l) {
+  packages.files(l, 'landmarks', '.toml').map(|n| "landmarks/{n}")
+}
+
+# The files of layer `l` this reads (but its package.toml), by their paths
+# in it: its styles, its checkpoints and its landmarks
+fn read_files(l) {
+  ['facades.toml', checkpoints.FILE].filter(|f| packages.has(l, f)) +
+    landmark_files(l)
+}
+
+# Each package's landmarks of `layers` placed on the footprints `b` and the
+# terrain `t`, the highest package first, each {e, p, shapes, work}, their
+# looks those of the built-in styles and the packages' `styles`
+# (render/package_styles.cul's): those that do not read, stand or stand
+# inside the area passed over
+fn stood(layers, styles, b, t, warnings) {
+  layers.map(|l| landmark_files(l).flat_map(|path| told(warnings, || {
+    let e = landmarks.entry(
+      path.strip_prefix('landmarks/').strip_suffix('.toml'),
+      packages.read(l, path),
+      id: l.id,
+      root: "{l.where}/landmarks",
+      looks: pstyles.Looks(l.id, styles),
+    )
+    let p = landmarks.stand(e, b, t)
+    if area.tile_of(p.frame.x, p.frame.y) == nil {
+      throw "{e.where}: at {e.at} stands outside the area"
+    }
+    let shapes = p.mark.solids()
+    {e, p, shapes, work: marks.work(shapes)}
+  })))
+}
+
+# Of the packages' landmarks `tiers` (`stood`'s), those that are read, the
+# higher layer's first where two disagree and none past the most, each with
+# its pieces: {kept, replaced, bins}, `replaced` the refs they replace and
+# `bins` the footprints they stand on, each to whose
+fn pick(tiers, warnings) {
+  let replaced = {}
+  let bins = {}
+  # every landmark's ref, for a `replaces` that names none
+  let refs = Set()
+  for tier in tiers {
+    tier.for_each(|k| refs.add(k.e.ref))
+  }
+  landmarks.ALL.for_each(|e| refs.add(e.ref))
+  let kept = []
+  mut parts_in = 0
+  mut work_in = 0
+  for tier in tiers {
+    for k in tier {
+      let e = k.e
+      # (in the place of a landmark a higher package replaces, as it means
+      # to: nothing to tell)
+      continue if replaced.has(e.ref)
+      if e.replaces != nil {
+        if replaced.has(e.replaces) {
+          warnings.push("{e.where}: {e.replaces} is replaced by {replaced[e.replaces]} already, a higher package's: passed over")
+          continue
+        }
+        if kept.any(|q| q.e.ref == e.replaces) {
+          warnings.push("{e.where}: {e.replaces} is a higher package's, which stays: passed over")
+          continue
+        }
+        warnings.push("{e.where}: no landmark {e.replaces} to replace: read beside the rest") unless refs.contains(e.replaces)
+      }
+      let taken = e.bins.find(|n| bins.has(n))
+      if taken != nil {
+        warnings.push("{e.where}: the footprint {taken} is {bins[taken]}'s, a higher package's: passed over")
+        continue
+      }
+      let parts = k.p.mark.parts.size()
+      if kept.size() >= MOST_LANDMARKS ||
+          parts_in + parts > MOST_PARTS ||
+          work_in + k.work > MOST_WORK {
+        warnings.push("{e.where}: past the most the packages may add ({MOST_LANDMARKS} landmarks, {MOST_PARTS} parts, the work of {MOST_WORK} corners met): passed over")
+        continue
+      }
+      # its pieces, made only for one within the most
+      let made = told(warnings, || marks.pieces(k.shapes, bridge: k.p.bridge))
+      continue if made.empty()
+      k.pieces = made[0]
+      parts_in += parts
+      work_in += k.work
+      replaced[e.replaces] = e.ref if e.replaces != nil
+      e.bins.for_each(|n| bins[n] = e.ref)
+      kept.push(k)
+    }
+  }
+  {kept, replaced, bins}
+}
+
+# The landmarks of the built-in scenery and of the packages `layers` (the
+# highest first) laid over one another, made on the footprints of `bytes` (a
+# data.Buildings; the asset's by default) on the terrain `heights` (its
+# shared one by default): {placed, added, left_out, pieces, base_skip, fresh,
+# styles, checkpoints, warnings}, as above.
+fn lay(layers, bytes = nil, *, heights = nil) {
+  let b = bytes ?? data.load_buildings()
+  let t = heights ?? terrain.shared()
+  let warnings = []
+  # every package's styles, by their full names
+  let styles = {}
+  layers.for_each(|l| pstyles.read(l, styles, warnings))
+  let taken = pick(stood(layers, styles, b, t, warnings), warnings)
+  # the built-in landmarks no package has taken the place or the footprint
+  # of (their mistakes stop the game as they always have)
+  let left_out = Set()
+  let standing = []
+  for e in landmarks.ALL {
+    let on = e.bins.find(|n| taken.bins.has(n))
+    if taken.replaced.has(e.ref) {
+      left_out.add(e.key)
+    } else if on != nil {
+      warnings.push("{e.ref}: the footprint {on} is {taken.bins[on]}'s, a package's: the built-in landmark is left out")
+      left_out.add(e.key)
+    } else {
+      standing.push(e)
+    }
+  }
+  let own = landmarks.place(b, keys: standing.map(|e| e.key), heights: t)
+  # (each with its name, for the start's search)
+  let added = taken.kept.map(|k| {...k.p, name: k.e.name})
+  let pieces = taken.kept.flat_map(|k| k.pieces)
+  # the buildings the built-in landmarks alone stand in place of, which the
+  # boxes afar are made ahead for (render/boxes.cul), and the tiles whose
+  # buildings these stand in place of otherwise, whose boxes are summed up
+  # from their buildings as they are drawn
+  let (base_skip, fresh) = if added.empty() && left_out.empty() {
+    (nil, Set())
+  } else {
+    let out = landmarks.place(b, keys: left_out.to_array(), heights: t)
+    (landmarks.replaced(own + out, b), landmarks.tiles_under(out + added))
+  }
+  # the packages' styles their landmarks wear (render/facade.cul's
+  # use_styles makes them those the scenery is drawn with)
+  let worn = added.flat_map(|p| p.mark.parts.map(|q| q.look)).to_set()
+  {
+    placed: own + added,
+    added,
+    left_out,
+    pieces,
+    base_skip,
+    fresh,
+    styles: styles
+      .keys()
+      .filter(|s| worn.contains(s))
+      .map(|s| (s, styles[s]))
+      .to_object(),
+    checkpoints: checkpoints.lay(layers, warnings),
+    warnings,
+  }
+}
+
+# The names of the packages of `laid` (`lay`'s) that the start's search finds
+# (world/gazetteer.cul's Gazetteer search's `extra`): each of their
+# landmarks a flight places, by its name where it stands, and each of their
+# checkpoints, by its name and code. [{label, x, y, kind}]
+fn names(laid) {
+  laid.added.map(|p| {
+    label: p.name,
+    x: p.frame.x,
+    y: p.frame.y,
+    kind: 'landmark',
+  }) +
+    laid.checkpoints.map(|c| {
+      label: "{c.name} ({c.code})",
+      x: c.x,
+      y: c.y,
+      kind: 'checkpoint',
+    })
+}
+
+# The characters of the names of the checkpoints of `laid` (`lay`'s; nil:
+# none), which the map puts on the frame, each once: for the frame's fonts
+fn chars(laid) {
+  laid == nil ? '' : gaz.label_chars([laid.checkpoints.map(|c| c.name)])
+}
+
+# The buildings and the landmarks of `laid` (`lay`'s), as the aircraft meets
+# them: the built-in ones' baked pieces but those of `laid.left_out`, and the
+# packages' landmarks' pieces; made once for `laid`, and shared by every
+# flight over it as world/solids.cul's shared one is. Built-in landmarks
+# alone (no `laid`, or no package in it): that shared one, as every flight
+# has had.
+fn solids(laid) {
+  return solidsm.shared() if laid == nil ||
+    laid.left_out.empty() && laid.pieces.empty()
+  if !laid.has('met') {
+    let kept = solidsm
+      .landmark_pieces()
+      .filter(|(key, _)| !laid.left_out.contains(key))
+      .flat_map(|(_, pieces)| pieces)
+    laid.met = solidsm.Solids(marks: kept + laid.pieces)
+  }
+  laid.met
+}
+
+# The package at `path` (a folder or a zip) as a flight reads it, laid over
+# the built-in scenery: (the package, `lay`'s), or a String that says why it
+# is no package
+fn laid_at(path) {
+  let p = packages.at(path, path)
+  return "{path} is neither a folder nor a zip" if p == nil
+  return p if p is String
+  (p, lay([p]))
+}
+
+# The package at `path` checked as a flight reads it: {landmarks,
+# checkpoints, warnings}, its landmarks and checkpoints read, and what of it
+# is passed over and why (none when the whole of it reads).
+fn check(path) {
+  let got = laid_at(path)
+  return {landmarks: [], checkpoints: [], warnings: [got]} if got is String
+  let (p, laid) = got
+  {
+    landmarks: laid.added,
+    checkpoints: laid.checkpoints,
+    warnings: laid.warnings,
+  }
+}
+
+# What the files of the packages `layers` this reads hold, as one String
+# that is another when any of them is (world/packages.cul's fingerprint)
+fn fingerprint(layers) {
+  packages.fingerprint(layers, read_files)
+}
+
+# The landmarks and checkpoints of the player's packages as they are now, laid
+# again only when the files they are read from are others: one for the game,
+# which each flight's start (main.cul) and the start's search (ui/flow.cul)
+# ask, so both read the packages alike and either lays them once.
+#
+#   let kept = Kept()
+#   kept.now()        # `lay`'s of the packages as they are now, its `key`
+#                     # which files it was laid of (another when laid
+#                     # again) and its `warnings` the packages' too
+#   kept.names()      # `names` of it, none laid when there is no package
+class Kept {
+  new() {
+    @laid = nil
+  }
+
+  now(found = packages.collect()) {
+    let key = fingerprint(found.layers)
+    if @laid == nil || key != @laid.key {
+      let laid = lay(found.layers)
+      @laid = {...laid, key, warnings: found.warnings + laid.warnings}
+    }
+    @laid
+  }
+
+  # What the start's search adds of the packages (`names`): with none, no
+  # laying (the built-in landmarks' takes some 0.6 s, a flight's start's to
+  # take); with some, the laying a flight's start then takes as it is
+  names() {
+    let found = packages.collect()
+    return [] if found.layers.empty()
+    names(self.now(found))
+  }
+}
+
+export {MOST_LANDMARKS, lay, names, chars, solids, laid_at, check, fingerprint, Kept}

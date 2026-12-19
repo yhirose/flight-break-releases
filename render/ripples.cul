@@ -1,0 +1,101 @@
+# The fine ripples over the water near the eye, and the grain of the land
+# there (render/art/ripples.toml), made
+# here from the art when the terrain starts (render/terrain.cul), so no image
+# of them can go stale: the weighed sum of value noise of each octave's
+# `cell` metres over a square of `tile` metres, `px` pixels a side, each
+# lattice wrapping at the square's edges so the pattern repeats without a
+# seam. Each pixel is one of three levels: 0 the darker step, 128 none, 255
+# the lighter; the lowest share of the pixels (ground.toml's [water] share,
+# as the ground images' ripples) are the darker, as many of the highest the
+# lighter, so the ripples' mean is none. Makes values only: nothing here
+# draws. The ground's bake does not read this file, so the ripples change no
+# ground image (its bake's ledger).
+
+import art from './ground_art.cul'
+import counter from '../sim/counter.cul'
+
+let FINE = TOML.parse(Dir.embedded('art').read('ripples.toml'))
+let PX = FINE.px
+# the ripples' own streams of sim/counter.cul's values, one an octave
+let SEED = 0x7269_7070_6c65
+let WEIGHTS = FINE.octaves.map(|o| o.weight).sum()
+# The octaves: {cells, weight, values}, the lattice cells a side of the
+# square (the noise wraps after this many), its weight a share of all of
+# them, and its lattice's values row by row, each octave its own stream.
+let OCTAVES = FINE.octaves.enumerate().map(fn ((n, o)) {
+  let cells = to_long(Math.round(FINE.tile / o.cell))
+  if Math.abs(to_float(cells) * o.cell - FINE.tile) > 1.0e-9 {
+    throw "ripples.toml: tile {FINE.tile} m is not a whole number of cells of {o.cell} m"
+  }
+  {
+    cells,
+    weight: o.weight / WEIGHTS,
+    values: range(cells * cells)
+      .map(|v| counter.uniform(SEED + n, v))
+      .collect(),
+  }
+}).collect()
+
+fn smooth(u) {
+  u * u * (3.0 - 2.0 * u)
+}
+
+# octave `o`'s lattice value at (i, j), wrapping every o.cells
+fn lattice(o, i, j) {
+  o.values[(i % o.cells) * o.cells + j % o.cells]
+}
+
+# octave `o`'s noise at pixel (col, row)'s centre, in [0, 1)
+fn octave(o, col, row) {
+  let fx = (to_float(col) + 0.5) * to_float(o.cells) / to_float(PX)
+  let fy = (to_float(row) + 0.5) * to_float(o.cells) / to_float(PX)
+  let (i, j) = (to_long(Math.floor(fx)), to_long(Math.floor(fy)))
+  let (u, v) = (smooth(fx - to_float(i)), smooth(fy - to_float(j)))
+  let (a, b) = (lattice(o, i, j), lattice(o, i + 1, j))
+  let (c, d) = (lattice(o, i, j + 1), lattice(o, i + 1, j + 1))
+  let top = a + (b - a) * u
+  let bottom = c + (d - c) * u
+  top + (bottom - top) * v
+}
+
+# The noise at pixel (col, row)'s centre, in [0, 1): the octaves' weighed
+# sum, the same a whole square (PX) on, either way.
+fn at(col, row) {
+  mut sum = 0.0
+  for o in OCTAVES {
+    sum += o.weight * octave(o, col, row)
+  }
+  sum
+}
+
+# The ripples' levels, PX x PX, row by row: the noise at or under the
+# `steps`th lowest the darker, at or over the `steps`th highest the lighter.
+fn levels() {
+  let n = PX * PX
+  let noise = range(n).map(|p| at(p % PX, p / PX)).collect()
+  let ranked = noise.sorted()
+  let steps = to_long(Math.round(art.ART.water.share * to_float(n)))
+  # as many up as down: neither cut is empty, nor do they meet
+  if steps < 1 || 2 * steps >= n {
+    throw "ripples: [water] share {art.ART.water.share} leaves no step either way"
+  }
+  let (low, high) = (ranked[steps - 1], ranked[n - steps])
+  noise.map(|v| v <= low ? 0 : v >= high ? 255 : 128)
+}
+
+# A level (0, 128, 255: the darker step, none, the lighter) as the (r, g, b)
+# of a detail texture, which moves a colour by each byte's distance from
+# 128. So a level is the water's step (ground_art.cul's water()) down, none
+# or up, and the ripples' mean, as many up as down, is none.
+let (_, WATER, LIGHT) = art.water()
+fn bytes_of(level) {
+  let k = level == 0 ? -1 : level == 128 ? 0 : level == 255 ? 1 : nil
+  throw "ripples: level {level} is none of 0, 128, 255" if k == nil
+  (
+    128 + k * (LIGHT[0] - WATER[0]),
+    128 + k * (LIGHT[1] - WATER[1]),
+    128 + k * (LIGHT[2] - WATER[2]),
+  )
+}
+
+export {FINE, PX, OCTAVES, at, levels, bytes_of}

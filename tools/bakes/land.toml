@@ -1,0 +1,58 @@
+args = []
+culebra = "culebra 0.10.1-48-g979354f0 (vm+jit)"
+machine = "Darwin arm64"
+rewrites = []
+tool = "tools/land.cul"
+
+[cache]
+"raw/osm/connecticut-261201.osm.pbf" = "104d6a32c6404d347f3ddec5b30c8755fcb98df5"
+"raw/osm/connecticut-261201.osm.pbf.aeroways-11fe5a48a92c.tsv" = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+"raw/osm/connecticut-261201.osm.pbf.areas-ddabcafb9276.tsv" = "a78b8c181c014e8b1a3e45260eb90631dc28ee58"
+"raw/osm/connecticut-261201.osm.pbf.toml" = "toml cb5b88ee97b872393b555fc0f78ea76b89fff28d291e3520611c6591e4acdaf1"
+"raw/osm/new-jersey-261201.osm.pbf" = "06d64f820f1b581deaa119a594484b1762b5bd25"
+"raw/osm/new-jersey-261201.osm.pbf.aeroways-5f0474f66e7f.tsv" = "ba8f2fcd2e7ec7e2fca88b92e317bc0589a523be"
+"raw/osm/new-jersey-261201.osm.pbf.areas-4eeebfb2ce0a.tsv" = "f26140330f3577cdd4803a616179a1d11ba1b699"
+"raw/osm/new-jersey-261201.osm.pbf.toml" = "toml 8284fbae3874346ed71eefb1fca58dd6f14d4ae5f65259c5f3806954ff67d9ac"
+"raw/osm/new-york-261201.osm.pbf" = "d6963d5d275c7ae576931636dcb673b5dbbd5f6b"
+"raw/osm/new-york-261201.osm.pbf.aeroways-83107e4c70f1.tsv" = "abd38e978e10061d4b1c4757a91cb19cf063afd0"
+"raw/osm/new-york-261201.osm.pbf.areas-535b19bda1db.tsv" = "59b26cbfa34a202cfdbd8e5443bcb1804a6ec1b2"
+"raw/osm/new-york-261201.osm.pbf.toml" = "toml cc11a79df0033a5ee57dd3033215ee1e65a3a8e89e67caf9f0e5aded89b8f8b4"
+"raw/tiger/tl_2025_09_arealm.zip" = "83e31f35dbe9adb7d7346ff6c35ecead49b4d3fc"
+"raw/tiger/tl_2025_34_arealm.zip" = "08b077c6e55f77784b3471a994855b1a0658ba35"
+"raw/tiger/tl_2025_36_arealm.zip" = "da5a48f225d1d73a8e1478cf8efa14abfd519307"
+"raw/tiger/tl_2025_us_county.zip" = "ae1344ea5981afafd710af00826a947e91403118"
+
+[code]
+"render/ground_art.cul" = "643cdbbe2fdecab011f6a94dfb26aa60bd6b832c1ecfaded1a8225d66e8969cc"
+"sim/units.cul" = "c037b8bb72dccf856cfdb1312ec5be9391bb114447919188d420ed5645a63a96"
+"tools/land.cul" = "077a5a9c8b6b710a6a703332b0ac32a7a7da6efcb1144ea0ebbf3b5c9e33a2f3"
+"tools/lib/clip.cul" = "843cbc221acbbed189d77ed356bd4451d0d07d70e73a0018fde1b8f2a6358378"
+"tools/lib/common.cul" = "5493378ab825a5af95f5391dd1a71ecfa84984b6c6a4111efc91ab7961a6fdcd"
+"tools/lib/duckdb.cul" = "ee22e2578d17a96c3835a2adedadaf35bc55cc8c47dc3b6fa48a8f0ab9695456"
+"tools/lib/notes.cul" = "db7e2f6ef864e02eb6e0e8d8132d429e29c6f10bbb8b09025e7aa3ddb3df536e"
+"tools/lib/osm.cul" = "00d3d152f94de8cc78d0c0ea13f143991366d5cf1cf692bf407486b6c4438ad1"
+"tools/lib/shp.cul" = "b8d88816de6b11e2042719ed4d1f6eb1cb98cdfb8c968e2f63709b3702088934"
+"tools/lib/tiger.cul" = "6d057cc675e084e47fcdc48e709bd04cfc24ea086c388fee6c15d72d5402a3ef"
+"world/area.cul" = "5746c603ecdaf8c625776922ac12e877ad005e5b84ddac6617d48a4522d3388a"
+"world/data.cul" = "5c5fbbaf24ecb45ea196db06fdad2931dbf1cb18ab3f6f2d9ca81d08ff99be75"
+"world/data_dir.cul" = "d1c5cd19bce7562a6b252ec842eb2ec005a5ab717530c18fb2f306ac09f217ca"
+"world/geo.cul" = "f22d2b51c8947752f4460526f7c6d150f302652f208f74d3e161b2bd2e38e365"
+"world/ground.cul" = "448b23c95a0a292d428666e9463a57fdb3e5048f5dde927a48b3611c6abc98da"
+"world/polygon.cul" = "8c32f0b76c4e0ca3ccdd573650272f66bebed78110be898ffbd1074511c0801d"
+"world/runways.cul" = "69600bd74e9ee8f23f74af76b1e06d73d1e8497fef6e3a14a2de95cf94800dbf"
+
+[inputs]
+"render/art/ground.toml" = "toml 15753182d7ff2fd72af3ad93f4ce3cc2b8e8658926c5e9dc25489ef88ddae5f6"
+"render/art/palette.toml" = "toml ae8b38cb3ca0314915126a82140bf6998965a4a6b80e12c15ba5d1606ca34e16"
+"tools/land.toml" = "toml c97186d2f05354a96e2a857aae304536b0455b1a5ca09dbc0710795e9f9361c4"
+"world/data/landcover.bin" = "b3d4fbb1a6560793bb1284d4c56e2af1234074e2"
+"world/data/parks.bin" = "d2afe17d270983e25c3c1ec1990d589f9124ba08"
+"world/data/rofa.toml" = "toml cff52f624cf3df4574b10ef7dd39f66e62bbec3012ffbbf9e6cc85085300730d"
+"world/data/runways.toml" = "toml 646a734dd304add4a530e66cca323d71f915235ba2bf51dab7a96b7344790ec0"
+"world/data/water_strips.bin" = "f3c9e689b0cf6c4bb2288a89a560f45ceb79b913"
+
+[outputs]
+"world/data/airport_osm.toml" = "toml e551be5ef766cdd017d57873e0a4b2368838e797d3e5624a19eff50049bfda1f"
+"world/data/grounds.toml" = "toml bf04fc760f4bd8e201b2857f067cce0c6deb916e44ef35634789f9b29ec52afe"
+"world/data/land.bin" = "97acb90282c7d15fb7fcfd91c3b467dd30bcda50"
+"world/data/land.meta.toml" = "toml 972200526638ee0a4f6b86cc18fe6e63efa9d5bead1b7a70bded4104638debe1"

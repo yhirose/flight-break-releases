@@ -1,0 +1,117 @@
+# AWS Terrain Tiles (terrarium encoding; USGS 3DEP in the US), read as heights
+# at any place, with the source's bogus lines taken out: what tools/terrain.cul
+# and tools/far.cul sample their grids from.
+
+import geo from '../../world/geo.cul'
+import common from './common.cul'
+
+# The tiles carry one-pixel lines of bogus values (-695 m in the Upper Bay):
+# a sample more than SPIKE metres from the median of its 8 neighbours is
+# replaced by that median, once per tile and once more on each grid for the
+# lines that run along a tile's edge.
+let SPIKE = 40.0
+let URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium'
+
+fn px_of(lat, lon, scale) {
+  let phi = lat * Math.pi / 180.0
+  let u = (lon + 180.0) / 360.0 * scale
+  let v = (1.0 - Math.log(Math.tan(phi) + 1.0 / Math.cos(phi)) / Math.pi) /
+    2.0 *
+    scale
+  (u, v)
+}
+
+# Replace the spikes of the w x h array `h` by the median of their
+# neighbours; returns how many.
+fn despike(h, w, ht) {
+  mut fixed = []
+  for py in 0..ht {
+    for px in 0..w {
+      mut nb = []
+      for dy in -1..=1 {
+        for dx in -1..=1 {
+          let (qx, qy) = (px + dx, py + dy)
+          if (dx != 0 || dy != 0) && qx >= 0 && qx < w && qy >= 0 && qy < ht {
+            nb.push(h[qy * w + qx])
+          }
+        }
+      }
+      nb.sort()
+      let med = nb[nb.size() / 2]
+      fixed.push((py * w + px, med)) if Math.abs(h[py * w + px] - med) > SPIKE
+    }
+  }
+  for (k, v) in fixed {
+    h[k] = v
+  }
+  fixed.size()
+}
+
+# Heights of one zoom level, loaded tile by tile on demand.
+class Tiles {
+  new(@zoom) {
+    @scale = to_float(256 * (1 << @zoom))
+    @tiles = {}
+    @despiked = 0
+    @files = []
+  }
+
+  tile(tx, ty) {
+    let key = tx * 100000 + ty
+    if !@tiles.has(key) {
+      let path = "{common.CACHE}/raw/terrarium/{@zoom}/{tx}/{ty}.png"
+      let img = Scene.Image.from_png(common.fetch(
+        "{URL}/{@zoom}/{tx}/{ty}.png",
+        path,
+        valid: common.png_ok,
+      ))
+      @files.push(path)
+      let h = repeat(256 * 256, 0.0)
+      for py in 0..256 {
+        for px in 0..256 {
+          let p = img.get(px, py)  # 0xRRGGBBAA
+          h[py * 256 +
+            px] = to_float((p >> 24 & 0xff) * 256 + (p >> 16 & 0xff)) +
+            to_float(p >> 8 & 0xff) / 256.0 -
+            32768.0
+        }
+      }
+      @despiked += despike(h, 256, 256)
+      @tiles[key] = h
+    }
+    @tiles[key]
+  }
+
+  pixel(u, v) {
+    let t = @tile(to_long(u) / 256, to_long(v) / 256)
+    t[Math.min(to_long(v) % 256, 255) * 256 + Math.min(to_long(u) % 256, 255)]
+  }
+
+  # bilinear between pixel centres
+  height(lat, lon) {
+    let (u, v) = px_of(lat, lon, @scale)
+    let (fu, fv) = (u - 0.5, v - 0.5)
+    let (iu, iv) = (Math.floor(fu), Math.floor(fv))
+    let (du, dv) = (fu - iu, fv - iv)
+    (@pixel(iu, iv) * (1.0 - du) + @pixel(iu + 1.0, iv) * du) * (1.0 - dv) +
+      (@pixel(iu, iv + 1.0) * (1.0 - du) + @pixel(iu + 1.0, iv + 1.0) * du) * dv
+  }
+}
+
+# The heights of the nx x ny grid whose south-west node is (x0, y0).
+fn grid(tiles, x0, y0, nx, ny, step) {
+  let h = repeat(nx * ny, 0.0)
+  for j in 0..ny {
+    for i in 0..nx {
+      let (
+        la,
+        lo,
+      ) = geo.to_latlon(x0 + to_float(i) * step, y0 + to_float(j) * step)
+      h[j * nx + i] = tiles.height(la, lo)
+    }
+  }
+  let fixed = despike(h, nx, ny)
+  {h, fixed}
+}
+
+export {Tiles, grid}

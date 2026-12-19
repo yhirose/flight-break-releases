@@ -1,0 +1,76 @@
+# The Queensboro Bridge: x from Manhattan to Queens over the East River and
+# Roosevelt Island, the frame's origin midway between the anchor piers. Its
+# spans 143, 360, 192, 300 and 140 m between masonry piers, two on the
+# island and one on each shore (where the water polygons' shores put them);
+# its two trusses 18.3 m apart, Queensborough tan, the double deck in them
+# from 39.6 m, 26.2 m wide with its floor beams out past them; their upper
+# chord 36 m over the lower over the piers, straight down to 14 m over it
+# mid-span (its eyebar chains, which meet in a point there), and its posts
+# going on up into towers 56 m over the lower chord, capped with granite.
+#
+# Along its bridge roads, the piers where the water polygons' shores put
+# them.
+name = "Queensboro Bridge"
+at = [40.756966, -73.954704]
+angle = -29.82
+kind = "cantilever"
+piers = [-567.5, -424.5, -64.5, 127.5, 427.5, 567.5]
+
+# the deck is the trusses' lower chord
+# Its top the upper level, 67 ft (20.4 m) wide within the trusses: two
+# roadways of two lanes (the south's a HOV lane to Manhattan in the
+# morning), a concrete median barrier between them, and a concrete wall
+# before each truss (photographed: Commons "Queensboro Bridge td
+# (2022-05-16) 024 - Upper Level.jpg" and "027 - Upper Level.jpg";
+# Wikipedia, Queensboro Bridge). The lower level's floor beams reach 13 ft
+# (4.0 m) out past the trusses, under its outer roadways, a bikeway on the
+# north (+y) since 2000 and a walk on the south since 2025 (Wikipedia): this
+# slab's top shows them at the upper level's height.
+[deck]
+# the lower level's 86 ft (Wikipedia)
+width = 26.2
+z = [39.6, 48.1]
+look = "brown"
+roadways = [
+  { y = -4, width = 7.2, lanes = 2, way = 1 },
+  { y = 4, width = 7.2, lanes = 2, way = -1 },
+]
+strips = [
+  # the median barrier (the photographs above); its size estimated
+  { y = 0, width = 0.6, z = [0, 0.9], look = "concrete" },
+  # the walls before the trusses (the photographs above); estimated
+  { y = -8.4, width = 0.4, z = [0, 1.0], look = "concrete" },
+  { y = 8.4, width = 0.4, z = [0, 1.0], look = "concrete" },
+]
+
+[pier]
+block = [12.2, 39.6]
+look = "stone"
+
+# the upper chord's knots [x, z]: 75.6 m over each pier between the ends,
+# 53.3 m at the anchor piers and mid-span between the others
+[truss]
+y = [-9.15, 9.15]
+upper = [
+  [-567.5, 53.3],
+  [-424.5, 75.6],
+  [-244.5, 53.3],
+  [-64.5, 75.6],
+  [31.5, 53.3],
+  [127.5, 75.6],
+  [277.5, 53.3],
+  [427.5, 75.6],
+  [567.5, 53.3],
+]
+panel = 28
+posts = true
+diagonals = "v"
+radius = { chord = 1.0, web = 0.6 }
+look = "tan"
+
+# a finial [height, radius] on each
+[tower]
+top = 96
+radius = 1.5
+finial = [10.7, 2.0]
+look = "tan"

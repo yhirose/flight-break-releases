@@ -1,0 +1,558 @@
+# The screens before a flight, drawn:
+# what ui/flow.cul is at, over the HUD's turquoise, at the window's
+# own pixels (not the frame's dots: the lettering and the cup are smooth).
+#
+#   let titles = TitleScreen(view, text)   # text: ui/text.cul's Text
+#   titles.draw(flow, t)     # after the flow's frame; then view.present()
+#                            # (in flow.text, its type made again when the
+#                            # language is another)
+#
+#   title     "Flight Break" and a cup of coffee after it on one line, its
+#             steam rising (t seconds on), the menu under them, the row
+#             chosen on a cream plate; under the menu the language, a globe
+#             and its own name, between < and > when chosen, and under it
+#             the voice where there is its row, a loudspeaker and the name
+#             of the language it speaks
+#   settings  the rows, each its name and its value between < and >, Fly
+#             and Back under them, what the cursor's row is (flow.note) and
+#             the hint at the foot
+#
+# The title and the settings hand the flow the pointer over the rows they
+# draw (flow.pointer).
+#
+# Laid out for a 720-point-high window and scaled with its height.
+
+import hud from '../render/hud.cul'
+import letters from '../render/letters.cul'
+import typem from '../render/type.cul'
+import textm from './text.cul'
+import map_view from '../render/map_view.cul'
+import data from '../world/data.cul'
+import places from '../world/places.cul'
+
+let (GR, GG, GB, _) = hud.turquoise(255)
+let (CR, CG, CB, _) = hud.WHITE
+# the subtitle's and the hint's: the HUD's cyan
+let (PR, PG, PB, _) = hud.CYAN
+let PALE = (PR, PG, PB)
+let SAUCER = (220, 214, 200)
+let RIM = (230, 224, 210)
+let COFFEE = (111, 78, 55)
+# the map's search plate (points of the 720-high layout): the gap between
+# it and the map and the window's edges, its width at most and at least
+# beside the map (narrower, it goes over the map)
+let SEARCH_GAP = 16.0
+let SEARCH_MOST = 620.0
+let SEARCH_LEAST = 320.0
+
+# The search plate's width beside a map `mw` wide in a window `w` wide, the
+# plate and the map in the middle with a gap round them; 0 where it would
+# be narrower than SEARCH_LEAST
+fn search_width(w, mw, u) {
+  let room = w - mw - 3.0 * SEARCH_GAP * u
+  room >= SEARCH_LEAST * u ? Math.min(room, SEARCH_MOST * u) : 0.0
+}
+
+class TitleScreen {
+  # `text` the game's text in the player's language, whose fonts the
+  # type is in
+  new(@view, @text = textm.Text()) {
+    # its fonts and every character it may draw, the same at every size
+    @fonts = @text.fonts('menus')
+    @chars = @text.chars()
+    self.remake()
+    # the window's height the type is made for
+    @h = view.height()
+    # the area's map (world/data/map.png), loaded when first shown
+    @map_tex = nil
+  }
+
+  # The start's map: the area's map as large as the window holds it, the
+  # places a start is over at a press and the airports named on it, the
+  # cursor a cross with the heading set; the pointer moves the cursor over
+  # the map and a click starts there (the flow's aim and choose)
+  map(flow, w, h, u) {
+    let v = @view
+    @map_tex = @map_tex ??
+      v.texture_png(data.load('map.png')).filter('bilinear').wrap('clamp')
+    let head = @type.at(32.0 * u)
+    let title = flow.text.get('settings.map_title')
+    let tw = head.width(title)
+    head.text(title, (w - tw) / 2.0, 20.0 * u, CR, CG, CB)
+    # the map's box: its shape, between the title and the hint
+    let (top, bottom) = (70.0 * u, h - 70.0 * u)
+    let mh = bottom - top
+    let mw = mh * map_view.MAP_W / map_view.MAP_H
+    # the search open: its plate and the map one block in the middle, the
+    # plate on the left (0 wide: over the map, the window too narrow)
+    let plate = flow.search == nil ? 0.0 : search_width(w, mw, u)
+    let left = plate > 0.0 ? plate + SEARCH_GAP * u : 0.0
+    let (mx, my) = ((w - mw - left) / 2.0 + left, top)
+    let s = mh / map_view.MAP_H  # window points a map pixel
+    v.sprite(@map_tex, mx, my, mw, mh)
+    v.rect_line(mx, my, mw, mh, 2.0 * u, CR, CG, CB)
+    let at = fn (x, y) {
+      let (c, r) = map_view.texel(x, y)
+      (mx + c * s, my + r * s)
+    }
+    # the pointer over the map moves the cursor; a click starts there
+    let (px, py) = (v.mouse_x(), v.mouse_y())
+    let over = px >= mx && px <= mx + mw && py >= my && py <= my + mh
+    # (not while the search is open: its keys move the cursor there)
+    let moved = v.mouse_dx() != 0.0 || v.mouse_dy() != 0.0
+    if over && moved && flow.search == nil {
+      let (x, y) = map_view.plane((px - mx) / s, (py - my) / s)
+      flow.aim(x, y)
+    }
+    let small = @type.at(15.0 * u)
+    let sz = to_long(small.size())
+    for a in map_view.AIRPORTS {
+      let (ax, ay) = at(a.x, a.y)
+      small.text(a.name, ax + 4.0 * u, ay - sz / 2.0, 40, 40, 60)
+    }
+    for p in places.PLACES {
+      let (qx, qy) = at(p.x, p.y)
+      v.circle(qx, qy, 5.0 * u, GR, GG, GB)
+      v.circle_line(qx, qy, 5.0 * u, CR, CG, CB)
+      let name = flow.text.get("settings.place.{p.id}")
+      small.text(name, qx + 8.0 * u, qy - sz / 2.0, 0, 70, 80)
+    }
+    let (cx, cy) = flow.cursor
+    let (sx, sy) = at(cx, cy)
+    let arm = 14.0 * u
+    v.line(sx - arm, sy, sx + arm, sy, 2.0 * u, 200, 40, 160)
+    v.line(sx, sy - arm, sx, sy + arm, 2.0 * u, 200, 40, 160)
+    # the heading set: a line ahead from the cross
+    let hd = flow.settings.heading * Math.pi / 180.0
+    v.line(
+      sx,
+      sy,
+      sx + Math.sin(hd) * 2.4 * arm,
+      sy - Math.cos(hd) * 2.4 * arm,
+      3.0 * u,
+      200,
+      40,
+      160,
+    )
+    if flow.search != nil {
+      self.search(flow.search, mx, my, mw, plate, u, at)
+    } else if over && v.mouse_pressed('left') {
+      # where the pointer is, not where the keys last left the cursor
+      let (x, y) = map_view.plane((px - mx) / s, (py - my) / s)
+      flow.aim(x, y)
+      flow.choose()
+    }
+  }
+
+  # `s` as much of it as `w` points hold in `font`, cut with "..."
+  fit(s, w, font) {
+    letters.cut(s, w, |t| font.width(t), '...')
+  }
+
+  # The map's search open (ui/search.cul): its line on a cream plate
+  # `plate` wide on the map's left (0: over the map's top left), the
+  # candidates under it, the one marked on the plate and on the map; `at`
+  # puts a plane point on the window
+  search(search, mx, my, mw, plate, u, at) {
+    let v = @view
+    # the line and the candidates may have any name's characters, in any
+    # language, and the line what else is typed: a type of their own, made
+    # when the search first opens and again for a character it lacks
+    @search_chars ??= @chars + search.gazetteer.chars()
+    # (a scenery package's names too, which the gazetteer's characters may
+    # lack)
+    let lacking = (search.text + search.extra_chars)
+      .iter()
+      .filter(|c| !@search_chars.contains(c))
+      .join('')
+    if @search_type == nil || lacking != '' {
+      @search_chars += lacking
+      @search_type = typem.Type(v, @fonts, @search_chars)
+    }
+    let font = @search_type.at(17.0 * u)
+    let sz = to_long(font.size())
+    let gap = SEARCH_GAP * u
+    let w = plate > 0.0 ? plate : Math.min(mw - 2.0 * gap, SEARCH_MOST * u)
+    let (x0, y0) = plate > 0.0 ? (mx - gap - w, my) : (mx + gap, my + gap)
+    let row = 26.0 * u
+    let pad = 8.0 * u
+    let n = search.found.size()
+    let (sr, sg, sb) = SAUCER
+    v.alpha(235)
+    v.rect(x0, y0, w, row * to_float(1 + n) + pad, sr, sg, sb)
+    v.alpha(255)
+    v.rect_line(x0, y0, w, row + pad / 2.0, 2.0 * u, 40, 40, 60)
+    let line = "{search.text}_"
+    font.text(line, x0 + pad, y0 + (row + pad / 2.0 - sz) / 2.0, 20, 20, 40)
+    for i, c in search.found.enumerate() {
+      let y = y0 + row * to_float(i + 1) + pad / 2.0
+      v.rect(x0 + 2.0 * u, y, w - 4.0 * u, row, 200, 40, 160) if i == search.at
+      let (r, g, b) = i == search.at ? (255, 255, 255) : (20, 20, 40)
+      let label = self.fit(c.label, w - 2.0 * pad, font)
+      font.text(label, x0 + pad, y + (row - sz) / 2.0, r, g, b)
+    }
+    if n > 0 {
+      # the one marked on the map
+      let c = search.found[search.at]
+      let (qx, qy) = at(c.x, c.y)
+      v.circle(qx, qy, 7.0 * u, 200, 40, 160)
+      v.circle_line(qx, qy, 7.0 * u, CR, CG, CB)
+    }
+  }
+
+  # The type in the language's fonts made again, the search's with it
+  remake() {
+    @type = typem.Type(@view, @fonts, @chars)
+    @search_type = nil
+    @search_chars = nil
+  }
+
+  # The screens in `text`: where its language is another, its fonts and
+  # their type (each language's own name drawn in any, as chars() has
+  # them)
+  use(text) {
+    return if text.code == @text.code
+    @text = text
+    @fonts = text.fonts('menus')
+    @chars = text.chars()
+    self.remake()
+  }
+
+  # A frame opened on the turquoise: (w, h, u), u the window's points a
+  # point of the 720-high layout
+  open() {
+    let v = @view
+    let (w, h) = (v.width(), v.height())
+    # the type made again for a window of another height, the old
+    # let go, so a drag keeps one set of sizes, not every one it passed
+    if h != @h {
+      self.remake()
+      @h = h
+    }
+    v.begin_2d()
+    v.alpha(255)
+    v.rect(0.0, 0.0, w, h, GR, GG, GB)
+    (w, h, h / 720.0)
+  }
+
+  # `s` across the middle with its top at y, `size` points high, in (r, g, b)
+  centred(s, y, size, (r, g, b)) {
+    let font = @type.at(size)
+    font.text(s, (@view.width() - font.width(s)) / 2.0, y, r, g, b)
+  }
+
+  # The screen `flow` is at, `t` seconds since the game began (the steam's)
+  draw(flow, t) {
+    self.use(flow.text)
+    let (w, h, u) = self.open()
+    match flow.state {
+      'title' => self.title(flow, t, w, h, u),
+      'settings' => self.settings(flow, w, h, u),
+      'map' => self.map(flow, w, h, u),
+    }
+    self.centred(flow.hint, h - 48.0 * u, 18.0 * u, PALE)
+  }
+
+  # The loading card (ui/loading.cul's card): the flight chosen, while its
+  # scenery is made; a frame of its own, the same until the flight's first
+  loading(card) {
+    let (w, h, u) = self.open()
+    # the head (a long place's name, a narrow window) no wider than 0.9 of
+    # the window
+    let big = @type.at(64.0 * u)
+    let hw = big.width(card.head)
+    let size = 64.0 * u * Math.min(1.0, 0.9 * w / hw)
+    self.centred(card.head, h * 0.32, size, (CR, CG, CB))
+    self.centred(card.start, h * 0.32 + 96.0 * u, 28.0 * u, (CR, CG, CB))
+    self.centred(card.flight, h * 0.32 + 140.0 * u, 24.0 * u, PALE)
+    self.centred(card.wait, h - 48.0 * u, 18.0 * u, PALE)
+  }
+
+  title(flow, t, w, h, u) {
+    let v = @view
+    let font = @type.logo(84.0 * u)
+    let name = 'Flight Break'
+    let tw = font.width(name)
+    # the cup after the name, its saucer as wide as SAUCER_W of its scale
+    let s = 0.24 * u
+    let cup_w = 2.0 * 210.0 * s
+    let gap = 0.45 * to_long(font.size())
+    let x0 = (w - tw - gap - cup_w) / 2.0
+    let y = h * 0.32
+    font.text(name, x0, y, CR, CG, CB)
+    cup(v, x0 + tw + gap + cup_w / 2.0, y + 0.18 * to_long(font.size()), s, t)
+    # the menu, then the language's row under it and the voice's under
+    # that where there is one (the menu's last)
+    let rows = flow.menu.rows
+    let first = rows.map(|r| r.id).index_of('language')
+    let font = @type.at(30.0 * u)
+    let small = @type.at(24.0 * u)
+    let step = to_long(small.size()) * 1.7
+    # each row under the language's lifts the menu by its height, clear of
+    # the hint at the foot
+    let top = h * 0.6 - to_float(rows.size() - 1 - first) * step
+    let labels = rows[..first].map(|r| r.label)
+    mut hits = plates(v, font, labels, flow.menu.at, w / 2.0, top, u)
+    mut y = top + to_float(first) * to_long(font.size()) * 1.6 + 12.0 * u
+    for i in range(first, rows.size()) {
+      let icon = rows[i].id == 'voice' ? speaker : globe
+      let on = flow.menu.at == i
+      hits = hits + stepper(v, small, icon, rows[i].label, w / 2.0, y, on, i, u)
+      y += step
+    }
+    self.pointer(flow, hits)
+  }
+
+  # The pointer over this frame's `hits`, [{row, by, x, y, w, h}], handed
+  # to the flow: the last that holds it (an arrow, over its row)
+  pointer(flow, hits) {
+    let v = @view
+    let (px, py) = (v.mouse_x(), v.mouse_y())
+    mut hit = nil
+    for b in hits {
+      hit = b if px >= b.x && px < b.x + b.w && py >= b.y && py < b.y + b.h
+    }
+    flow.pointer(
+      hit,
+      moved: v.mouse_dx() != 0.0 || v.mouse_dy() != 0.0,
+      pressed: v.mouse_pressed('left'),
+    )
+  }
+
+  settings(flow, w, h, u) {
+    let v = @view
+    let head = @type.at(40.0 * u)
+    let title = flow.text.get('settings.title')
+    let tw = head.width(title)
+    head.text(title, (w - tw) / 2.0, 48.0 * u, CR, CG, CB)
+    let font = @type.at(24.0 * u)
+    let lines = flow.lines
+    # as close as the rows shown need, to fit over the hint at the foot
+    let step = Math.min(38.0 * u, (h - 230.0 * u) / lines.size())
+    let top = 130.0 * u
+    let (lx, vx) = (w / 2.0 - 300.0 * u, w / 2.0 + 60.0 * u)
+    let wide = fn (s) {
+      font.width(s)
+    }
+    let hits = []
+    for (i, l) in lines.enumerate() {
+      let y = top + i * step + (l.value == nil ? 0.6 * step : 0.0)
+      let on = i == flow.at
+      if l.value == nil {
+        # Fly and Back: plates in the middle
+        let x = w / 2.0 - wide(l.label) / 2.0
+        let box = plate(v, font, l.label, x, y, on, u, tall: step)
+        hits.push({row: i, by: 0, ...box})
+        continue
+      }
+      let (bx, by) = (lx - 20.0 * u, y - (step - font.size()) / 2.0)
+      let bw = 640.0 * u
+      hits.push({row: i, by: 0, x: bx, y: by, w: bw, h: step})
+      if on {
+        v.alpha(255)
+        v.rect_round(bx, by, bw, step, 1.0, CR, CG, CB)
+      }
+      let (r, g, b) = on ? (GR, GG, GB) : (CR, CG, CB)
+      font.text(l.label, lx, y, r, g, b)
+      let shown = on ? "<  {l.value}  >" : l.value
+      font.text(shown, vx, y, r, g, b)
+      if on {
+        # its < and >, each with half the gap round it
+        let aw = wide('<  ')
+        for (step_by, x) in [(-1, vx), (1, vx + wide(shown) - aw)] {
+          let ax = x - (step_by < 0 ? aw : 0.0) / 4.0
+          hits.push({row: i, by: step_by, x: ax, y: by, w: aw * 1.25, h: step})
+        }
+      }
+    }
+    # between the rows and the hint at the foot
+    let note = flow.note
+    if note != nil {
+      let small = @type.at(18.0 * u)
+      let nw = small.width(note)
+      let ny = h - 78.0 * u
+      small.text(note, (w - nw) / 2.0, ny, CR, CG, CB)
+    }
+    self.pointer(flow, hits)
+  }
+}
+
+# A row `label` at (x, y), on a cream plate when `on`: the plate's box
+# {x, y, w, h}, drawn or not
+fn plate(v, font, label, x, y, on, u, tall = nil) {
+  let lw = font.width(label)
+  let high = tall ?? to_long(font.size()) + 20.0 * u
+  let (bx, by) = (x - 28.0 * u, y - (high - font.size()) / 2.0)
+  if on {
+    v.alpha(255)
+    v.rect_round(bx, by, lw + 56.0 * u, high, 1.0, CR, CG, CB)
+    font.text(label, x, y, GR, GG, GB)
+  } else {
+    font.text(label, x, y, CR, CG, CB)
+  }
+  {x: bx, y: by, w: lw + 56.0 * u, h: high}
+}
+
+# A row stepped between values, the menu's `row`-th: `icon` (globe's or
+# speaker's) and `name` (the language's own: the game's, or its voice's)
+# in the middle at y, on a cream plate between < and > when `on`. Its
+# boxes as TitleScreen's pointer takes them: the row's, and when on its <
+# and > (a step back and on)
+fn stepper(v, font, icon, name, cx, y, on, row, u) {
+  let size = font.size()
+  let globe_w = 0.9 * size
+  let gap = 0.35 * size
+  let mid = globe_w + gap + font.width(name)
+  let x = cx - mid / 2.0
+  let arrow = font.width('<  ')
+  let pad = 28.0 * u
+  let high = to_long(size) + 20.0 * u
+  let by = y - (high - size) / 2.0
+  let (r, g, b) = on ? (GR, GG, GB) : (CR, CG, CB)
+  let bx = x - pad - (on ? arrow : 0.0)
+  let bw = mid + 2.0 * pad + (on ? 2.0 * arrow : 0.0)
+  if on {
+    v.alpha(255)
+    v.rect_round(bx, by, bw, high, 1.0, CR, CG, CB)
+    font.text('<', x - arrow, y, r, g, b)
+    font.text('>', x + mid + arrow - font.width('>'), y, r, g, b)
+  }
+  icon(v, x + globe_w / 2.0, y + 0.55 * size, globe_w / 2.0, (r, g, b), u)
+  font.text(name, x + globe_w + gap, y, r, g, b)
+  let hits = [{row, by: 0, x: bx, y: by, w: bw, h: high}]
+  if on {
+    # each with half its gap round it
+    hits.push({
+      row,
+      by: -1,
+      x: x - arrow * 1.25,
+      y: by,
+      w: arrow * 1.25,
+      h: high,
+    })
+    hits.push({row, by: 1, x: x + mid, y: by, w: arrow * 1.25, h: high})
+  }
+  hits
+}
+
+# A globe of radius `r` round (cx, cy) in (r, g, b): its rim, its axis and
+# a meridian either side, its equator and a parallel either side
+fn globe(v, cx, cy, radius, (r, g, b), u) {
+  let t = Math.max(1.5 * u, 0.12 * radius)
+  v.ring(cx, cy, radius - t, radius, 0.0, 360.0, r, g, b)
+  v.line(cx, cy - radius, cx, cy + radius, t, r, g, b)
+  v.line(cx - radius, cy, cx + radius, cy, t, r, g, b)
+  for side in [-1.0, 1.0] {
+    let py = cy + side * 0.5 * radius
+    let half = Math.sqrt(0.75) * radius
+    v.line(cx - half, py, cx + half, py, t, r, g, b)
+  }
+  v.path_begin()
+  for (x, y) in ellipse(cx, cy, 0.5 * radius, radius) {
+    v.path_to(x, y)
+  }
+  v.path_close()
+  v.path_stroke(t, r, g, b)
+}
+
+# A loudspeaker of half width `radius` round (cx, cy) in (r, g, b): its
+# box and cone, and a wave off its mouth
+fn speaker(v, cx, cy, radius, (r, g, b), u) {
+  let t = Math.max(1.5 * u, 0.12 * radius)
+  let left = cx - radius
+  let neck = left + 0.4 * radius
+  let mouth = cx + 0.1 * radius
+  v.path_begin()
+  # (x, and the height off the middle a share of `radius`)
+  for (x, dy) in [
+    (left, -0.35),
+    (neck, -0.35),
+    (mouth, -0.85),
+    (mouth, 0.85),
+    (neck, 0.35),
+    (left, 0.35),
+  ] {
+    v.path_to(x, cy + dy * radius)
+  }
+  v.path_close()
+  v.path_fill(r, g, b)
+  for at in [0.5, 0.9] {
+    v.ring(mouth, cy, at * radius - t, at * radius, -50.0, 50.0, r, g, b)
+  }
+}
+
+# The rows `labels` down the middle from y, the `at`-th on its plate:
+# their boxes, as TitleScreen's pointer takes them
+fn plates(v, font, labels, at, cx, y, u) {
+  let hits = []
+  for (i, label) in labels.enumerate() {
+    let lw = font.width(label)
+    let box = plate(
+      v,
+      font,
+      label,
+      cx - lw / 2.0,
+      y + i * to_long(font.size()) * 1.6,
+      i == at,
+      u,
+    )
+    hits.push({row: i, by: 0, ...box})
+  }
+  hits
+}
+
+# --- the cup -------------------------------------------------------------------
+
+# a convex polygon through `pts`, filled
+fn fill(v, pts, (r, g, b)) {
+  v.path_begin()
+  for (x, y) in pts {
+    v.path_to(x, y)
+  }
+  v.path_close()
+  v.path_fill(r, g, b)
+}
+
+fn ellipse(cx, cy, rx, ry) {
+  range(48).map(|i| {
+    let a = i * 2.0 * Math.pi / 48.0
+    (cx + rx * Math.cos(a), cy + ry * Math.sin(a))
+  }).collect()
+}
+
+# A cup of coffee on its saucer, its rim's middle at (cx, top), `s` its
+# scale (1: a rim 300 wide), its steam `t` seconds on
+fn cup(v, cx, top, s, t) {
+  let (tw, bw, h) = (150.0 * s, 112.0 * s, 150.0 * s)
+  steam(v, cx, top, s, t)
+  fill(v, ellipse(cx, top + h + 22.0 * s, 210.0 * s, 34.0 * s), SAUCER)
+  fill(v, ellipse(cx, top + h, bw, 24.0 * s), (CR, CG, CB))
+  fill(
+    v,
+    [(cx - tw, top), (cx + tw, top), (cx + bw, top + h), (cx - bw, top + h)],
+    (CR, CG, CB),
+  )
+  let (hx, hy, hw, hh) = (cx + tw - 6.0 * s, top + 60.0 * s, 44.0 * s, 70.0 * s)
+  v.ring(hx + hw * 0.5, hy + hh * 0.5, hw * 0.55, hw, -90.0, 90.0, CR, CG, CB)
+  fill(v, ellipse(cx, top, tw, 26.0 * s), RIM)
+  fill(v, ellipse(cx, top + 4.0 * s, tw - 12.0 * s, 18.0 * s), COFFEE)
+}
+
+# Three wisps of steam over the cup: soft dots along a wave that sways with
+# `t`, growing and fading as they rise
+fn steam(v, cx, top, s, t) {
+  for k in range(3) {
+    let x0 = cx + (k - 1) * 70.0 * s
+    for i in range(110) {
+      let f = i / 110.0
+      let y = top - 14.0 * s - f * 120.0 * s
+      let sway = Math.sin(k * 2.1 + f * 5.0 - t * 1.6) * (10.0 + 30.0 * f) * s
+      let fade = Math.sin(f * Math.pi) * (0.6 + 0.4 * Math.sin(t * 0.9 + k))
+      v.alpha(to_long(34.0 * Math.max(0.0, fade)))
+      v.circle(x0 + sway, y, (7.0 + 14.0 * f) * s, CR, CG, CB)
+    }
+  }
+  v.alpha(255)
+}
+
+export {TitleScreen}

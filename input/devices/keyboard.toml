@@ -1,0 +1,96 @@
+# The keyboard's defaults. Keys are read by their
+# place on a US layout, as culebra names them ("e", "space", "[", ...):
+# the hands keep their shape on any layout. "shift+e" is E with Shift held.
+# A key going down acts as the row naming the most of the modifiers held
+# then, until it comes up (input/controls.cul): E with Shift is the full
+# throttle and not also the throttle up; S, then Shift, still springs
+# back. A row may take a list of keys, and [] unbinds it.
+
+name = "Keyboard"
+
+[buttons]
+# right hand: the stick and the trim
+pitch_down = "i"
+pitch_up = "k"
+roll_left = "j"
+roll_right = "l"
+trim_down = "p"
+trim_up = ";"
+# the aileron trim (the jet's), over the roll's J and L for the same
+# fingers: Shift+J / L would take J from a recovery's I+J+Shift+E
+roll_trim_left = "u"
+roll_trim_right = "o"
+# left hand: the throttle and the rudder
+throttle_up = "e"
+throttle_down = "d"
+throttle_full = "shift+e"
+throttle_idle = "shift+d"
+rudder_left = "s"
+rudder_right = "f"
+rudder_left_keep = "shift+s"
+rudder_right_keep = "shift+f"
+# flaps, gear, brakes
+flaps_up = "a"
+flaps_down = "z"
+gear = "g"
+# the brake on the thumb: held with the rudder's S / F and the throttle's D
+brake = "space"
+# the parking brake: one key, as the keyboard figure shows it, under the
+# trim's ; for the pinky to reach down to on purpose
+parking = "/"
+# the autopilot and Coffee Break
+ap_off = "tab"
+hdg = "1"
+alt = "2"
+vs = "3"
+nav = "4"
+apr = "5"
+coffee = "6"
+flc = "8"
+speed = "9"
+set_minus = "["
+set_plus = "]"
+set_minus_10 = "shift+["
+set_plus_10 = "shift+]"
+# the camera, showing, the flight itself
+camera_left = "q"
+camera_right = "w"
+zoom_out = "-"
+zoom_in = "="
+camera_reset = "r"
+# the view: the cockpit or outside
+view = "h"
+# the key list: "?" for help (Shift and the parking brake's
+# /), the flight stopped while it is up
+help = "shift+/"
+map = "v"
+map_up = "shift+v"
+# the approach guide on and off
+approach_guide = "7"
+# the controls feel: its strip shown and its next
+# item, [ and ] its value while it shows, Esc closing it
+tune = "c"
+rewind = "backspace"
+# the flight's time x1, x2, x4, x8: < and >, Shift with
+# the keys under K and L, so a finger on the stick does not press them by
+# itself
+time_slower = "shift+,"
+time_faster = "shift+."
+pause = "escape"
+# past the right little finger's reach over P, [ and ], so a hand
+# flying does not press it
+screenshot = "\\"
+# the menus (the pause, the debrief, the title, the settings): up, down,
+# left and right as the stick, I, K, J and L, or the arrow keys (a menu
+# leaves the flight's hands, and most players reach for the arrows there)
+menu_up = ["i", "up"]
+menu_down = ["k", "down"]
+menu_left = ["j", "left"]
+menu_right = ["l", "right"]
+# not Space: it brakes (above), and is pressed on a landing's roll as the
+# debrief comes up by itself, which it must not answer
+menu_ok = "enter"
+menu_back = "escape"
+# the start's map: its search, the key under the
+# right little finger that types no letter of a name
+menu_search = "/"

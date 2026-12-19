@@ -1,0 +1,34 @@
+args = []
+culebra = "culebra 0.10.1-48-g979354f0 (vm+jit)"
+machine = "Darwin arm64"
+rewrites = []
+tool = "tools/pavement.cul"
+
+[cache]
+
+[code]
+"sim/units.cul" = "c037b8bb72dccf856cfdb1312ec5be9391bb114447919188d420ed5645a63a96"
+"tools/lib/common.cul" = "c01b7ef2bff9139a9a3ceaf9ea682dbf61ca48281e89e9a40edafc260f7b307f"
+"tools/lib/notes.cul" = "db7e2f6ef864e02eb6e0e8d8132d429e29c6f10bbb8b09025e7aa3ddb3df536e"
+"tools/lib/pdf.cul" = "2052dccbfdd8f50f1fab5bb672daa3308eb2b6feb3858edfafd4541f1d86a05b"
+"tools/pavement.cul" = "9c055130c54ff7740e894cf20731c3c35cd6bae6ab8f342f75497f4d485b9b76"
+"world/area.cul" = "e1762dde367902e5cef73aacb8531f08d72138fe4a8258e53be266190fcb425d"
+"world/data.cul" = "75d21c1b1a605225f9fd8fcd6105dbc1ac2af4221f1cbfe5e6eb05f43b96ca39"
+"world/data_dir.cul" = "d1c5cd19bce7562a6b252ec842eb2ec005a5ab717530c18fb2f306ac09f217ca"
+"world/geo.cul" = "f22d2b51c8947752f4460526f7c6d150f302652f208f74d3e161b2bd2e38e365"
+"world/polygon.cul" = "2a1b5768bb932384dbc51d97f86c6a85f1e78cf7392d7b00c5b89f603e25eeb8"
+"world/runways.cul" = "1556ab7e44091ed68334ec8b3939b4a6b5f25fc9d887d361f90fbb42406396ac"
+
+[inputs]
+"tools/faa/d-tpp/2612/00285AD.PDF" = "08dfc2a04e6640edf4f3807cbce47968094b39ff"
+"tools/faa/d-tpp/2612/00289AD.PDF" = "071a120bbcec86701d394658b8e1393b1e553ed4"
+"tools/faa/d-tpp/2612/00450AD.PDF" = "00f1c79e8ad73c4a4121c7dbb84054d23eae44bb"
+"tools/faa/d-tpp/2612/00610AD.PDF" = "80e7a38b3b92c0dc63deab452aa1d54d2b7d9bd0"
+"tools/faa/d-tpp/2612/00890AD.PDF" = "171c7c99aec71c7fe78355bfdc9efdeab39fd85e"
+"tools/pavement.toml" = "toml a04977b4c5c23fbdcf0915bf57f3b751786e2f3af5d5bfb3c578a3681cd32bb9"
+"world/data/rofa.toml" = "toml cff52f624cf3df4574b10ef7dd39f66e62bbec3012ffbbf9e6cc85085300730d"
+"world/data/runways.toml" = "toml 646a734dd304add4a530e66cca323d71f915235ba2bf51dab7a96b7344790ec0"
+
+[outputs]
+"world/data/pavement.bin" = "6b8cced4fbe6ba1a2a5bb72b36dba663d3c3531f"
+"world/data/pavement.meta.toml" = "toml 51bbd6571ac9f78df229b545ba1b8cb67098194424a901c3d7a6d071eb4d8a18"

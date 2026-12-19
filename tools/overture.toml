@@ -1,0 +1,75 @@
+# How tools/overture.cul reads Overture's buildings into buildings.bin's terms:
+# the class OpenStreetMap or Esri gives a
+# building, as MapPLUTO's land use and building class, which the city's
+# buildings carry and render/facade.cul chooses a style by.
+
+# Overture class -> [MapPLUTO land use, MapPLUTO building class]. Land use: 1
+# one and two family, 2 walk-up, 4 mixed, 5 commercial, 6 industrial, 7
+# transport, 8 public, 10 parking. Class: A one family, B two family, C
+# walk-up, D elevator, E warehouse, F factory, G garage, K store, O office,
+# H hotel, I hospital, M church, W school, Q outdoor. A class not here is
+# neither (0, '').
+[class]
+house = [1, 'A1']
+detached = [1, 'A1']
+bungalow = [1, 'A1']
+cabin = [1, 'A1']
+farm = [1, 'A1']
+residential = [1, 'A1']
+static_caravan = [1, 'A1']
+semidetached_house = [1, 'B2']
+terrace = [1, 'A5']
+apartments = [2, 'C0']
+dormitory = [2, 'C0']
+commercial = [5, 'K1']
+retail = [5, 'K1']
+supermarket = [5, 'K1']
+office = [5, 'O1']
+hotel = [5, 'H1']
+industrial = [6, 'F1']
+manufacture = [6, 'F1']
+warehouse = [6, 'E1']
+storage_tank = [6, 'E1']
+garage = [10, 'G1']
+garages = [10, 'G1']
+parking = [10, 'G1']
+carport = [10, 'G1']
+shed = [10, 'G1']
+train_station = [7, 'U1']
+transportation = [7, 'U1']
+hospital = [8, 'I1']
+school = [8, 'W1']
+college = [8, 'W1']
+university = [8, 'W1']
+kindergarten = [8, 'W1']
+library = [8, 'W1']
+church = [8, 'M1']
+chapel = [8, 'M1']
+religious = [8, 'M1']
+public = [8, 'Y1']
+civic = [8, 'Y1']
+government = [8, 'Y1']
+post_office = [8, 'Y1']
+
+# Overture class -> the City's feature code, for the classes the scenery draws
+# off the ground (render/art/facades.toml [raised]): OpenStreetMap's roof on
+# posts (a gas station's, one over a walk) and the carport are a canopy, the
+# City's 1001 (Gas Station Canopy). Any other is 0.
+[code]
+roof = 1001
+carport = 1001
+
+# A building of no class (most of Microsoft's) is taken for a house when its
+# outline is no larger than this, m^2: the area's houses are 100 to 200 m^2
+# and the classed shops, schools and warehouses 400 and more. Not on the
+# grounds of an airport built (world/airport_grounds.cul): there it is a shed
+# or a fuel tank, and of no class.
+[unclassed]
+house_m2 = 300.0
+
+# The height of a building the data gives none: the median of the heights the
+# data gives buildings of the same size (area within a power of two) on the
+# same land cover (NLCD class), or of the same size alone where fewer than
+# `min_known` such have one.
+[estimate]
+min_known = 50

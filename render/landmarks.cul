@@ -1,0 +1,1697 @@
+# The landmarks (drawn at every distance, in place of the
+# footprints under them), each one file of render/art/landmarks/: where it
+# stands and its shape, as data the landmark tool (render/landmark.cul) and
+# the kinds of bridge (render/bridges.cul) build. The files' form is in that
+# directory's README.md; this file reads them and builds them.
+#
+# A landmark stands on a building of the data, found by its number (BIN) in
+# the tile of `at` or one next to it: the frame is that footprint's (centre,
+# sides, ground; in Manhattan x runs crosstown to the east, y uptown) unless
+# `angle` turns it, and `bins` are every footprint it takes the place of. One
+# with no footprint has its own frame: `at` its middle, `angle` its x,
+# `ground` measured once from the terrain there; a bridge's ground is the
+# water.
+
+import area from '../world/area.cul'
+import data_dir from '../world/data_dir.cul'
+import geo from '../world/geo.cul'
+import poly from '../world/polygon.cul'
+import terrain from '../world/terrain.cul'
+import br from './bridges.cul'
+import facade from './facade.cul'
+import lm from './landmark.cul'
+import pal from './palette.cul'
+
+let DIR = Dir.embedded('art/landmarks')
+
+# an error of a file, `where` in it (`located`: already told where, which
+# `within` does not tell again)
+fn fail(where, message) {
+  throw {kind: 'ValueError', message: "{where}: {message}", located: true}
+}
+
+# `f()`, an error from deeper (the landmark tool's, the TOML parser's) told
+# with `where`, which it does not name
+fn within(where, f) {
+  try {
+    f()
+  } catch e {
+    throw e if e.kind != 'ValueError' || e.get('located', false)
+    fail(where, e.message)
+  }
+}
+
+for name in lm.COLOURS.keys() {
+  throw "{name} is both a colour and a facade style" if facade.STYLES.contains(name)
+}
+
+# --- reading a table ------------------------------------------------------------------
+
+# The facade styles the looks of a file name, the built-in ones: `style(v)`
+# the style a look's name is (nil: none), `tints(s)` how many tints style
+# `s` has. A package's files have their own (render/package_styles.cul's
+# Looks), its styles first.
+class BuiltInLooks {
+  style(v) {
+    facade.STYLES.contains(v) ? v : nil
+  }
+
+  tints(s) {
+    facade.style_def(s).tints.size()
+  }
+}
+
+let BUILT_IN_LOOKS = BuiltInLooks()
+
+# One table of a file, `where` in it (for the errors): each value read by its
+# key and its type, and `done` once all are read, which finds a key nothing
+# read (a misspelt one). So what a table may hold is what its reader reads,
+# in one place.
+class Table {
+  # `looks` the styles the looks of the file name (BuiltInLooks's, `entry`'s)
+  new(@t, @where, @looks = BUILT_IN_LOOKS) {
+    fail(where, "a table, not {t}") if t !is Object
+    @read = Set()
+  }
+
+  has(k) {
+    @t.has(k)
+  }
+
+  # the value of `k` as written, nil when it has none
+  raw(k) {
+    @read.add(k)
+    @t.has(k) ? @t[k] : nil
+  }
+
+  need(k) {
+    fail(@where, "{k} is missing") unless @t.has(k)
+    self.raw(k)
+  }
+
+  num(k) {
+    num(self.need(k), self.at(k))
+  }
+
+  num_or(k, d) {
+    @t.has(k) ? self.num(k) : d
+  }
+
+  whole(k) {
+    let v = self.need(k)
+    fail(self.at(k), "a whole number, not {v}") unless v is Long
+    v
+  }
+
+  nums(k, n) {
+    nums(self.need(k), n, self.at(k))
+  }
+
+  pair(k) {
+    self.nums(k, 2)
+  }
+
+  # a point [x, y], or a list of them
+  points(k) {
+    let v = self.need(k)
+    v is Array && !v.empty() && v[0] is Array
+      ? v.map(|q| nums(q, 2, self.at(k)))
+      : [self.pair(k)]
+  }
+
+  # a pair, or one number for both
+  pair_or_one(k) {
+    self.need(k) is Array ? self.pair(k) : (self.num(k), self.num(k))
+  }
+
+  flag(k) {
+    return false unless @t.has(k)
+    let v = self.raw(k)
+    fail(self.at(k), "true or false, not {v}") unless v is Bool
+    v
+  }
+
+  # a list, each of it one of `options` (strings)
+  choices(k, options) {
+    let v = self.list(k)
+    for c in v {
+      fail(
+        self.at(k),
+        "one of {options.join(', ')}, not {c}",
+      ) unless options.contains(c)
+    }
+    v
+  }
+
+  # one of `options` (strings), or nil when it has none and `optional`
+  choice(k, options, *, optional = false) {
+    return nil if optional && !@t.has(k)
+    let v = self.need(k)
+    fail(
+      self.at(k),
+      "one of {options.join(', ')}, not {v}",
+    ) unless options.contains(v)
+    v
+  }
+
+  list(k) {
+    let v = self.need(k)
+    fail(self.at(k), "a list, not {v}") unless v is Array
+    v
+  }
+
+  # each table of the list `k`
+  tables(k) {
+    let v = self.list(k)
+    iota(v.size()).map(|i| Table(v[i], "{self.at(k)} {i + 1}", @looks))
+  }
+
+  table(k) {
+    Table(self.need(k), self.at(k), @looks)
+  }
+
+  table_or(k) {
+    @t.has(k) ? self.table(k) : nil
+  }
+
+  # A look: a facade style's name (render/art/facades.toml), whose tiles the
+  # walls wear, or a colour's (render/landmark.cul's COLOURS).
+  look(k) {
+    look(self.need(k), self.at(k), @looks)
+  }
+
+  colour(k) {
+    let c = self.look(k)
+    fail(
+      self.at(k),
+      "{@t[k]} is a facade style, not one colour",
+    ) unless c is Long
+    c
+  }
+
+  colour_or(k) {
+    @t.has(k) ? self.colour(k) : nil
+  }
+
+  # a facade's tint: its family's index, one of the tints of the style the
+  # table's `look` is (a colour's look wears none)
+  tint(k) {
+    return nil unless @t.has(k)
+    let v = self.raw(k)
+    fail(self.at(k), "a number, not {v}") unless v is Long
+    let look = @t.has('look') ? self.look('look') : nil
+    if look is String {
+      let n = @looks.tints(look)
+      fail(self.at(k), "one of {look}'s {n} tints (0 to {n - 1}), not {v}") unless v >= 0 &&
+        v < n
+    }
+    v
+  }
+
+  # A light's colour as (r, g, b): a palette index, or a mix of two
+  # `{ mix = [a, b], t }`, as render/art/lights.toml's colours are.
+  # A light's width in pixels of the standard's frame across, `k` of the table, or nil
+  # for render/art/lights.toml's [landmark] width_px, which the light takes
+  # when it is drawn (render/landmark.cul's glows).
+  light_width(k) {
+    let w = self.num_or(k, nil)
+    fail(self.at(k), 'some pixels across') unless w == nil || w > 0.0
+    w
+  }
+
+  glow(k) {
+    let v = self.need(k)
+    let index = |i| {
+      fail(
+        self.at(k),
+        "a palette index (0 to {pal.COUNT - 1}), not {i}",
+      ) unless i is Long && i >= 0 && i < pal.COUNT
+      i
+    }
+    return pal.rgb(index(v)) unless v is Object
+    let m = Table(v, self.at(k), @looks)
+    let ab = m.list('mix')
+    fail(m.at('mix'), "two colours, not {ab}") unless ab.size() == 2
+    let t = m.num('t')
+    fail(m.at('t'), "a share from 0 to 1, not {t}") unless t >= 0.0 && t <= 1.0
+    let spec = {mix: ab.map(index), t}
+    m.done()
+    pal.colour(spec)
+  }
+
+  # where the value of `k` is
+  at(k) {
+    "{@where} {k}"
+  }
+
+  # that every key was read
+  done() {
+    let extra = @t.keys().filter(|k| !@read.contains(k))
+    fail(@where, "no {extra.join(', ')} here") unless extra.empty()
+  }
+}
+
+fn num(v, where) {
+  fail(where, "a number, not {v}") unless v is Long || v is Float
+  to_float(v)
+}
+
+# `n` numbers as a tuple
+fn nums(v, n, where) {
+  fail(where, "{n} numbers, not {v}") unless v is Array && v.size() == n
+  let x = v.map(|e| num(e, where))
+  match n {
+    2 => (x[0], x[1]),
+    3 => (x[0], x[1], x[2]),
+    4 => (x[0], x[1], x[2], x[3]),
+  }
+}
+
+# `looks` the styles the looks of the file name (BuiltInLooks's)
+fn look(v, where, looks) {
+  let style = v is String ? looks.style(v) : nil
+  return style if style != nil
+  return lm.COLOURS[v] if v is String && lm.COLOURS.has(v)
+  fail(
+    where,
+    "no look {v}: a facade style ({facade.STYLES.join(', ')}) or a colour ({lm.COLOURS.keys().join(', ')})",
+  )
+}
+
+# --- placing points ----------------------------------------------------------------------
+#
+# A part's points are placed in the frame by a turn about the origin and a
+# shift (a group's copy, a part's `at`): (cos, sin, dx, dy).
+
+let IDENTITY = (1.0, 0.0, 0.0, 0.0)
+
+fn apply((c, s, dx, dy), (x, y)) {
+  (x * c - y * s + dx, x * s + y * c + dy)
+}
+
+# `inner`, then `outer`
+fn compose(outer, inner) {
+  let (c, s, _, _) = outer
+  let (ic, is, ix, iy) = inner
+  let (x, y) = apply(outer, (ix, iy))
+  (c * ic - s * is, s * ic + c * is, x, y)
+}
+
+fn turn(deg) {
+  let (c, s) = lm.turned((1.0, 0.0), deg)
+  (c, s, 0.0, 0.0)
+}
+
+fn shift(dx, dy) {
+  (1.0, 0.0, dx, dy)
+}
+
+fn placed(tf, ring) {
+  tf == IDENTITY ? ring : ring.map(|q| apply(tf, q))
+}
+
+# A height of a part: a number, or a name the context gives ("top": a
+# pier's).
+fn height(v, c, where) {
+  return c.vars[v] if v is String && c.vars.has(v)
+  num(v, where)
+}
+
+fn heights(t, k, n, c) {
+  let v = t.list(k)
+  fail(t.at(k), "{n} heights, not {v}") if v.size() != n
+  v.map(|z| height(z, c, t.at(k)))
+}
+
+# --- rings -------------------------------------------------------------------------------
+
+# a named ring being made (`shape`)
+let MAKING = 'making'
+
+let SHAPES = [
+  'ring',
+  'rect',
+  'square',
+  'box',
+  'ngon',
+  'oval',
+  'notched',
+  'points',
+  'latlon',
+  'midpoints',
+]
+
+# A ring of the frame, before a part's copy places it: "footprint" (the
+# outline of the footprint the landmark stands on), a named ring of the
+# file's [rings] (made once a landmark), or a table of one shape and what
+# changes it (README.md).
+fn shape(v, c, where) {
+  if v is String {
+    if v == 'footprint' {
+      fail(where, 'no footprint here: the frame is its own') if c.f.ring == nil
+      return c.f.ring
+    }
+    fail(where, "no ring {v}") unless c.rings.has(v)
+    fail(
+      where,
+      "ring {v} is made of itself",
+    ) if c.made.has(v) && c.made[v] == MAKING
+    if !c.made.has(v) {
+      c.made[v] = MAKING
+      c.made[v] = shape(c.rings[v], c, "{c.where} [rings] {v}")
+    }
+    return c.made[v]
+  }
+  let t = Table(v, where, c.looks)
+  let which = SHAPES.filter(|k| t.has(k))
+  fail(
+    where,
+    "one shape of {SHAPES.join(', ')}, not {which}",
+  ) unless which.size() == 1
+  let foot = |k| t.raw(k) == 'footprint'
+  let ring = match which[0] {
+    'ring' => shape(t.raw('ring'), c, t.at('ring')),
+    'rect' => {
+      let (a, b) = foot('rect') ? (c.f.w, c.f.d) : t.pair('rect')
+      lm.rect(a, b)
+    },
+    'square' => lm.square(foot('square') ? c.f.w : t.num('square')),
+    'box' => {
+      let (x0, x1, y0, y1) = t.nums('box', 4)
+      lm.box(x0, x1, y0, y1)
+    },
+    'ngon' => lm.ngon(
+      t.whole('ngon'),
+      t.num('radius'),
+      start: t.num_or('start', 0.0),
+    ),
+    'oval' => {
+      let (rx, ry) = t.pair('oval')
+      lm.oval(rx, ry, n: t.has('corners') ? t.whole('corners') : 32)
+    },
+    'notched' => {
+      let (s, n) = t.pair('notched')
+      lm.notched(s, n)
+    },
+    'points' => t.list('points').map(|q| nums(q, 2, t.at('points'))),
+    'latlon' => {
+      let f = c.f
+      let plane = t.list('latlon').map(|q| {
+        let (lat, lon) = nums(q, 2, t.at('latlon'))
+        geo.to_xy(lat, lon)
+      })
+      lm.rot(plane.map(|(x, y)| (x - f.x, y - f.y)), -f.angle)
+    },
+    'midpoints' => lm.midpoints(shape(
+      t.raw('midpoints'),
+      c,
+      t.at('midpoints'),
+    )),
+  }
+  mut r = ring
+  if t.has('scale') {
+    let (sx, sy) = t.pair_or_one('scale')
+    r = lm.scale(r, sx, sy:)
+  }
+  r = lm.rot(r, t.num('turn')) if t.has('turn')
+  if t.has('at') {
+    let (dx, dy) = t.pair('at')
+    r = lm.shift(r, dx, dy)
+  }
+  r = lm.subdivide(r) if t.flag('split')
+  t.done()
+  r
+}
+
+# --- parts -------------------------------------------------------------------------------
+
+let KINDS = [
+  'prism',
+  'loft',
+  'tapers',
+  'setbacks',
+  'struts',
+  'mast',
+  'stands',
+  'lights',
+  'group',
+]
+
+# Part `p` of the file built on c.mark: read once, then built at each of its
+# copies in turn (`at` one point or a list of them, or `around` that many
+# turns about the origin from `start` degrees).
+fn part(p, c, where) {
+  fail(where, "a table, not {p}") if p !is Object
+  let name = p.has('preset') ? p.preset : nil
+  fail(where, "no preset {name}") if name != nil && !c.presets.has(name)
+  let t = Table(name == nil ? p : {...c.presets[name], ...p}, where, c.looks)
+  t.raw('preset')
+  let kind = t.choice('kind', KINDS)
+  fail(where, 'at or around, not both') if t.has('at') && t.has('around')
+  let copies = cond {
+    t.has('around') => {
+      let (n, start) = (t.whole('around'), t.num_or('start', 0.0))
+      iota(n).map(|k| turn(start + 360.0 * k / n))
+    },
+    !t.has('at') => [IDENTITY],
+    _ => t.points('at').map(|(dx, dy)| shift(dx, dy)),
+  }
+  let build = match kind {
+    'prism' => prism(t, c),
+    'loft' => loft(t, c),
+    'tapers' => tapers(t, c),
+    'setbacks' => setbacks(t, c),
+    'struts' => struts(t, c, apart: t.has('at')),
+    'mast' => mast(t, c),
+    'stands' => stands(t, c),
+    'lights' => lights(t, c),
+    'group' => group(t, c),
+  }
+  t.done()
+  within(where, || for copy in copies {
+    build(compose(c.tf, copy))
+  })
+}
+
+# Each part's reader reads its table and gives what builds it at a copy (a
+# turn and a shift, `apply`).
+
+fn group(t, c) {
+  let parts = t.list('part')
+  |tf| for k, p in parts.enumerate() {
+    part(p, {...c, tf}, "{t.at('part')} {k + 1}")
+  }
+}
+
+# A loft, or with `lattice` (`members`, its panels about `panel` high) a
+# lattice column of that shape (br.column: a steel pier's tower).
+fn loft(t, c) {
+  let lower = shape(t.need('ring'), c, t.at('ring'))
+  let upper = shape(t.need('upper'), c, t.at('upper'))
+  let zs = heights(t, 'z', 2, c)
+  if t.has('lattice') {
+    let l = paneled(t.table('lattice'))
+    return |tf| br.column(
+      c.mark,
+      placed(tf, lower),
+      placed(tf, upper),
+      zs[0],
+      zs[1],
+      l,
+    )
+  }
+  let (lk, tn, cp) = (t.look('look'), t.tint('tint'), t.colour_or('cap'))
+  |tf| c.mark.loft(
+    placed(tf, lower),
+    placed(tf, upper),
+    zs[0],
+    zs[1],
+    lk,
+    tint: tn,
+    cap: cp,
+  )
+}
+
+fn tapers(t, c) {
+  let rs = t.list('rings').map(|r| shape(r, c, t.at('rings')))
+  fail(t.where, 'tapers are two rings or more') if rs.size() < 2
+  let zs = heights(t, 'z', rs.size(), c)
+  let (lk, tn) = (t.look('look'), t.tint('tint'))
+  |tf| c.mark.tapers(
+    iota(rs.size()).map(|k| (placed(tf, rs[k]), zs[k])),
+    lk,
+    tint: tn,
+  )
+}
+
+fn setbacks(t, c) {
+  let r = shape(t.need('ring'), c, t.at('ring'))
+  let z0 = height(t.need('z'), c, t.at('z'))
+  let w = t.at('tiers')
+  let tiers = t.list('tiers').map(|v| {
+    fail(
+      w,
+      "a tier is [height, inset], not {v}",
+    ) unless v is Array && v.size() == 2
+    let d = v[1]
+    (num(v[0], w), d is Array ? d.map(|x| num(x, w)) : num(d, w))
+  })
+  let (lk, tn) = (t.look('look'), t.tint('tint'))
+  |tf| c.mark.setbacks(placed(tf, r), z0, tiers, lk, tint: tn)
+}
+
+# Thin members: each point [x, y, z], or with `polar` [r, deg, z] (r out from
+# the origin at `deg` degrees counter-clockwise from x). The members are one
+# lattice (lm.Landmark's `lattice`), met as one, not member by member: of
+# every copy turned `around` the origin (a steel tower's sides), or with
+# `apart` (copies `at` points of their own) of each copy.
+fn struts(t, c, *, apart) {
+  let lk = t.colour('look')
+  let polar = t.flag('polar')
+  let point = |v, where| {
+    let (a, b, z) = nums(v, 3, where)
+    let (x, y) = polar ? lm.turned((a, 0.0), b) : (a, b)
+    (x, y, z)
+  }
+  let members = t.tables('members').map(|m| {
+    let r = m.has('radius') ? m.pair_or_one('radius') : t.pair_or_one('radius')
+    let s = (
+      point(m.need('from'), m.at('from')),
+      point(m.need('to'), m.at('to')),
+      r,
+    )
+    m.done()
+    s
+  })
+  # the part's radius, when every member has its own
+  t.raw('radius')
+  let together = apart ? nil : c.mark.lattice()
+  |tf| {
+    let lattice = together ?? c.mark.lattice()
+    for ((ax, ay, az), (bx, by, bz), (r0, r1)) in members {
+      let ((px, py), (qx, qy)) = (apply(tf, (ax, ay)), apply(tf, (bx, by)))
+      c.mark.strut((px, py, az), (qx, qy, bz), r0, r1, lk, lattice:)
+    }
+  }
+}
+
+fn mast(t, c) {
+  let zs = heights(t, 'z', 2, c)
+  let (r0, r1) = t.pair('radius')
+  let lk = t.colour('look')
+  |tf| c.mark.mast(r0, r1, zs[0], zs[1], lk, at: apply(tf, (0.0, 0.0)))
+}
+
+# A prism: its heights `z`, or from its `floor` (0 by default) `storeys`
+# storeys of `storey` metres up; on the landmark's ground, or with `ground =
+# "terrain"` on the mean of the terrain at `ground_at` (a point of the part,
+# or a list of them), along its outline when it names none
+# (render/landmark.cul: its walls reach down to the lowest along its outline
+# all the same); a `roof` on it.
+fn prism(t, c) {
+  let r = shape(t.need('ring'), c, t.at('ring'))
+  fail(t.where, 'z or storeys, not both') if t.has('z') && t.has('storeys')
+  let (z0, z1) = cond {
+    t.has('z') => {
+      let zs = heights(t, 'z', 2, c)
+      (zs[0], zs[1])
+    },
+    _ => {
+      let floor = t.num_or('floor', 0.0)
+      (floor, floor + t.whole('storeys') * t.num('storey'))
+    },
+  }
+  let on_terrain = t.choice('ground', ['terrain'], optional: true) != nil
+  # a bridge stands on the water: its frame carries no terrain (`bridges`)
+  fail(
+    t.at('ground'),
+    "a bridge's part stands on its frame",
+  ) if on_terrain && c.bridge
+  fail(
+    t.at('ground_at'),
+    'is for a part on the terrain',
+  ) if t.has('ground_at') && !on_terrain
+  # where the terrain is read, in the part's frame: the points the file
+  # names, or along the outline
+  let reads = t.has('ground_at') ? t.points('ground_at') : lm.along(r)
+  let (lk, tn, cp) = (t.look('look'), t.tint('tint'), t.colour_or('cap'))
+  let rf = t.has('roof') ? roof(t.table('roof')) : nil
+  |tf| {
+    let ring = placed(tf, r)
+    let base = on_terrain ? terrain_base(placed(tf, reads), c) : 0.0
+    c.mark.prism(ring, z0, z1, lk, tint: tn, cap: cp, base:)
+    rf(c.mark, ring, z1, base) if rf != nil
+  }
+}
+
+# Lights: dots at `points` ([x, y, z] each), a closed line
+# round `ring` at each height of `z`, and a line through `line` ([x, y, z]
+# each), any of them; in `colour` (Table.glow), `width` pixels of the standard's frame
+# across (lights.toml's [landmark] by default).
+fn lights(t, c) {
+  let rgb = t.glow('colour')
+  let width = t.light_width('width')
+  # a point's height may be a name the context gives, as a ring's z
+  let xyz = |k| t.list(k).map(|q| {
+    fail(t.at(k), "[x, y, z], not {q}") unless q is Array && q.size() == 3
+    let (x, y) = nums(q.slice(0, 2), 2, t.at(k))
+    (x, y, height(q[2], c, t.at(k)))
+  })
+  let dots = t.has('points') ? xyz('points') : []
+  fail(t.where, 'a ring is lit at its heights z') if t.has('ring') != t.has('z')
+  let ring = t.has('ring') ? shape(t.raw('ring'), c, t.at('ring')) : nil
+  let zs = ring == nil ? [] : t.list('z').map(|z| height(z, c, t.at('z')))
+  fail(t.at('z'), 'one height or more') if ring != nil && zs.empty()
+  let line = t.has('line') ? xyz('line') : nil
+  fail(
+    t.at('line'),
+    'a line through two points or more',
+  ) if line != nil && line.size() < 2
+  fail(
+    t.where,
+    'points, a ring or a line',
+  ) if dots.empty() && ring == nil && line == nil
+  |tf| {
+    let at = |(x, y, z)| {
+      let (px, py) = apply(tf, (x, y))
+      (px, py, z)
+    }
+    let segs = dots.map(|p| (at(p), at(p)))
+    if ring != nil {
+      let r = placed(tf, ring)
+      let n = r.size()
+      for z in zs {
+        for k in 0..n {
+          let ((ax, ay), (bx, by)) = (r[k], r[(k + 1) % n])
+          segs.push(((ax, ay, z), (bx, by, z)))
+        }
+      }
+    }
+    if line != nil {
+      for k in 0..line.size() - 1 {
+        segs.push((at(line[k]), at(line[k + 1])))
+      }
+    }
+    c.mark.light(segs, rgb, width)
+  }
+}
+
+# the mean of the terrain at `pts` (the frame's), over the landmark's ground
+fn terrain_base(pts, c) {
+  let hs = pts.map(|(x, y)| {
+    let (wx, wy, _) = c.mark.world(x, y, 0.0)
+    c.f.terrain.height(wx, wy)
+  })
+  hs.sum() / hs.size() - c.f.ground
+}
+
+# A prism's roof over its ring from its top on its ground: a gable rising
+# `gable` metres to a ridge `ridge` wide (0 by default) along the ring's
+# longer sides, over the whole ring or, `over = "ends"`, over the pavilions
+# at the ends of an H (lm.pavilions); or a dome rising `dome` metres from the
+# ring's corners.
+fn roof(t) {
+  let lk = t.look('look')
+  fail(t.where, 'a dome or a gable') unless t.has('dome') != t.has('gable')
+  if t.has('dome') {
+    let rise = t.num('dome')
+    t.done()
+    return |mark, r, z, base| {
+      let n = r.size()
+      let (cx, cy) = (r.map(|q| q[0]).sum() / n, r.map(|q| q[1]).sum() / n)
+      let rim = Math.sqrt((r[0][0] - cx) ** 2 + (r[0][1] - cy) ** 2)
+      mark.tapers(lm.dome(rim, rise, z, cx, cy), lk, base:)
+    }
+  }
+  let (rise, width) = (t.num('gable'), t.num_or('ridge', 0.0))
+  let ends = t.choice('over', ['ends'], optional: true) != nil
+  t.done()
+  |mark, r, z, base| for foot in ends ? lm.pavilions(r) : [r] {
+    mark.loft(foot, lm.ridge(foot, width), z, z + rise, lk, base:)
+  }
+}
+
+# Stands round a field (lm.stands): the tiers' bands between copies of
+# `ring` scaled by each tier's `scale` [inner, outer], each `height` high;
+# `low`: those beyond the line through the two points `beyond` (from the
+# origin) `rise` times as high (an outfield).
+fn stands(t, c) {
+  let r = shape(t.need('ring'), c, t.at('ring'))
+  let tiers = t.tables('tiers').map(|v| {
+    let (si, so) = v.pair('scale')
+    let tier = (si, so, v.num('height'), v.look('look'))
+    v.done()
+    tier
+  })
+  let field = t.look('field')
+  let low = t.table_or('low')
+  let (line, k) = cond {
+    low == nil => (nil, 1.0),
+    _ => {
+      let l = low.list('beyond').map(|q| nums(q, 2, low.at('beyond')))
+      fail(low.at('beyond'), 'a line through two points') unless l.size() == 2
+      let rise = low.num('rise')
+      low.done()
+      (l, rise)
+    },
+  }
+  |tf| {
+    let rise = cond {
+      line == nil => |_| 1.0,
+      _ => {
+        let ((ax, ay), (bx, by)) = (apply(tf, line[0]), apply(tf, line[1]))
+        # which side of the line a point is on: the origin's is not low
+        let side = |(x, y)| (bx - ax) * (y - ay) - (by - ay) * (x - ax)
+        let home = side(apply(tf, (0.0, 0.0))) > 0.0
+        |p| (side(p) > 0.0) == home ? 1.0 : k
+      },
+    }
+    lm.stands(
+      c.mark,
+      placed(tf, r),
+      tiers,
+      field,
+      rise,
+      at: apply(tf, (0.0, 0.0)),
+    )
+  }
+}
+
+# --- the kinds of bridge ---------------------------------------------------------------
+#
+# Each table read into what its kind in render/bridges.cul takes; the names
+# are README.md's.
+
+# A lattice's members (br.members'): {posts, diagonals, span, r, look}, the
+# diagonals none by default, `span` panels for a lattice's.
+fn members(t) {
+  let diagonals = t.choice('diagonals', ['v', 'x', 'lattice'], optional: true)
+  let m = {
+    posts: t.flag('posts'),
+    diagonals,
+    span: diagonals == 'lattice' ? t.whole('span') : nil,
+    r: radii(t.table('radius')),
+    look: t.colour('look'),
+  }
+  fail(
+    t.at('span'),
+    'a lattice spans two panels or more',
+  ) if diagonals == 'lattice' && m.span < 2
+  m
+}
+
+# A truss along a deck (`members`, br.web's): its planes `y` (by default the
+# deck's edges, at ±`width` / 2), `z` [lower chord, upper chord], `chords`
+# the ones that are members (both by default), panels about `panel` long.
+fn truss(t, width) {
+  let w = {
+    ...members(t),
+    ys: t.has('y')
+      ? t.list('y').map(|y| num(y, t.at('y')))
+      : [-width / 2.0, width / 2.0],
+    z: t.pair('z'),
+    chords: t.has('chords') ? t.choices('chords', ['lo', 'hi']) : ['lo', 'hi'],
+    panel: t.num('panel'),
+  }
+  t.done()
+  w
+}
+
+fn deck(t) {
+  surface(t, t.num('width'))
+}
+
+# What a deck `width` wide is ({width, z0, z1, look, tint, road, open,
+# roadways, strips}), table `t` read whole.
+fn surface(t, width) {
+  let (z0, z1) = t.pair('z')
+  let open = t.num_or('open', 0.0)
+  fail(
+    t.at('open'),
+    "an opening narrower than the deck {width} m wide, not {open}",
+  ) unless open >= 0.0 && open < width
+  let ways = roadways(t, width, open)
+  let d = {
+    width,
+    z0,
+    z1,
+    look: t.look('look'),
+    tint: t.tint('tint'),
+    # the road on it, as a road on the ground looks (bridges.cul's road_of)
+    road: t.choice('road', lm.ROAD_CAPS, optional: true),
+    open,
+    roadways: ways,
+    strips: strips(t, width, open, ways),
+  }
+  t.done()
+  d
+}
+
+# The strips on a deck `width` wide (bridges.cul's painted), its `strips`
+# (none when it has none): each {y, width, z, look, road, ends, on}, along the
+# deck its middle `y` metres to the left of x, `width` across, from z[0] to
+# z[1] over the deck's top, its sides `look` (one colour) and its top `road`
+# (a ground's road role) or its look; each on the deck, or past its edge from
+# it with its bottom under the deck's top (a walk carried out beside the
+# deck, beyond its trusses or its cables), none in the middle `open` metres
+# it leaves open, and none over a roadway `ways` but with br.HEADROOM_M
+# under it. Off the deck's top (z[0] over 0) a strip has its own `ends` (a
+# walk over the roadways, its stations' heights its top's: bridges.cul's
+# way_down), or stands on another (its bottom that one's top, its middle
+# across within it), and so on down to one that does not, `on` (its index);
+# one over a roadway comes down its own ends or stands on one that does.
+fn strips(t, width, open, ways) {
+  return [] unless t.has('strips')
+  let rows = t.tables('strips')
+  let all = rows.map(fn (r) {
+    let s = {
+      y: r.num('y'),
+      width: r.num('width'),
+      z: r.pair('z'),
+      look: r.colour('look'),
+      road: r.choice('road', lm.ROAD_CAPS, optional: true),
+      ends: r.has('ends') ? stations(r, 'ends') : nil,
+      mut on: nil,
+    }
+    fail(r.at('width'), "a width, not {s.width}") unless s.width > 0.0
+    fail(r.at('z'), "a bottom under its top, not {s.z}") unless s.z[0] < s.z[1]
+    let (
+      inner,
+      outer,
+    ) = (Math.abs(s.y) - s.width / 2.0, Math.abs(s.y) + s.width / 2.0)
+    fail(
+      r.at('y'),
+      "a strip {s.width} m wide at {s.y} m is off the deck {width} m wide",
+    ) unless inner <= width / 2.0 + 1e-9
+    fail(
+      r.at('z'),
+      "a strip {s.width} m wide at {s.y} m runs past the edge of the deck {width} m wide, its bottom over the deck's top",
+    ) unless outer <= width / 2.0 + 1e-9 || s.z[0] < 0.0
+    fail(
+      r.at('y'),
+      "a strip at {s.y} m is in the deck's opening {open} m wide",
+    ) if open > 0.0 && br.across_overlap(s, {y: 0.0, width: open})
+    let under = ways.find(|w| br.across_overlap(s, w))
+    fail(
+      r.at('z'),
+      "a strip at {s.y} m is over the roadway at {under?.y} m with under {br.HEADROOM_M} m of headroom",
+    ) if under != nil && s.z[0] < br.HEADROOM_M
+    r.done()
+    s
+  })
+  for i, s in all.enumerate() {
+    continue unless s.z[0] > 0.0 && s.ends == nil
+    let on = iota(all.size()).find(|j| j != i &&
+      Math.abs(all[j].z[1] - s.z[0]) < 1e-9 &&
+      br.across_within({y: s.y, width: 0.0}, all[j]))
+    fail(
+      rows[i].at('z'),
+      "a strip at {s.y} m off the deck's top has its own ends or stands on another, not on nothing at {s.z[0]} m",
+    ) if on == nil
+    s.on = on
+  }
+  # each on the one at the foot of those it stands on (each stands on one
+  # lower: no ring)
+  for s in all {
+    while s.on != nil && all[s.on].on != nil {
+      s.on = all[s.on].on
+    }
+  }
+  for i, s in all.enumerate() {
+    fail(
+      rows[i].at('y'),
+      "a strip at {s.y} m over a roadway comes down its own ends or stands on one that does",
+    ) if ways.any(|w| br.across_overlap(s, w)) && all[s.on ?? i].ends == nil
+  }
+  all
+}
+
+# The roadways on a deck `width` wide, its `roadways` (none when it has
+# none), whose lanes are marked (bridges.cul's painted): each {y, width,
+# lanes, way}, its middle `y` metres to the left of x (+y), `width` its lanes'
+# carriageway, `lanes` marked, going `way` 1 along x, -1 against it, 0 both
+# ways; each within the deck and not in the middle `open` metres it leaves
+# open, and no two over each other (their lines would run in the other's lanes).
+fn roadways(t, width, open) {
+  return [] unless t.has('roadways')
+  let ways = t.tables('roadways').map(fn (r) {
+    let w = {
+      y: r.num('y'),
+      width: r.num('width'),
+      lanes: r.whole('lanes'),
+      way: r.whole('way'),
+    }
+    fail(r.at('lanes'), "a lane or more, not {w.lanes}") unless w.lanes >= 1
+    fail(
+      r.at('way'),
+      "1, -1 or 0, not {w.way}",
+    ) unless [-1, 0, 1].contains(w.way)
+    fail(
+      r.at('y'),
+      "a roadway {w.width} m wide at {w.y} m runs off the deck {width} m wide",
+    ) unless br.across_within(w, {y: 0.0, width})
+    fail(
+      r.at('y'),
+      "a roadway at {w.y} m is in the deck's opening {open} m wide",
+    ) if open > 0.0 && br.across_overlap(w, {y: 0.0, width: open})
+    r.done()
+    w
+  })
+  let across = ways.sorted_by(|w| w.y)
+  for i in 1..across.size() {
+    let (a, b) = (across[i - 1], across[i])
+    fail(
+      t.at('roadways'),
+      "the roadways at {a.y} m and {b.y} m are over each other",
+    ) if a.y + a.width / 2.0 > b.y - b.width / 2.0 + 1e-9
+  }
+  ways
+}
+
+# A lattice's members (`members`) in panels about `panel` long: an
+# approach's trusses (br.viaduct's), a pier's tower (br.column's); or nil.
+fn paneled(t) {
+  return nil if t == nil
+  let v = {...members(t), panel: t.num('panel')}
+  t.done()
+  v
+}
+
+# a second deck (br.suspension's `lower`, br.arch's `upper`), as long and
+# as wide as the first, `width`: {width, z0, z1, look, tint, road, open,
+# roadways, strips}, or nil
+fn second_deck(t, width) {
+  t == nil ? nil : surface(t, width)
+}
+
+# The stations of `ends` in table `t`, each end's (-x, then +x): [[(s, y,
+# z) or (s, y, z, depth)], [...]] (bridges.cul's approaches, way_down).
+fn stations(t, key) {
+  let w = t.at(key)
+  let ends = t.list(key)
+  fail(w, 'its two ends, each a list of stations') unless ends.size() == 2
+  ends.map(|e| {
+    fail(w, "a list of stations, not {e}") unless e is Array
+    e.map(|st| {
+      fail(
+        w,
+        "a station is [s, y, z] or [s, y, z, depth], not {st}",
+      ) unless st is Array && (st.size() == 3 || st.size() == 4)
+      nums(st, st.size(), w)
+    })
+  })
+}
+
+# The approaches to deck `dk` (bridges.cul's approaches), table `t`: its
+# `ends`, one ramp the deck's width, or its `ramps` {y, width, ends}, each
+# the band `width` across the deck's end about `y` it carries down; each
+# band on the deck, none over another where both leave an end, and each of
+# the deck's roadways on a ramp at an end ramps leave. The ramps leaving
+# each end are `leaving[k]` {y, width, stations}, its stations there.
+fn approach(t, dk) {
+  return nil if t == nil
+  fail(t.where, 'its ends or its ramps') unless t.has('ends') || t.has('ramps')
+  fail(
+    t.at('ends'),
+    'its ends or its ramps, not both',
+  ) if t.has('ends') && t.has('ramps')
+  let ramps = t.has('ends') ? [{
+    y: 0.0,
+    width: dk.width,
+    ends: stations(t, 'ends'),
+  }] : t.tables('ramps').map(fn (r) {
+    let v = {y: r.num('y'), width: r.num('width'), ends: stations(r, 'ends')}
+    fail(r.at('width'), "a width, not {v.width}") unless v.width > 0.0
+    fail(
+      r.at('y'),
+      "a ramp {v.width} m wide at {v.y} m runs off the deck {dk.width} m wide",
+    ) unless br.across_within(v, {y: 0.0, width: dk.width})
+    r.done()
+    v
+  })
+  let leaving = iota(2).map(|k| ramps
+    .filter(|r| !r.ends[k].empty())
+    .map(|r| {y: r.y, width: r.width, stations: r.ends[k]}))
+  for k, out in leaving.enumerate() {
+    for i in 0..out.size() {
+      for j in i + 1..out.size() {
+        let (a, b) = (out[i], out[j])
+        fail(
+          t.at('ramps'),
+          "the ramps at {a.y} m and {b.y} m are over each other",
+        ) if br.across_overlap(a, b)
+      }
+    }
+    continue if out.empty()
+    for w in dk.roadways {
+      fail(
+        t.at(t.has('ends') ? 'ends' : 'ramps'),
+        "the roadway at {w.y} m is on no ramp at the {k == 0 ? '-x' : '+x'} end",
+      ) unless out.any(|r| br.across_within(w, r))
+    }
+  }
+  let p = t.table_or('piers')
+  let a = {
+    leaving,
+    look: t.look('look'),
+    tint: t.tint('tint'),
+    depth: t.has('depth') ? t.pair('depth') : nil,
+    truss: paneled(t.table_or('truss')),
+    piers: p == nil
+      ? nil
+      : {every: p.num('every'), size: p.num('size'), look: p.colour('look')},
+  }
+  p?.done()
+  t.done()
+  a
+}
+
+# A tower (br.legged or br.arched): {make, length (along the bridge, at its
+# foot), splay (its legs' lean, for the stays that leave from them, or nil)}.
+fn tower(t) {
+  let kind = t.choice('type', ['legged', 'arched'])
+  let common = {
+    look: t.look('look'),
+    tint: t.tint('tint'),
+    cap: t.colour_or('cap'),
+  }
+  let foot = t.pair('foot')
+  if kind == 'arched' {
+    let spec = {
+      ...common,
+      foot,
+      waist: t.pair('waist'),
+      neck: t.pair('neck'),
+      floor: t.num('floor'),
+      spring: t.num('spring'),
+      apex: t.num('apex'),
+      cornice: t.num('cornice'),
+      top: t.num('top'),
+      arches: t.whole('arches'),
+      opening: t.num('opening'),
+    }
+    t.done()
+    return {make: br.arched(spec), length: foot[0], splay: nil}
+  }
+  let pier = t.table_or('pier')
+  let b = t.table_or('braces')
+  let lt = t.table_or('lattice')
+  fail(
+    t.where,
+    'lean or lean_deg, not both',
+  ) if t.has('lean') && t.has('lean_deg')
+  let spec = {
+    ...common,
+    legs: t.list('legs').map(|y| num(y, t.at('legs'))),
+    foot,
+    head: t.pair('head'),
+    lean: t.num_or('lean', nil),
+    lean_deg: t.num_or('lean_deg', nil),
+    top: t.num('top'),
+    struts: t.list('struts').map(|s| nums(s, 3, t.at('struts'))),
+    braces: b == nil ? nil : braced(b),
+    pier: pier == nil ? nil : {top: pier.num('top'), look: pier.colour('look')},
+    lattice: lt == nil ? nil : lattice(lt),
+  }
+  pier?.done()
+  t.done()
+  let l = br.leaning(spec)
+  {
+    make: br.legged(spec),
+    length: foot[0],
+    splay: l.lean == 0.0 ? nil : {base: l.base, slope: l.slope},
+  }
+}
+
+# A legged tower's lattice (br.legged's): `of` the parts built as lattices,
+# its "legs" (columns, their panels about `panel` high) and its "struts"
+# (walls); their members (`members`).
+fn lattice(t) {
+  let of = t.choices('of', ['legs', 'struts'])
+  fail(t.at('of'), 'legs, struts or both') if of.empty()
+  let l = {
+    ...members(t),
+    legs: of.contains('legs'),
+    struts: of.contains('struts'),
+    panel: of.contains('legs') ? t.num('panel') : nil,
+  }
+  t.done()
+  l
+}
+
+# a legged tower's braces (br.legged's): `crosses` [z0, z1] panels, or the
+# `arms` of a bracing mirrored across the middle, each a line of [u, z]
+fn braced(t) {
+  fail(t.where, 'crosses or arms') unless t.has('crosses') != t.has('arms')
+  let lines = t.has('crosses')
+    ? br.crosses(t.list('crosses').map(|p| nums(p, 2, t.at('crosses'))))
+    : br.mirrored(t.list('arms').map(|a| a.map(|p| nums(p, 2, t.at('arms')))))
+  let b = {lines, r: t.num('radius'), look: t.colour('look')}
+  t.done()
+  b
+}
+
+fn cables(t) {
+  let c = {
+    ys: t.list('y').map(|y| num(y, t.at('y'))),
+    top: t.num('top'),
+    low: t.num('low'),
+    anchor: t.pair_or_one('anchor'),
+    back: t.has('back') ? t.pair_or_one('back') : nil,
+    n: t.whole('segments'),
+    r: t.num('radius'),
+    look: t.colour('look'),
+  }
+  t.done()
+  c
+}
+
+# the stays, leaving from the tower's legs where they lean
+fn stays(t, tw) {
+  return nil if t == nil
+  let s = {
+    ys: t.list('y').map(|y| num(y, t.at('y'))),
+    n: t.whole('count'),
+    from: t.pair('from'),
+    main: t.pair('main'),
+    side: t.pair('side'),
+    r: t.num('radius'),
+    look: t.colour('look'),
+    splay: tw.splay,
+  }
+  t.done()
+  s
+}
+
+fn anchorage(t) {
+  return nil if t == nil
+  let a = {
+    length: t.num('length'),
+    width: t.num('width'),
+    look: t.look('look'),
+    tint: t.tint('tint'),
+    cap: t.colour_or('cap'),
+  }
+  t.done()
+  a
+}
+
+# a chord's knots (lm.profile): [x, z], or {curve, from, to}, a curve
+# through three points [x, z] from x `from` to `to` (by default its first
+# point's and its last's)
+fn chord(t, k) {
+  return nil unless t.has(k)
+  t.list(k).map(|v| {
+    return nums(v, 2, t.at(k)) if v is Array
+    let ct = Table(v, t.at(k), t.looks)
+    let through = ct.list('curve').map(|p| nums(p, 2, ct.at('curve')))
+    fail(
+      ct.at('curve'),
+      'a curve is through three points',
+    ) unless through.size() == 3
+    let knot = {
+      from: ct.num_or('from', through[0][0]),
+      to: ct.num_or('to', through[2][0]),
+      through,
+    }
+    ct.done()
+    knot
+  })
+}
+
+fn radii(t) {
+  let r = {chord: t.num('chord'), web: t.num('web')}
+  t.done()
+  r
+}
+
+# A cantilever's pier (br.cantilever's): a `block` [length, width], a `bent`
+# {size, apart}, or its own parts, whose heights may be "top" (the lower
+# chord there, or the deck's underside).
+fn pier(t, c) {
+  if t.has('part') {
+    let parts = t.list('part')
+    t.done()
+    return |mark, x, top| {
+      let pc = {...c, mark, tf: shift(x, 0.0), vars: {top}}
+      for k, p in parts.enumerate() {
+        part(p, pc, "{t.at('part')} {k + 1}")
+      }
+    }
+  }
+  let lk = t.look('look')
+  fail(t.where, 'a block or a bent') unless t.has('block') != t.has('bent')
+  if t.has('block') {
+    let (l, w) = t.pair('block')
+    t.done()
+    return br.block_pier(l, w, lk)
+  }
+  let b = t.table('bent')
+  let (size, apart) = (b.num('size'), b.num('apart'))
+  b.done()
+  t.done()
+  br.bent(size, apart, lk)
+}
+
+# An arch's abutment, its inner face where the arch springs: a block
+# {length, width, top} or an arched tower.
+fn abutment(t) {
+  if t.has('type') {
+    let tw = tower(t)
+    return br.outward(tw.length, tw.make)
+  }
+  let a = br.block_abutment(
+    t.num('length'),
+    t.num('width'),
+    t.num('top'),
+    t.look('look'),
+  )
+  t.done()
+  a
+}
+
+# A bridge's [lights] (bridges.cul's `lights`), or nil: `deck` along the
+# deck's edges, each {every, colour, width}; and on a suspension bridge
+# (`suspension`) `cables` along its main cables, as `deck`, and `towers`
+# {colour, strength, across}, its towers floodlit.
+fn bridge_lights(t, *, suspension = false) {
+  return nil if t == nil
+  let row = |k| {
+    return nil unless t.has(k)
+    let r = t.table(k)
+    let one = {
+      every: r.num('every'),
+      rgb: r.glow('colour'),
+      width: r.light_width('width'),
+    }
+    fail(r.at('every'), 'some metres apart') unless one.every > 0.0
+    r.done()
+    one
+  }
+  let towers = if suspension && t.has('towers') {
+    let r = t.table('towers')
+    let one = {
+      rgb: r.glow('colour'),
+      strength: r.num('strength'),
+      across: r.num_or('across', 1.0),
+    }
+    fail(r.at('strength'), 'more than none') unless one.strength > 0.0
+    fail(
+      r.at('across'),
+      'from 0 to 1',
+    ) unless 0.0 <= one.across && one.across <= 1.0
+    r.done()
+    one
+  } else {
+    nil
+  }
+  let all = {
+    deck: row('deck'),
+    cables: suspension ? row('cables') : nil,
+    towers,
+  }
+  t.done()
+  all
+}
+
+let BRIDGES = ['suspension', 'cable_stayed', 'cantilever', 'arch']
+
+fn suspension(name, d, c) {
+  let tw = tower(d.table('tower'))
+  let dk = deck(d.table('deck'))
+  br.suspension(
+    name,
+    c.f,
+    {
+      main: d.num('main'),
+      side: d.pair_or_one('side'),
+      deck: dk,
+      lower: second_deck(d.table_or('lower'), dk.width),
+      truss: d.has('truss') ? truss(d.table('truss'), dk.width) : nil,
+      tower: tw.make,
+      cables: cables(d.table('cables')),
+      anchorage: anchorage(d.table_or('anchorage')),
+      stays: stays(d.table_or('stays'), tw),
+      approach: approach(d.table_or('approach'), dk),
+      lights: bridge_lights(d.table_or('lights'), suspension: true),
+    },
+  )
+}
+
+fn cable_stayed(name, d, c) {
+  let tw = tower(d.table('tower'))
+  let dk = deck(d.table('deck'))
+  br.cable_stayed(
+    name,
+    c.f,
+    {
+      main: d.num('main'),
+      side: d.pair_or_one('side'),
+      deck: dk,
+      tower: tw.make,
+      stays: stays(d.table('stays'), tw),
+      approach: approach(d.table_or('approach'), dk),
+      lights: bridge_lights(d.table_or('lights')),
+    },
+  )
+}
+
+fn cantilever(name, d, c) {
+  let t = d.table('truss')
+  let truss = {
+    ...members(t),
+    ys: t.list('y').map(|y| num(y, t.at('y'))),
+    hi: chord(t, 'upper'),
+    lo: chord(t, 'lower'),
+    panel: t.num('panel'),
+  }
+  t.done()
+  let tw = d.table_or('tower')
+  let tower = tw == nil
+    ? nil
+    : {
+      top: tw.num('top'),
+      r: tw.num('radius'),
+      finial: tw.pair('finial'),
+      look: tw.colour('look'),
+    }
+  tw?.done()
+  let dk = deck(d.table('deck'))
+  br.cantilever(
+    name,
+    c.f,
+    {
+      piers: d.list('piers').map(|x| num(x, d.at('piers'))),
+      deck: dk,
+      pier: pier(d.table('pier'), c),
+      truss,
+      tower,
+      approach: approach(d.table_or('approach'), dk),
+      lights: bridge_lights(d.table_or('lights')),
+    },
+  )
+}
+
+fn arch(name, d, c) {
+  let rb = d.table('rib')
+  let rib = {
+    ys: rb.list('y').map(|y| num(y, rb.at('y'))),
+    spring: rb.num('spring'),
+    crown: rb.num('crown'),
+    depth: rb.pair('depth'),
+    flare: rb.num('flare'),
+    panel: rb.num('panel'),
+    diagonals: rb.choice('diagonals', ['v', 'x']),
+    r: radii(rb.table('radius')),
+    look: rb.colour('look'),
+  }
+  rb.done()
+  let hg = d.table('hangers')
+  let hangers = {r: hg.num('radius'), look: hg.colour('look')}
+  hg.done()
+  let bc = d.table_or('bracing')
+  let bracing = bc == nil
+    ? nil
+    : {
+      every: bc.whole('every'),
+      clear: bc.num('clear'),
+      r: bc.num('radius'),
+      look: bc.colour('look'),
+    }
+  bc?.done()
+  let dk = deck(d.table('deck'))
+  let upper = second_deck(d.table_or('upper'), dk.width)
+  let ab = d.table_or('abutment')
+  br.arch(
+    name,
+    c.f,
+    {
+      span: d.num('span'),
+      end: d.pair_or_one('end'),
+      deck: dk,
+      upper,
+      rib,
+      hangers,
+      bracing,
+      abutment: ab == nil ? nil : abutment(ab),
+      approach: approach(d.table_or('approach'), dk),
+      lights: bridge_lights(d.table_or('lights')),
+    },
+  )
+}
+
+# --- the files ----------------------------------------------------------------------------
+
+# The landmark of entry `e` (ALL's) on frame `f`, every key of its file read.
+fn build(e, f) {
+  let d = Table(e.doc, e.where, e.looks)
+  for k in ['name', 'at', 'bins', 'angle', 'ground', 'replaces'] {
+    d.raw(k)
+  }
+  let c = {
+    f,
+    mark: lm.Landmark(e.name, f),
+    rings: d.has('rings') ? d.raw('rings') : {},
+    presets: d.has('preset') ? d.raw('preset') : {},
+    made: {},
+    tf: IDENTITY,
+    vars: {},
+    where: e.where,
+    bridge: e.bridge,
+    looks: e.looks,
+  }
+  let mark = match d.choice('kind', BRIDGES, optional: true) {
+    nil => {
+      for k, p in d.list('part').enumerate() {
+        part(p, c, "{d.at('part')} {k + 1}")
+      }
+      c.mark
+    },
+    'suspension' => within(e.where, || suspension(e.name, d, c)),
+    'cable_stayed' => within(e.where, || cable_stayed(e.name, d, c)),
+    'cantilever' => within(e.where, || cantilever(e.name, d, c)),
+    'arch' => within(e.where, || arch(e.name, d, c)),
+  }
+  d.done()
+  mark
+}
+
+# The entry of landmark `key`, its file's `text` (<key>.toml of `root`, a
+# directory of package `id`: the built-in render/art/landmarks/ by default):
+# {key, id, ref, replaces, name, at, bins, angle, ground, bridge, doc,
+# where, looks}, `ref` its name outside its package (<id>/<key>), `replaces`
+# the ref of the landmark it stands in place of (nil: none), its frame's
+# place (`frame_of`) and its file; `looks` the facade styles its looks
+# name (BuiltInLooks's), the built-in ones by default.
+fn entry(
+  key,
+  text,
+  *,
+  id = data_dir.ID,
+  root = 'render/art/landmarks',
+  looks = BUILT_IN_LOOKS,
+) {
+  let where = "{root}/{key}.toml"
+  let d = within(where, || TOML.parse(text))
+  let t = Table(d, where)
+  let bridge = t.has('kind')
+  let bins = t.has('bins') ? t.list('bins').map(|b| {
+    fail(t.at('bins'), "a whole number, not {b}") unless b is Long
+    b
+  }) : []
+  fail(where, 'name is missing') unless d.has('name') && d.name is String
+  let replaces = d.get('replaces', nil)
+  fail(
+    t.at('replaces'),
+    "a landmark as <package id>/<key>, not {replaces}",
+  ) unless replaces == nil || replaces is String && ref_parts(replaces) != nil
+  fail(
+    where,
+    'a bridge stands on the water, on no footprint',
+  ) if bridge && !bins.empty()
+  fail(
+    where,
+    'a landmark with no footprint gives its angle',
+  ) if bins.empty() && !t.has('angle')
+  fail(
+    where,
+    'a landmark with no footprint gives its ground',
+  ) if bins.empty() && !bridge && !t.has('ground')
+  fail(
+    where,
+    'a bridge stands on the water: no ground',
+  ) if bridge && t.has('ground')
+  fail(
+    where,
+    'a landmark on a footprint stands on its ground',
+  ) if !bins.empty() && t.has('ground')
+  {
+    key,
+    id,
+    ref: "{id}/{key}",
+    replaces,
+    name: d.name,
+    at: t.pair('at'),
+    bins,
+    angle: t.num_or('angle', nil),
+    ground: bridge ? 0.0 : t.num_or('ground', nil),
+    bridge,
+    doc: d,
+    where,
+    looks,
+  }
+}
+
+# The package id and the key of a landmark's ref "<id>/<key>", or nil when
+# it is not one
+fn ref_parts(ref) {
+  let parts = ref.split('/')
+  parts.size() == 2 && parts.all(|p| !p.empty()) ? (parts[0], parts[1]) : nil
+}
+
+# every landmark, in the order of their files' names
+let ALL = DIR
+  .files()
+  .filter(|p| p.ends_with('.toml'))
+  .map(|p| entry(p.strip_suffix('.toml'), DIR.read(p)))
+
+# The frame of entry `e`: its first footprint's, found in `bytes`
+# (a data.Buildings), or its own. A footprint not found is an error: the data
+# has changed under the landmark.
+fn frame_of(e, bytes) {
+  let (x, y) = geo.to_xy(e.at[0], e.at[1])
+  return lm.frame_at(x, y, e.angle, e.ground) if e.bins.empty()
+  let want = e.bins.to_set()
+  let found = {}
+  for k in area.around(area.tile_of(x, y)) {
+    for bin, b in bytes.find(k, want) {
+      found[bin] = b
+    }
+    break if found.size() == e.bins.size()
+  }
+  let missing = e.bins.filter(|bin| !found.has(bin))
+  fail(e.where, "no footprint {missing}") unless missing.empty()
+  lm.foot(found[e.bins[0]], angle: e.angle)
+}
+
+# The bridges of ALL, made: what the ground tool (tools/ground.cul) leaves the
+# bridge roads out under.
+fn bridges() {
+  ALL.filter(|e| e.bridge).map(|e| build(e, frame_of(e, nil)))
+}
+
+# The plans of the bridges' parts (Landmark.plan), each a flat [x0, y0, x1,
+# y1, ...] ring of the plane: where a bridge's deck is the road, so the
+# ground's images paint none (tools/lib/decks.cul) and its lane markings are
+# the deck's own (render/terrain.cul).
+fn deck_rings() {
+  bridges().flat_map(|m| m.plan())
+}
+
+# Every landmark of ALL (or of `keys`), made from the footprints of `bytes`
+# (a data.Buildings) and standing on the terrain (`heights`, world/terrain.cul's,
+# its shared one when not given): each `stand`'s. A key not in ALL is an
+# error.
+fn place(bytes, *, keys = nil, heights = nil) {
+  let unknown = (keys ?? []).filter(|k| !ALL.any(|e| e.key == k))
+  fail(
+    'render/art/landmarks',
+    "no landmark {unknown}: {ALL.map(|e| e.key).join(', ')}",
+  ) unless unknown.empty()
+  let t = heights ?? terrain.shared()
+  ALL
+    .filter(|e| keys == nil || keys.contains(e.key))
+    .map(|e| stand(e, bytes, t))
+}
+
+# The landmark of entry `e` made on the footprints of `bytes` (a
+# data.Buildings) and standing on the terrain `t` (world/terrain.cul's):
+# {key, ref, mark (a Landmark), bins, frame, bridge}.
+fn stand(e, bytes, t) {
+  # the frame carries the terrain, for a part standing on the ground under it
+  let f = {...frame_of(e, bytes), terrain: t}
+  {
+    key: e.key,
+    ref: e.ref,
+    mark: build(e, f).stands_on(t),
+    bins: e.bins,
+    frame: f,
+    bridge: e.bridge,
+  }
+}
+
+# how far outside a landmark's footprint a building's first corner may lie and
+# the building still be mostly under it, m. An outline under a landmark is the
+# landmark's own building or a part of it (a stadium's is the stadium), so it
+# reaches past the footprint's box by little.
+let COVER_REACH_M = 100.0
+# a building's share under the landmarks is counted on this many points a side
+# over its box (world/polygon.cul's share_within)
+let COVER_GRID = 16
+
+# The numbers of the buildings in `bytes` (data.Buildings) more than half of
+# whose outline lies where the landmarks of `placed` meet the ground: the
+# landmarks stand in their place (a landmark replaces the data
+# under its foot), whether or not they name them. A landmark with no
+# footprint of its own in the data (New Jersey's, the bridges' towers) covers
+# the outlines of other sources the same way. It is the outline's area that
+# counts, not a point of it: the middle of the corners of one shaped as a U
+# lies outside it.
+fn covered(placed, bytes) {
+  # every ring where a landmark meets the ground, by the tiles its box is in:
+  # each tile is read once for all the rings over it
+  let by_tile = {}
+  for p in placed {
+    for r in grounds(p) {
+      let (x0, x1, y0, y1) = poly.extent(r)
+      let box = reach_of(r)
+      for k in area.tiles_over(x0, x1, y0, y1) {
+        by_tile
+          .get_or_put("{k}", [])
+          .push({ring: r, box, extent: (x0, x1, y0, y1)})
+      }
+    }
+  }
+  let out = Set()
+  for key, rings in by_tile {
+    for b in bytes.near(to_long(key), rings.map(|r| r.box)) {
+      # only the rings whose boxes meet the building's: most meet none
+      let (x0, x1, y0, y1) = poly.extent(b.pts)
+      let over = rings.filter(|r| {
+        let (a, c, d, e) = r.extent
+        a < x1 && c > x0 && d < y1 && e > y0
+      })
+      continue if over.empty()
+      let share = poly.share_within(b.pts, over.map(|r| r.ring), COVER_GRID)
+      out.add(b.bin) if share > 0.5
+    }
+  }
+  out
+}
+
+# The rings where landmark `p` (`stand`'s) meets the ground
+fn grounds(p) {
+  p.mark.footprint().filter(|r| r.size() >= 6)
+}
+
+# The box (x0, x1, y0, y1) a building more than half under the ring `r`
+# begins in (COVER_REACH_M)
+fn reach_of(r) {
+  let (x0, x1, y0, y1) = poly.extent(r)
+  (
+    x0 - COVER_REACH_M,
+    x1 + COVER_REACH_M,
+    y0 - COVER_REACH_M,
+    y1 + COVER_REACH_M,
+  )
+}
+
+# The tiles whose buildings the landmarks `placed` (`stand`'s) may stand in
+# place of (`replaced`): of one that names its footprints, those round where
+# it stands (where they are looked for, `frame_of`), and of every one those
+# the boxes of its rings on the ground reach (`covered`), a Set of tile keys.
+fn tiles_under(placed) {
+  let out = Set()
+  for p in placed {
+    let at = area.tile_of(p.frame.x, p.frame.y)
+    area.around(at).for_each(|k| out.add(k)) if !p.bins.empty() && at != nil
+    for r in grounds(p) {
+      let (x0, x1, y0, y1) = reach_of(r)
+      area.tiles_over(x0, x1, y0, y1).for_each(|k| out.add(k))
+    }
+  }
+  out
+}
+
+# The numbers of the buildings in `bytes` the landmarks `placed` stand in
+# place of at every set of detail (render/city.cul's `skip`): those under
+# their feet (`covered`), and the footprints they name as their own.
+fn replaced(placed, bytes) {
+  let out = covered(placed, bytes)
+  for p in placed {
+    p.bins.for_each(|bin| out.add(bin))
+  }
+  out
+}
+
+export {ALL, entry, ref_parts, build, place, stand, bridges, deck_rings, covered, replaced, tiles_under}

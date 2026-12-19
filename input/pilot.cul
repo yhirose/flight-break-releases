@@ -1,0 +1,637 @@
+# The hand pilot: the actions the devices are read as (controls.cul, bound in
+# devices/*.toml) turned into Controls, through the
+# assists (assists.cul). It reads no device itself, so a script flies it
+# headless.
+#
+# The elevator and ailerons are what the pilot holds off the trim, as a
+# yoke is: centred, the aircraft flies at the speed it is trimmed for, and
+# comes back to it. Nothing here holds an attitude;
+# the throttle moves the aircraft up and down at that speed.
+#   keys      a surface moves while its key is held, from the press on at
+#             its `move` a second, no further than its `most` (the pad's
+#             stick's: its row's scale, devices/gamepad.toml), and goes
+#             back to centre at its `back` a second when released, as a
+#             pad's stick pushed full and let go of: a short press is a
+#             small move, one twice as long twice as far, and it is over
+#             soon after the key comes up. What is to be held is held by
+#             its key, or put into the trim. The rudder moved with Shift
+#             held stays (Shift+S/F) until S/F without Shift. Each
+#             surface's rates are its own (KEYS, which the player may
+#             change: ui/feel.cul). Both keys of a pair cancel. The trim
+#             and the throttle stay where their keys leave them: a press
+#             moves one by its `tap` (a quick tap is a small step), and
+#             held past HOLD_DELAY it moves at a steady rate. The trim keys
+#             (P / ;, a joystick's hat) and a pad's left stick up and down
+#             move the trim; on an aircraft with an aileron trim (the
+#             jet's), U / O and the left stick's left and right move that.
+#   levers    a press moves the flaps a detent (A / Z, a pad's cross left
+#             and right) and throws the gear lever the other way (G, a
+#             pad's X, the T.A320's 7) on an aircraft that retracts its
+#             gear; a fixed gear has no lever. The lever is the Controls',
+#             so it carries on from where whoever flew last left it (the
+#             bot handing back), and thrown up on the ground the gear stays
+#             down until the aircraft flies (sim/fdm.cul's squat switch).
+#   a stick   the surface, as far as it is deflected (its curve, dead zone
+#             and most travel a second are its device's, controls.cul); let
+#             go of, back to the trim's centre
+#   the mouse a stick while held (mouse.cul), off its centre over the
+#             other sticks; its wheel moves the trim a key's press a notch,
+#             no faster than a notch or the trim's rate a take (wheeled)
+#
+# The assists that help the hands (assists.cul), in the air only:
+#   coordinate   the auto rudder (pilots/auto_rudder.cul): while the
+#                pilot's feet are off the rudder, the right rudder for the
+#                power and the speed held and the aileron's share, moved
+#                there at FEET_RATE as feet would (so it takes over from the
+#                rudder as it stands); the ball is not watched. On it,
+#                the feet's
+#   stall_guard  the angle of attack kept under the table's
+#                `alpha_max_deg` (pilots/attitude.cul AlphaGuard): the
+#                elevator lowered nearing it, after whatever set it. The
+#                elevator the pilot asked for is kept apart from the one
+#                flown (`elevator`), so the keys carry on from theirs once
+#                it lets go.
+#   auto_trim    the elevator held, by the keys or a stick, goes into the
+#                trim (Attitude.offload; a stick's thumb then eases off as
+#                a pilot's hand does once trimmed); only while held (the
+#                elevator going back, its key let go of, is not), and not
+#                while the stall guard is lowering the elevator
+#   phugoid      a little elevator with the airspeed's rate, against the
+#                phugoid (pilots/attitude.cul PhugoidDamper), added to the
+#                one asked for before the stall guard; neither kept as the
+#                pilot's nor taken into the trim
+#
+# The autopilot (pilots/autopilot.cul) is the hands': 1, 4, 2,
+# 3 and 8 engage HDG, NAV (to the flight's destination), ALT, VS and FLC
+# (in the air only), 9 gives [ and ] the target speed (an autothrottle
+# taken off engaging again), Tab lets it go ([ and ] are the game's:
+# ui/play.cul). While it flies, the elevator and the ailerons are
+# its, flown on as the hands' are (the stall guard, the feet's rudder,
+# the brakes), and the auto rudder, the auto trim and the phugoid damper
+# rest. The keys and sticks still move the hands' own share, from
+# centre, which is what it measures the stick by (Autopilot.check_stick);
+# the feet on the rudder have the rudder while they press, and give it
+# back to the autopilot's coordination when they let go; the trim moved
+# by hand lets it go. When it lets go the hands take the surfaces from
+# where it left them, as from the bot. Bot or restart, a fresh hand pilot
+# starts with it off, and nothing is told (Autopilot.take_told).
+#
+# fly(o, c) is the same slot the bots fill (pilots/bot.cul), once per step.
+# None of it changes the physics: it moves the controls as a
+# pilot's hands and feet would.
+#
+# The keys are held for the player's time: with the flight's time sped up
+# (the input's `rate`), a step is DT / rate of it, so a
+# key held a second moves its surface, the trim or the throttle as far at x8 as
+# at x1, and a rudder let go of comes back as soon. The assists are the
+# machine's, as the bot is, and run on the flight's time.
+
+import fdm from '../sim/fdm.cul'
+import landing_target from '../sim/landing_target.cul'
+import units from '../sim/units.cul'
+import attitude from '../pilots/attitude.cul'
+import auto_rudder from '../pilots/auto_rudder.cul'
+import autopilot from '../pilots/autopilot.cul'
+import assistm from './assists.cul'
+
+let DT = fdm.DT
+# A joystick's lever is the pilot's hand when it moves this far (of its
+# travel) from where it last stood: a little, so the keys take over from
+# it at once
+let LEVER_MOVE = 0.005
+# and takes the throttle from the autothrottle when it moves this far from
+# where it rested as the autothrottle flew: well past what a lever's
+# reading wanders by, so a hand resting on it does not let it go
+let LEVER_TAKE = 0.05
+# A key of the trim or the throttle held (KeyRate): a press moves its value
+# by `tap` at once, so a quick tap is a small step; held past HOLD_DELAY it
+# moves at `move` a second, the same speed however long it is held (no
+# ramp). A tap of 80 ms is under HOLD_DELAY.
+let HOLD_DELAY = 0.15
+# The toe brakes on an aircraft whose nose wheel casters (the amphibian's),
+# which turns slow only by its brakes, left and right apart: the rudder held
+# presses its side's brake, as a pilot's toes on that pedal would, up to
+# TOE_BRAKE at full rudder standing, less as the aircraft speeds up, none
+# from TOE_FADE_KT, where the rudder's air turns it (X-Plane's auto toe
+# brakes, for a player with no toe brakes of their own)
+let TOE_BRAKE = 0.5
+let TOE_FADE_KT = 20.0
+# Handed the controls standing on the ground (slower than this, m/s: a
+# start on the runway, the bot handing back once stopped), the hands hold
+# the brakes, as a pilot waiting lined up does, until they first open the
+# throttle: no gust turns it round meanwhile, and E is all a take-off needs
+let STANDING_MS = 0.5
+# The auto rudder moves the rudder this much a second, as feet would: an
+# assist is the machine's, so the player's feel (the keys' `back`, how fast
+# a surface let go of comes back) does not move it
+let FEET_RATE = 3.0
+
+# What the keys do to each thing they move: `move` a
+# second held (1 a surface's centre to full, the trim's
+# from centre to an end, the throttle's whole travel). A surface (the
+# elevator, the aileron, the rudder) moves from the press on, with no step
+# and no wait, so how long a key is pressed is how far it goes: `most` how
+# far the keys take it from centre (the pad's stick's, its row's scale,
+# devices/gamepad.toml) and `back` how fast, a second, it goes back to
+# centre let go of. The trim and the throttle, which stay where they are
+# left, take a press's step `tap` first (KeyRate). The defaults: the
+# player's own are ui/feel.cul's, a copy of these, read by the hand pilot
+# each step, so a change takes at the next. Any device's buttons and hat
+# bound to the same actions move the same (a pad's cross the throttle, a
+# joystick's hat the trim); the trim's `move` is also a pad's stick's
+# fastest and the mouse's wheel's (`tap` its notch), but not the auto
+# trim's (attitude.TRIM_RATE, the machine's).
+let KEYS = {
+  # the pad's stick pulled full and let go of (its row's max_rate and
+  # scale): half the elevator in half a second, and back as soon
+  elevator: {move: 1.0, most: 0.5, back: 1.0},
+  # a key is the stick pushed all the way, which a thumb seldom does, so it
+  # moves the aileron half as fast as the pad's row lets it (full in half a
+  # second) and lets it back as fast as the pad
+  aileron: {move: 2.0, most: 1.0, back: 4.0},
+  # the feet as the pad's triggers: full in about 0.8 s held, and back as
+  # fast; the same at any speed, as on the roll the yaw a rudder makes
+  # grows little with it (the nose wheel lightens as the rudder's bite
+  # grows)
+  rudder: {move: 1.2, most: 1.0, back: 1.2},
+  trim: {tap: 0.01, move: attitude.TRIM_RATE},
+  throttle: {tap: 0.01, move: 0.5},
+}
+# The keys of a thing that stays where they leave it (the trim, the
+# throttle): `of` its entry of KEYS' shape, read each step (so a change
+# takes at the next)
+class KeyRate {
+  new(@of) {
+    @dir = 0.0   # the side held, 0 when none
+    @held = 0.0  # seconds that side has been held
+  }
+
+  # The change this frame of the value the keys move, `dir` (-1, 0 or 1)
+  # held now, over `dt` seconds
+  step(dir, dt) {
+    let press = dir != 0.0 && dir != @dir
+    @held = dir == 0.0 || press ? 0.0 : @held + dt
+    @dir = dir
+    return dir * @of.tap if press
+    return 0.0 if dir == 0.0
+    @held > HOLD_DELAY ? dir * @of.move * dt : 0.0
+  }
+}
+
+# A surface under its keys (`of`, a surface's entry of KEYS: read each
+# step), as under a pad's stick pushed full while one is held: toward its
+# `most` at `move` a second (from beyond it, as the bot handed it over, no
+# further out), back to centre at `back` a second when they are released,
+# unless it was `set` (moved with Shift held); a deflected stick moves it
+# instead, and centred again gives it back to the keys from the centre, as
+# a stick let go of is.
+class Nudge {
+  new(@of) {
+    @held = false   # a key of its pair moves it now
+    @set = false    # kept where its keys left it
+    @stick = false  # the stick set it last step
+  }
+
+  # A stick connected has the surface from here, where it stands: centred,
+  # the surface is (as a sim's surfaces follow the hardware when an
+  # autopilot lets go), and the keys take it on from the centre.
+  follow_stick() {
+    @stick = true
+  }
+
+  # Whether a key or the stick holds the surface now (going back, let go
+  # of, it is not held)
+  holding() {
+    @stick || @held
+  }
+
+  # `pad` is the stick, `plus` and `minus` the pair of keys (both held
+  # cancel), `dt` the player's seconds the step stands for, `keep` whether
+  # a key of the pair moving the surface now sets it; returns the new
+  # deflection.
+  run(was, pad, plus, minus, dt, keep = false) {
+    if pad != 0.0 {
+      @held = false
+      @set = false
+      @stick = true
+      return pad
+    }
+    let x = @stick ? 0.0 : was
+    @stick = false
+    let dir = keypair(plus, minus)
+    @held = dir != 0.0
+    @set = keep if plus || minus
+    if !@held {
+      return x if @set
+      let back = @of.back * dt
+      return Math.clamp(0.0, x - back, x + back)
+    }
+    # on the other side of centre from its key, it comes in no slower than
+    # let go of
+    let rate = x * dir < 0.0 ? Math.max(@of.move, @of.back) : @of.move
+    let most = @of.most
+    Math.clamp(x + dir * rate * dt, Math.min(x, -most), Math.max(x, most))
+  }
+}
+
+# The brakes as Controls has them (brake, brake_diff) from both pressed to
+# `brake` and leaned `lean` (-1..1, +right: the other let off by as much)
+# with a toe brake `toe` (-1..1, +the right's) pressed over them: each
+# side the more of the two
+fn brakes(brake, lean, toe) {
+  let left = Math.max(
+    brake * Math.clamp(1.0 - lean, 0.0, 1.0),
+    Math.max(-toe, 0.0),
+  )
+  let right = Math.max(
+    brake * Math.clamp(1.0 + lean, 0.0, 1.0),
+    Math.max(toe, 0.0),
+  )
+  let most = Math.max(left, right)
+  return (0.0, 0.0) if most == 0.0
+  (most, right >= left ? 1.0 - left / most : right / most - 1.0)
+}
+
+# -1, 0 or 1 from a pair of keys
+fn keypair(plus, minus) {
+  (plus ? 1.0 : 0.0) - (minus ? 1.0 : 0.0)
+}
+
+# A trim `at` moved by its keys' step this time (`keys`, KeyRate's) and a
+# stick's axis `stick` (-1..1, the further the faster) over `dt` of the
+# player's seconds, within its travel. A press's step is whole; held, the
+# two together go no faster than the trim's keys (`trim`, KEYS.trim's
+# shape, its `move` a second).
+fn trimmed(at, keys, stick, dt, trim) {
+  let most = trim.move * dt
+  let push = most * Math.clamp(stick, -1.0, 1.0)
+  let change = Math.abs(keys) > most
+    ? keys + push
+    : Math.clamp(keys + push, -most, most)
+  Math.clamp(at + change, -1.0, 1.0)
+}
+
+# A trim `at` moved by `notches` of the mouse's wheel, turned over `dt` of
+# the player's seconds (the frames they were gathered in, not the step that
+# takes them): a notch a key's press, but no further in all than a notch or
+# the trim's rate held, the more of the two, `trim`
+# the trim keys' (KEYS.trim's shape). What is turned past it is let go of,
+# not carried: carried, the trim would go on moving once the wheel has
+# stopped.
+fn wheeled(at, notches, dt, trim = KEYS.trim) {
+  let most = Math.max(trim.tap, trim.move * dt)
+  Math.clamp(at + Math.clamp(trim.tap * notches, -most, most), -1.0, 1.0)
+}
+
+class HandPilot {
+  # `input` the devices as actions (controls.Input, polled once a frame),
+  # `ac` the aircraft, `assists` the assists flown with (assists.cul),
+  # `gust_spread_kt` the gusts the weather has (sim/wind.cul's, as the bot
+  # is given them), which the stall guard's angle at full flap allows for;
+  # `keys` what the keys do (KEYS' shape: the player's, ui/feel.cul's, read
+  # each step)
+  new(
+    @input,
+    ac,
+    *,
+    @assists = assistm.assists(),
+    gust_spread_kt = 0.0,
+    @keys = KEYS,
+    destination = nil,
+  ) {
+    @flap_detents = ac.flap_detents.size()
+    # the gear lever, on an aircraft that retracts its gear
+    @retracts = ac.retracts
+    # a castering nose wheel: the toe brakes turn it slow (TOE_BRAKE)
+    @casters = ac.casters
+    # the aileron trim, on an aircraft that has one to move (the jet's)
+    @aileron_trims = ac.aileron_trims
+    @pitch_keys = Nudge(@keys.elevator)
+    @roll_keys = Nudge(@keys.aileron)
+    @yaw_keys = Nudge(@keys.rudder)
+    # the trims' and the throttle's keys (the aileron trim's as the
+    # elevator trim's)
+    @trim_keys = KeyRate(@keys.trim)
+    @roll_trim_keys = KeyRate(@keys.trim)
+    @throttle_keys = KeyRate(@keys.throttle)
+    @parking = false
+    @lever = nil  # the joystick's throttle lever when it last moved
+    # where the lever rested as the autothrottle flew (nil: no lever)
+    @lever_rest = nil
+    # the bot's loops: the trim takes over the elevator held (the auto
+    # trim)
+    @att = attitude.Attitude(ac)
+    # the feet the coordinate assist flies (solved once per aircraft)
+    @auto_rudder = auto_rudder.auto_rudder(ac)
+    # the landing the bot would aim at in the gusts the weather has: the
+    # stall guard's angle at full flap
+    let target = landing_target.landing_target(ac, gust_spread_kt)
+    @guard = attitude.AlphaGuard(@att, ac, target.alpha_max_deg)
+    @phugoid = attitude.PhugoidDamper()
+    # the elevator the keys or the stick asked for last step, before the
+    # stall guard (nil: the controls' as they stand)
+    @elevator = nil
+    @first = true  # no step flown yet
+    @ap = autopilot.Autopilot(
+      ac,
+      destination: autopilot.destination_of(destination),
+      ils: autopilot.ils_of(destination),
+    )
+    # whether it flew the last step: engaged since (a key this step, or the
+    # pad's list between steps: ui/ap_list.cul), the hands' share starts
+    # from centre
+    @ap_flew = false
+    # the hands' own elevator and aileron while it flies, from centre
+    @hand_elevator = 0.0
+    @hand_aileron = 0.0
+    # the throttle to open past for the brakes held standing to be let go
+    # of (STANDING_MS); nil once they are, or when there were none to hold
+    @waiting = nil
+  }
+
+  # the rudder is kept where Shift+S/F left it
+  get rudder_set() {
+    @yaw_keys.set
+  }
+
+  get ap() {
+    @ap
+  }
+
+  fly(o, c) {
+    let k = @input
+    # the player's seconds this step stands for
+    let dt = DT / k.rate
+    # it flew the last step: its letting go this one hands the surfaces back
+    let flew = @ap_flew
+
+    self.levers(c)
+    self.ap_keys(o, c)
+    if @first {
+      @waiting = fdm.supported(o) && o.gs < STANDING_MS ? c.throttle : nil
+    }
+    # the pilot's hand on the throttle takes it from the autothrottle
+    @ap.throttled() if self.throttle(c, dt)
+    @waiting = nil if @waiting != nil &&
+      (c.throttle > @waiting || !fdm.supported(o))
+    # the brake is the thumb's, on Space: the left hand keeps the rudder and
+    # the throttle, the right the elevator and ailerons (into the wind on a
+    # crosswind roll-out)
+    # On a pad the triggers are the pedals: each its side's rudder, and both
+    # pulled the brakes, as much as the lighter one (the difference still
+    # steers, as toe brakes on the pedals do). The brakes lean to the side
+    # the feet hold the rudder to (brake_diff, below), as a pilot's toes
+    # press that pedal's brake the harder: on a castering nose wheel (the
+    # amphibian's) that is how it turns on the ground.
+    let left = k.axis('rudder_left') ?? 0.0
+    let right = k.axis('rudder_right') ?? 0.0
+    @parking = !@parking if k.take('parking')
+    c.brake = @parking || @waiting != nil || k.held('brake')
+      ? 1.0
+      : Math.min(left, right)
+    # the trim: P / ;, on a joystick the hat, down / up (up is nose down, as
+    # the stick pushed is); on a pad the left stick, the further the
+    # faster. The aileron trim, as fast: U / O, on a pad the left stick's
+    # left and right. A stick moves one trim at a time, as the jet's
+    # four-way hat does: its larger axis, so a thumb's push is never read
+    # as both
+    let up = k.axis('trim_rate') ?? 0.0
+    let across = @aileron_trims ? k.axis('roll_trim_rate') ?? 0.0 : 0.0
+    let rolls = Math.abs(across) > Math.abs(up)
+    let trim_dir = keypair(k.held('trim_up'), k.held('trim_down'))
+    let roll_dir = @aileron_trims
+      ? keypair(k.held('roll_trim_right'), k.held('roll_trim_left'))
+      : 0.0
+    let (notches, over) = k.mouse.take_wheel()
+    # the trim moved by hand lets the autopilot go, as a manual electric
+    # trim does: a key, the hat or the wheel at all, a stick
+    # past the breakout the autopilot reads the pilot's stick by (not one
+    # resting a little past its dead zone)
+    let trimming = trim_dir != 0.0 ||
+      roll_dir != 0.0 ||
+      notches != 0.0 ||
+      autopilot.past_breakout(up, across)
+    @ap.trimmed() if trimming
+    let trim = @keys.trim
+    c.trim = trimmed(
+      c.trim,
+      @trim_keys.step(trim_dir, dt),
+      rolls ? 0.0 : up,
+      dt,
+      trim,
+    )
+    c.trim = wheeled(c.trim, notches, over, trim)
+    if @aileron_trims {
+      c.aileron_trim = trimmed(
+        c.aileron_trim,
+        @roll_trim_keys.step(roll_dir, dt),
+        rolls ? across : 0.0,
+        dt,
+        trim,
+      )
+    }
+
+    # right hand and feet: keys give -1 / 0 / 1, a stick its deflection
+    # (a joystick's own axes win over the pad's where it is deflected:
+    # controls.cul); pulled back is positive, nose up
+    # handed the controls (a start, the bot handing back), the keys take the
+    # surfaces from where they stand (back to centre unless held), a stick
+    # connected has them where it is
+    if @first {
+      @first = false
+      self.pick_up()
+    }
+    let pad_pitch = k.mouse.axis('pitch') ?? k.axis('pitch') ?? 0.0
+    let pad_roll = k.mouse.axis('roll') ?? k.axis('roll') ?? 0.0
+    let twist = k.axis('rudder') ?? 0.0
+    let pad_yaw = twist != 0.0 ? twist : right - left
+    let (up, down) = (k.held('pitch_up'), k.held('pitch_down'))
+    let (rleft, rright) = (k.held('roll_left'), k.held('roll_right'))
+    # a rudder key, or its keeping twin (Shift+S/F): the rudder then stays
+    let (
+      lkeep,
+      rkeep,
+    ) = (k.held('rudder_left_keep'), k.held('rudder_right_keep'))
+    let yleft = k.held('rudder_left') || lkeep
+    let yright = k.held('rudder_right') || rkeep
+    let keep = lkeep || rkeep
+    let feet = pad_yaw != 0.0 || yleft || yright || @yaw_keys.set
+    # from the rudder as the last step left it: the feet's while they press,
+    # even under the autopilot
+    let rudder = @yaw_keys.run(c.rudder, pad_yaw, yright, yleft, dt, keep)
+    if @ap.engaged {
+      # the hands' own share, from centre as it engages, can let it go
+      if !flew {
+        @hand_elevator = 0.0
+        @hand_aileron = 0.0
+      }
+      @hand_elevator = @pitch_keys.run(@hand_elevator, pad_pitch, up, down, dt)
+      @hand_aileron = @roll_keys.run(@hand_aileron, pad_roll, rright, rleft, dt)
+      @ap.check_stick(@hand_elevator, @hand_aileron)
+      @ap.fly(o, c)
+    }
+    let ap = @ap.engaged
+    if flew && !ap {
+      # it let go: the hands take the surfaces from where it left them
+      self.pick_up()
+    }
+    let (
+      elevator,
+      aileron,
+    ) = ap
+      ? (c.elevator, c.aileron)
+      : (
+        @pitch_keys.run(@elevator ?? c.elevator, pad_pitch, up, down, dt),
+        @roll_keys.run(c.aileron, pad_roll, rright, rleft, dt),
+      )
+    # (in the air whenever the autopilot flies: a touchdown lets it go)
+    let air = !fdm.supported(o)
+    c.elevator = elevator
+    c.aileron = aileron
+    if air {
+      # the elevator asked for stays the pilot's, whatever the guard lowers
+      self.protect(o, c, @pitch_keys.holding())
+    } else {
+      @elevator = elevator
+      @guard.stand_by(elevator)
+    }
+    # the feet on the rudder are the pilot's; off it, in the air, the
+    # autopilot's coordination (written as it flew), or the auto rudder's
+    # (at the elevator flown, after the stall guard), moved from the rudder
+    # as it stands (the feet's, or the bot's that handed over) at
+    # FEET_RATE, as feet would
+    c.rudder = cond {
+      !air || feet => rudder,
+      ap => c.rudder,
+      @assists.coordinate => attitude.toward(
+        c.rudder,
+        @auto_rudder.rudder(o, c),
+        FEET_RATE,
+      ),
+      _ => rudder,
+    }
+    # the brakes to the feet's side (the parking brake's both alike), and
+    # on a castering nose wheel the toe brakes by the feet, slow
+    let toe = @casters && !air && !@parking
+      ? rudder *
+        TOE_BRAKE *
+        Math.clamp(1.0 - o.gs / (TOE_FADE_KT * units.KT), 0.0, 1.0)
+      : 0.0
+    let (brake, diff) = brakes(c.brake, @parking ? 0.0 : rudder, toe)
+    c.brake = brake
+    c.brake_diff = diff
+    @ap_flew = ap
+  }
+
+  # Handed the controls (a start, the bot or the autopilot handing back):
+  # the keys take the surfaces from where they stand (back to centre unless
+  # held), a stick connected has them where it is
+  pick_up() {
+    let k = @input
+    @pitch_keys.follow_stick() if k.axis('pitch') != nil
+    @roll_keys.follow_stick() if k.axis('roll') != nil
+  }
+
+  # The autopilot's keys: Tab lets it go, 1, 4, 5, 2, 3 and 8 engage HDG,
+  # NAV, APR, ALT, VS and FLC, 9 gives [ and ] the target speed; the pad's
+  # A engages it or lets it go (Autopilot.toggle)
+  ap_keys(o, c) {
+    let k = @input
+    @ap.toggle(o, c) if k.take('ap_toggle')
+    @ap.cut() if k.take('ap_off')
+    @ap.hdg(o, c) if k.take('hdg')
+    @ap.nav(o, c) if k.take('nav')
+    @ap.apr(o, c) if k.take('apr')
+    @ap.alt(o, c) if k.take('alt')
+    @ap.vs(o, c) if k.take('vs')
+    @ap.flc(o, c) if k.take('flc')
+    @ap.spd(o, c) if k.take('speed')
+  }
+
+  # The levers a press moves: the flaps a detent up or down (on a pad the
+  # cross's left and right), the gear lever the other way, on an aircraft
+  # that retracts its gear.
+  levers(c) {
+    let k = @input
+    c.flaps = Math.max(c.flaps - 1, 0) if k.take('flaps_up')
+    c.flaps = Math.min(c.flaps + 1, @flap_detents - 1) if k.take('flaps_down')
+    c.gear_down = !c.gear_down if k.take('gear') && @retracts
+  }
+
+  # The left hand. On a pad the throttle is the cross's up and down,
+  # which moves it while held and leaves it where it is, as E and D do (a
+  # trigger springs back, so it cannot hold a setting). A joystick's
+  # throttle lever sets the throttle where it is moved to, and the keys
+  # move it from there until the lever moves again; `dt` the player's
+  # seconds the step stands for. Whether the pilot moved it, as takes it
+  # from the autothrottle: a key, a pad's throttle axis past the
+  # autopilot's breakout, the lever LEVER_TAKE from where it rested (a
+  # smaller move, the autothrottle's next write has it again).
+  throttle(c, dt) {
+    let k = @input
+    let lever = k.axis('throttle')
+    let moved = lever != nil &&
+      (@lever == nil || Math.abs(lever - @lever) > LEVER_MOVE)
+    @lever = lever if moved || lever == nil
+    let at = @ap.autothrottle
+    let took = at &&
+      lever != nil &&
+      @lever_rest != nil &&
+      Math.abs(lever - @lever_rest) > LEVER_TAKE
+    @lever_rest = lever if !at || @lever_rest == nil || lever == nil
+    let (up, down) = (k.held('throttle_up'), k.held('throttle_down'))
+    let keys = keypair(up, down)
+    let pad = k.axis('throttle_rate') ?? 0.0
+    let key_step = @throttle_keys.step(keys, dt)
+    let full = k.held('throttle_full')
+    let idle = k.held('throttle_idle')
+    c.throttle = cond {
+      moved => lever,
+      full => 1.0,
+      idle => 0.0,
+      _ => Math.clamp(
+        c.throttle + key_step + @keys.throttle.move * dt * pad,
+        0.0,
+        1.0,
+      ),
+    }
+    took || full || idle || up || down || autopilot.past_breakout(pad, 0.0)
+  }
+
+  # In the air, on the elevator the keys, the stick or the autopilot set:
+  # the phugoid damper's share added, the stall guard (when it is on), then
+  # the auto trim taking over the elevator asked for while it is `held` (a
+  # key or the stick), not while the guard lowers it. Keeps the elevator
+  # asked for, less what the trim took, for the next step. The autopilot
+  # flying, the damper and the auto trim rest: it damps and trims itself.
+  protect(o, c, held) {
+    let asked = c.elevator
+    let hands = !@ap.engaged
+    if @assists.phugoid && hands {
+      c.elevator = Math.clamp(asked + @phugoid.run(o), -1.0, 1.0)
+    }
+    let guard = @assists.stall_guard
+    let guarded = guard && @guard.run(o, c, c.flaps)
+    @guard.stand_by(c.elevator) unless guard
+    let taken = @assists.auto_trim && hands && held && !guarded
+      ? @att.offload(c, asked)
+      : 0.0
+    @elevator = asked - taken
+  }
+}
+
+# The hands pilots/session.cul's Session flies with: `hands(f, a)` makes the
+# hand pilot for its Flight `f` with the assists `a` (assists.cul; nil:
+# blend's); `rates` the keys' (HandPilot's keys)
+fn hands(input, **rates) {
+  |f, a| HandPilot(
+    input,
+    f.model.ac,
+    assists: a ?? assistm.assists(),
+    gust_spread_kt: f.model.env.wind.gust_spread_kt(),
+    destination: f.destination,
+    **rates,
+  )
+}
+
+export {HandPilot, hands, wheeled, KEYS}

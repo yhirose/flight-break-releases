@@ -1,0 +1,114 @@
+# The Tappan Zee Bridge (the Governor Mario M. Cuomo Bridge), its north span
+# (westbound), 29.3 m wide: x from Rockland to Westchester. Towers of two
+# concrete legs 128 m over the water, 366 m apart, from the deck's edges at
+# the water leaning out 5 degrees; the deck at 42 to 46 m over the side spans
+# (157 m), hung from each side of each leg by twelve stays (192 on the two
+# spans), drawn as six, which keep the fan from afar with half the thin
+# members; the approaches on piers 107 m apart, curving to the shores.
+#
+# Between its towers' outlines in OpenStreetMap, which stand due east and
+# west of each other. The approaches' stations: their line the span's
+# carriageway in OpenStreetMap (moved across to meet the deck's middle at its
+# end), their top down from the deck at 3 per cent to 16 m and on to the
+# shore to the west, straight to the shore to the east (measured once). The
+# towers' outlines and the carriageways are © OpenStreetMap contributors
+# (ODbL; world/data/README.md).
+name = "Tappan Zee Bridge, north span"
+at = [41.071379, -73.880958]
+angle = 0
+kind = "cable_stayed"
+main = 366
+side = 157
+
+[deck]
+# 29.28 m: four 3.66 m lanes, shoulders of 3.05 and 6.10 m, a shared path
+# 3.66 m wide, and three TL-5 concrete barriers 42 in (1.07 m) high
+# (Scollard et al., "Design of the New NY (Tappan Zee) Bridge", TAC 2014).
+# The bus lane on the right between the general lanes and the outer
+# shoulder (NYS Thruway, Mario M. Cuomo Bridge FAQ; OpenStreetMap
+# lanes=5): the wide shoulder taken as the right's, holding it (estimated).
+# The path on the north edge (+y), level with the roadway between two
+# barriers, its surface blue, a fence about 2.5 m high on the outer barrier
+# and a mesh about 1.5 m on the inner (photographed: Commons "Tappan Zee
+# Bridge Path eb (1), June 2026.jpg").
+width = 29.28
+z = [42.5, 46]
+look = "blue"
+roadways = [
+  # the four general lanes and the bus lane, 3.66 m each (Scollard et al.;
+  # OpenStreetMap)
+  { y = -1.83, width = 18.29, lanes = 5, way = -1 },
+]
+strips = [
+  # the barriers, each 0.61 m thick (the deck's width less the rest)
+  { y = -14.33, width = 0.61, z = [0, 1.07], look = "concrete" },
+  { y = 10.05, width = 0.61, z = [0, 1.07], look = "concrete" },
+  { y = 14.33, width = 0.61, z = [0, 1.07], look = "concrete" },
+  # the fences on them (the photograph above); their heights estimated
+  { y = 10.05, width = 0.1, z = [1.07, 2.57], look = "steel" },
+  { y = 14.33, width = 0.1, z = [1.07, 3.57], look = "steel" },
+  # the path, blue
+  { y = 12.19, width = 3.66, z = [0, 0.05], look = "blue" },
+]
+
+# each station [beyond the deck's end, across, height], west then east
+[approach]
+ends = [
+  [
+    [250, -0.4, 38.5],
+    [700, -7.0, 25],
+    [1000, -7.3, 16],
+    [2225, -5.9, 7],
+    [2300, -1.3, 6.4],
+    [2374, 10.3, 5.9],
+    [2447, 28.5, 5.3],
+    [2517, 53.3, 4.8],
+    [2586, 84.5, 4.2],
+    [2629, 108.6, 3.9],
+    [2672, 135.4, 3.5],
+    [2731, 180.4, 2.9],
+    [2787, 230.8, 2.4],
+    [2838, 285.7, 1.8],
+    [2884, 345.2, 1.3],
+  ],
+  [
+    [150, -1.7, 39.9],
+    [200, -6.1, 37.9],
+    [249, -13.5, 35.8],
+    [298, -23.7, 33.8],
+    [346, -36.9, 31.8],
+    [417, -61.8, 28.7],
+    [463, -81.8, 26.7],
+    [507, -104.6, 24.7],
+    [551, -129.8, 22.6],
+    [612, -172.4, 19.6],
+    [651, -203.8, 17.5],
+    [688, -237.4, 15.5],
+    [723, -273.1, 13.5],
+    [772, -330.0, 10.4],
+    [835, -407.7, 6.4],
+  ],
+]
+look = "concrete"
+piers = { every = 107, size = 3.5, look = "concrete" }
+
+# the legs at the deck's edges, leaning out 5 degrees from the pier
+[tower]
+type = "legged"
+legs = [-14.65, 14.65]
+foot = [7, 5]
+head = [5, 4]
+lean_deg = -5
+top = 128
+struts = [[37, 42.5, 6]]
+look = "concrete"
+pier = { top = 6, look = "concrete" }
+
+[stays]
+y = [-14.65, 14.65]
+count = 6
+from = [86, 124]
+main = [30, 175]
+side = [30, 150]
+radius = 0.3
+look = "white"

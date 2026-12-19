@@ -1,0 +1,103 @@
+# The mesh of a node of the ground beyond the area (world/far.cul), the part
+# that draws nothing (render/far.cul puts it on screen). Tests read it.
+#
+# The mesh is the node's cells that are none of the area's, two flat triangles
+# a cell as the area's terrain has them, and a skirt: where a cell borders the
+# area, a wall hanging down
+# from that side (render/ground.cul's SKIRT_M), so the ground nearer the
+# eye, finer than a CELL, shows ground and not sky where the two differ.
+# Vertices are in Scene's axes (x east, y up, z south), relative to the node's
+# centre at height 0; texture coordinates put the node's image over it, north
+# up; normals are smooth, from the heights.
+
+import area from '../world/area.cul'
+import far from '../world/far.cul'
+import ground from './ground.cul'
+
+# The sides of a cell (di, dj to the cell beyond it) with the two corners of
+# that side as (di, dj) from the cell's south-west, in the order that turns a
+# wall below them toward the cell beyond.
+let SIDES = [
+  ((0, -1), (0, 0), (1, 0)),
+  ((1, 0), (1, 0), (1, 1)),
+  ((0, 1), (1, 1), (0, 1)),
+  ((-1, 0), (0, 1), (0, 0)),
+]
+
+# The mesh of the node from (x0, y0) with heights `h` (world/data.cul
+# far_heights): {positions, normals, uvs, indices, vertices, index_count, r},
+# the byte strings what Scene's Mesh.load takes, r the farthest vertex from the
+# centre.
+fn mesh(x0, y0, h) {
+  let n = far.CELLS + 1
+  let half = far.NODE / 2.0
+  let positions = []
+  let normals = []
+  let uvs = []
+  # the height of the node's node (i, j), which has one more all round
+  let at = |i, j| h[(j + 1) * far.SIDE + i + 1]
+  let span = 2.0 * far.CELL
+  for j in 0..n {
+    for i in 0..n {
+      let (x, y) = (to_float(i) * far.CELL, to_float(j) * far.CELL)
+      positions.extend([x - half, at(i, j), half - y])
+      let sx = (at(i - 1, j) - at(i + 1, j)) / span
+      let sy = (at(i, j - 1) - at(i, j + 1)) / span
+      normals.extend(ground.slope_normal(sx, sy))
+      uvs.extend([x / far.NODE, 1.0 - y / far.NODE])
+    }
+  }
+  # whether cell (i, j) is the area's, asked once of each of the node's cells
+  # and those round it
+  let w = far.CELLS + 2
+  let own = range(w * w)
+    .map(|c| area.contains(
+      x0 + (to_float(c % w) - 0.5) * far.CELL,
+      y0 + (to_float(c / w) - 0.5) * far.CELL,
+    ))
+    .collect()
+  let covered = |i, j| own[(j + 1) * w + i + 1]
+  let indices = []
+  let walls = []
+  for j in 0..far.CELLS {
+    for i in 0..far.CELLS {
+      continue if covered(i, j)
+      let a = j * n + i
+      let (b, c, d) = (a + 1, a + n + 1, a + n)
+      # counter-clockwise from above, split south-west to north-east as
+      # world/far.cul's Ground reads it (tests/world/test_far.cul)
+      indices.extend([a, b, c, a, c, d])
+      for ((di, dj), (pi, pj), (qi, qj)) in SIDES {
+        walls.push((
+          (j + pj) * n + i + pi,
+          (j + qj) * n + i + qi,
+        )) if covered(i + di, j + dj)
+      }
+    }
+  }
+  for (p, q) in walls {
+    let low = positions.size() / 3
+    for v in [p, q] {
+      positions.extend([
+        positions[3 * v],
+        positions[3 * v + 1] - ground.SKIRT_M,
+        positions[3 * v + 2],
+      ])
+      normals.extend([normals[3 * v], normals[3 * v + 1], normals[3 * v + 2]])
+      uvs.extend([uvs[2 * v], uvs[2 * v + 1]])
+    }
+    indices.extend([low, low + 1, q, low, q, p])
+  }
+  let packed = String.pack('f32', positions)
+  {
+    positions: packed,
+    normals: String.pack('f32', normals),
+    uvs: String.pack('f32', uvs),
+    indices: String.pack('u16', indices),
+    vertices: positions.size() / 3,
+    index_count: indices.size(),
+    r: ground.radius(packed),
+  }
+}
+
+export {mesh}

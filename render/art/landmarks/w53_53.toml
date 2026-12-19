@@ -1,0 +1,19 @@
+# 53 West 53rd Street: MoMA's galleries over the lot and the tower tapering
+# in its diagrid's facets to its narrow top, 320 m.
+name = "53 West 53rd Street"
+at = [40.76181, -73.97816]
+bins = [1090777]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 20]
+look = "glass"
+tint = 3
+
+[[part]]
+kind = "tapers"
+rings = [{ rect = [36, 52] }, { rect = [30, 44] }, { rect = [20, 30] }, { rect = [4, 8] }]
+z = [20, 150, 250, 320]
+look = "glass"
+tint = 3

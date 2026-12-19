@@ -1,0 +1,67 @@
+# The aircraft's own lights, at a time with lamps
+# (render/art/daytime.toml's `lamps`), read by render/aircraft.cul: where each
+# stands is its model's (render/art/aircraft/, its [[light]]), what each kind is
+# here. Colours are palette indices (palette.toml): the aviation red, green and
+# white of the airports' lights (lights.toml's [airport]).
+#
+# A light is a dot `width_px` of the standard's frame's pixels across, as the scenery's
+# are, in its `colour` (on the left side `left`, if it says: the red of the
+# left wing's position light and the green of the right's). A light that
+# `faces_deg` (degrees right of the nose, turned the other way on the left)
+# is seen only from the side it faces of the plane through it, about the
+# middle of its sector after 14 CFR 23.1385-1391: the forward lights' 110
+# degrees each side of the nose, the tail's 140 degrees behind; the beacon
+# and the strobes are seen all round. A kind with a `flash` is lit for each
+# [start, length] of `flashes` (seconds) every `period_s`: the
+# anti-collision lights (14 CFR 23.1401) flash 40 to 100 times a minute, the
+# beacon a single flash, the wingtip strobes a short double one, between the
+# beacon's. A picture kept (a fixed view) has them always lit.
+#
+# Each light also lights the faces about it (render/aircraft.cul's glow_on):
+# `glow` of its colour falls on a face square on to it a metre off, as the
+# square of the distance, never more than at `near_m`. The landing light
+# shines ahead, off the aircraft: no glow.
+width_px = 1.5
+near_m = 0.3
+
+[kind.nav]
+colour = 28
+left = 30
+faces_deg = 55.0
+glow = 0.02
+
+[kind.tail]
+colour = 27
+faces_deg = 180.0
+glow = 0.02
+
+[kind.landing]
+colour = 27
+faces_deg = 0.0
+width_px = 2.0
+glow = 0.0
+
+[kind.beacon]
+colour = 30
+width_px = 2.0
+glow = 0.04
+flash = {period_s = 1.0, flashes = [[0.0, 0.15]]}
+
+[kind.strobe]
+colour = 27
+width_px = 2.0
+glow = 0.08
+flash = {period_s = 1.2, flashes = [[0.5, 0.05], [0.65, 0.05]]}
+
+# The city's light from below: the lit ground under the aircraft lights its
+# faces as a wide plane of light does, the more the more lamps it has
+# (render/city_glow.cul). The lamps are the street lamps (lights.toml's
+# [street]: their spacing and colours along the roads on the ground),
+# counted in squares of `cell_m` (a whole number of them a tile) and read
+# between the squares' middles. A face turned straight down over `per_km2`
+# lamps a square kilometre (Midtown's streets) takes `strength` of their
+# mean colour, one standing upright half that, one facing up none.
+[city]
+cell_m = 500.0
+per_km2 = 600.0
+strength = 0.25

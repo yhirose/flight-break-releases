@@ -1,0 +1,1171 @@
+# A cumulus heap as a body of spheres, and its picture from an eye.
+# Makes values only: nothing here draws.
+#
+# A fair-weather cumulus is air rising in bubbles: each turns to cloud above
+# the level where it condenses, and bulges with smaller bubbles on its top
+# and shoulders, and those with smaller ones again. The heap here is grown
+# the same way (as Bouthors and Neyret's "Modeling Clouds Shape", 2004, grows
+# its clouds): a row of core spheres across its width, each with children on
+# the upper part of its surface a little under half its radius, down to
+# spheres a few texels across. The cloud is their union above the base, the
+# level its rising air condenses at (base), so its outline is a run of
+# rounded heads over a base that curves up to its edges, and a far heap,
+# whose texels are large, is grown fewer generations: it is simpler as it is
+# smaller.
+#
+# Its picture is the heap seen along parallel lines from an eye `pitch`
+# radians above its level (negative: from below), on an upright card facing
+# the eye: for each texel, the first of the heap the line meets, a sphere's
+# surface or, from below, the base; and the light there, from the sun and the
+# sky, and on the base what comes down through the cloud. Seen from below,
+# the base shows as a mottled band under the heap; from above, its tops, and
+# the base is hidden under them.
+#
+# A heap stands still in the air (render/cloud_field.cul), so its body is
+# grown in the air's axes: x east, y up from its base, z south (its row of
+# cores turned to a heading of its own); metres. Its picture is made in the
+# eye's: x to
+# the heap's right as the eye sees it, y up, z toward the eye, the body
+# turned for the azimuth the eye sees it along (turned), so going round a
+# heap shows its other sides, and its shadow (render/cloud_shadow.cul) is
+# the body's in the air's axes.
+#
+#   let body = spheres(cu, s)          # the heap `cu` ({w, h, key}) grown
+#                                      # down to texels of `s` metres
+#   let seen = turned(body, az)        # in the axes of an eye along azimuth `az`
+#   let b = base(cu, body, s, eddies, az)  # where its air condenses, seen so
+#   let shine = Shine(turned(shape(cu, s), az), sun, 1.0, az:)  # its light, in the same axes
+#   picture(seen, s, pitch, shine, b)  # {w, h, lo, light, warm, facing, base}
+#   extent(w, h)                       # (side, top) no heap passes, whatever the azimuth
+
+import units from '../sim/units.cul'
+import counter from '../sim/counter.cul'
+
+# --- the body ------------------------------------------------------------------
+
+# the cores: the middle one this share of the heap's height in radius, its
+# centre this share of its radius above the base (so the heap is widest a
+# little above its base, and rounds in to it), as many as fit its width at
+# about this many radii apart, each nudged up to NUDGE of the row's half
+# width from its even place
+let CORE_R = 0.4
+let CORE_LIFT = 0.35
+let CORE_APART = 1.0
+let NUDGE = 0.075
+# the cores at the ends of the row this share smaller than the middle's: the
+# rising air is strongest in the middle; and each core this share larger or
+# smaller at random
+let CORE_TAPER = 0.25
+let CORE_JITTER = 0.1
+# and each core up to this share of the middle one's radius off the row
+let CORE_Z = 0.1
+# the heap's streams its heading and its base are drawn from (its cores'
+# are 0 to 3)
+let HEADING = 98
+let BASE_STREAM = 99
+# a sphere's children: how many, their radius a share of their parent's (from
+# and to), and their centres this share of the parent's radius out from its
+# centre, in directions from this many degrees below its level (its
+# shoulders) to straight up, spread evenly over that part of its surface
+let CHILDREN = 6
+let CHILD_R = (0.4, 0.55)
+let CHILD_OUT = 0.9
+let SHOULDER = Math.sin(-15.0 * units.D2R)
+# a heap is grown until its spheres are this many texels across or fewer:
+# finer, the bulges are a grain over the whole surface
+let LEAF_TEXELS = 6.0
+
+# The spheres of the heap `cu` ({w, h (metres), key}) grown until a sphere is
+# LEAF_TEXELS texels of `s` metres across: [(x, y, z, r)], in the air's
+# axes. Each sphere's numbers are drawn from its own stream, its parent's
+# and its place among the children, so a heap grown fewer generations (seen
+# from farther) keeps the shape of the larger ones.
+fn spheres(cu, s) {
+  let out = []
+  for (core, key) in cores(cu) {
+    grow(out, core, key, LEAF_TEXELS * s / 2.0)
+  }
+  out
+}
+
+# The spheres of `body` not wholly within another, in its order
+fn seen(body) {
+  let n = body.size()
+  let order = range(n).collect().sorted_by(|k| -body[k][3])
+  let hid = repeat(n, false)
+  for a in range(n) {
+    let (x, y, z, r) = body[order[a]]
+    # (the larger ones come first)
+    for b in range(a) {
+      let (x2, y2, z2, r2) = body[order[b]]
+      continue unless r2 > r
+      let (dx, dy, dz) = (x - x2, y - y2, z - z2)
+      if dx * dx + dy * dy + dz * dz <= (r2 - r) * (r2 - r) {
+        hid[order[a]] = true
+        break
+      }
+    }
+  }
+  range(n).filter(|k| !hid[k]).map(|k| body[k]).collect()
+}
+
+# The spheres `body` (x, y, z, r) in the air's axes in the axes of an eye
+# that sees them along azimuth `az` (degrees clockwise from grid north): x to
+# its right, y up, z toward it. The eye looks along (sin az, cos az) east and
+# north, so its right is (cos az, sin az) east and south, and toward it
+# (-sin az, cos az).
+fn turned(body, az) {
+  let (c, sn) = turn_of(az)
+  body.map(fn ((x, y, z, r)) {
+    let (sx, sz) = spin((c, -sn), x, z)
+    (sx, y, sz, r)
+  })
+}
+
+# The cosine and sine of `deg` degrees: a turn for spin
+fn turn_of(deg) {
+  (Math.cos(deg * units.D2R), Math.sin(deg * units.D2R))
+}
+
+# (x, z) turned by the turn (c, s) (turn_of's), from x toward z: in the
+# air's axes, clockwise seen from above. Every turn of a heap in the air or
+# of an eye about it is one of these.
+fn spin((c, s), x, z) {
+  (x * c - z * s, x * s + z * c)
+}
+
+# The core spheres of the heap `cu`, each with its stream: [((x, y, z, r),
+# key)], the rising air's bubbles a row across the heap, each within CORE_Z
+# of the heap's radius to either side of it, the row turned to a heading of
+# its own (heading), so the heaps of a sky lie every way.
+fn cores(cu) {
+  let r0 = CORE_R * cu.h
+  let n = Math.clamp(
+    to_long(Math.round((cu.w - 2.0 * r0) / (CORE_APART * r0))) + 1,
+    1,
+    4,
+  )
+  let span = Math.max(cu.w / 2.0 - r0, 0.0)
+  let turn = heading(cu)
+  range(n).map(fn (k) {
+    let key = counter.draw(cu.key, k)
+    let u = |m| counter.uniform(key, m)
+    # spread over the width, each nudged a little from its even place
+    let at = n == 1 ? 0.0 : 2.0 * k / (n - 1) - 1.0
+    let x = span * (at + 2.0 * NUDGE * (u(0) - 0.5))
+    let r = r0 *
+      (1.0 - CORE_TAPER * at * at) *
+      (1.0 + CORE_JITTER * (2.0 * u(1) - 1.0))
+    let z = 2.0 * CORE_Z * r0 * (u(2) - 0.5)
+    let (tx, tz) = spin(turn, x, z)
+    ((tx, CORE_LIFT * r, tz, r), key)
+  }).collect()
+}
+
+# The turn (turn_of's) the heap `cu`'s row of cores is turned by from east
+# toward south, drawn from its own stream
+fn heading(cu) {
+  turn_of(360.0 * counter.uniform(counter.draw(cu.key, HEADING), 0))
+}
+
+# Add the sphere (x, y, z, r) with stream `key` to `out`, and its children
+# while they are larger than `leaf` metres in radius.
+fn grow(out, (x, y, z, r), key, leaf) {
+  out.push((x, y, z, r))
+  for c in range(CHILDREN) {
+    let ck = counter.draw(key, 16 + c)
+    let u = |m| counter.uniform(ck, m)
+    let cr = r * (CHILD_R[0] + (CHILD_R[1] - CHILD_R[0]) * u(0))
+    continue if cr < leaf
+    # a direction evenly over the band of the sphere from its shoulders up:
+    # its height's sine evenly in [SHOULDER, 1]
+    let up = SHOULDER + (1.0 - SHOULDER) * u(1)
+    let round = Math.sqrt(1.0 - up * up)
+    let a = 2.0 * Math.pi * u(2)
+    let d = CHILD_OUT * r
+    grow(
+      out,
+      (
+        x + d * round * Math.cos(a),
+        y + d * up,
+        z + d * round * Math.sin(a),
+        cr,
+      ),
+      ck,
+      leaf,
+    )
+  }
+}
+
+# --- the picture -------------------------------------------------------------------
+
+# Where two spheres' outlines cross they make a notch: the outline is rounded
+# there by a smooth minimum (smooth_min) of the distances to the two outlines
+# nearest a texel, of the spheres whose REACH (below) takes in the texel, over
+# JOIN of the smaller sphere's radius. A smooth minimum
+# over `k` lies at most DEPTH k below the plain one, so the rounding fills a
+# texel only within DEPTH JOIN of its nearest sphere's radius past that
+# sphere's outline, and only where the second is less than `k` farther: a
+# sphere counts for a texel within (1 + DEPTH) JOIN of its radius past its
+# outline, its REACH.
+let JOIN = 0.35
+let DEPTH = 0.25
+let FILL = DEPTH * JOIN
+let REACH = (1.0 + DEPTH) * JOIN
+
+# The farthest a heap `w` metres wide and `h` high reaches from its middle,
+# to its side (from whatever azimuth it is seen) and up, rounding and all:
+# (side, top), metres. A core's centre stays within its nudge along the row
+# and CORE_Z off it; a child's centre is CHILD_OUT of its
+# parent's radius out and its radius at most CHILD_R of it, so no point of a
+# core's descendants is farther from its centre than CHILD_OUT / (1 - the
+# largest CHILD_R) of its radius (2: more than the core's own 1), nor its
+# rounding past that than FILL of the core's radius.
+fn extent(w, h) {
+  let r0 = CORE_R * h * (1.0 + CORE_JITTER)
+  let along = Math.max(w / 2.0 - CORE_R * h, 0.0) * (1.0 + NUDGE)
+  let off = CORE_Z * CORE_R * h
+  let reach = r0 * (Math.max(CHILD_OUT / (1.0 - CHILD_R[1]), 1.0) + FILL)
+  (Math.sqrt(along * along + off * off) + reach, CORE_LIFT * r0 + reach)
+}
+
+# --- the base -----------------------------------------------------------------------
+
+# A heap's base is where its rising air has cooled to its dew point, the
+# lifting condensation level. The air rising up a thermal's middle comes
+# from below unmixed and condenses lowest, at the heap's 0; toward the
+# thermal's edge it has taken in more of the drier air round it, and must
+# rise farther before it condenses, the more the more it has taken. A rising
+# plume is self-similar (Morton, Taylor and Turner, 1956): its mixture falls
+# off from its middle as a Gaussian of its width, and the eddies that mix it
+# and the rise over which they do are in proportion to that width. Here each
+# core's width is the radius its sphere meets the heap's 0 at, b; at a
+# distance x from its middle the air has taken in 1 - exp(-(x / b)^2) of the
+# air round it, and condenses RISE b higher for all of it. The base takes,
+# at each place, the air of the core that condenses lowest there: flat under
+# a core, curving up to its edge, dipping a little between two.
+#
+# The air is turbulent, its eddies as large as the thermal and smaller and
+# smaller down from there (a fractal noise, its coarsest cells a core's
+# width): they move the share taken in by up to EDDY of what it could be
+# either way, most where the mixing is half done (4 m (1 - m) of it), and
+# the rising air itself is moister in some places than others, so even under
+# a core's middle the base is uneven, by up to ROUGH b higher.
+let RISE = 0.25
+let EDDY = 0.5
+let ROUGH = 0.08
+
+# The base faces down, away from the sun and the sky: its light is what
+# comes down through the cloud above it, scattered on the way, so the less
+# the more cloud it has come through (a diffusing slab passes 1 / (1 + tau)
+# of it, tau its optical depth). The cloud above a place is its cores'
+# column there; its water is uneven with the same eddies, the drier air that
+# condenses higher holding less of it, so a base is mottled, lighter under
+# its thin edges and its dry eddies, darker under its towers. THROUGH is the
+# light under no cloud, OPACITY the depth of a column as tall as the widest
+# core's width of air of the mean water.
+let THROUGH = 0.38
+let OPACITY = 1.0
+
+# The base of the heap `cu` of spheres `body` (spheres', in the air's axes)
+# seen along azimuth `az`, in that eye's axes, its table made in cells of no
+# less than a
+# texel of `s` metres, its eddies read from the noise `eddies`
+# (render/cloudscape.cul's fractal: a Grid of values 0 to 1 that wraps, its
+# coarsest cells a quarter of it across) where the heap's key puts it, in
+# the air's axes, so they stay where they are under the heap whatever the
+# azimuth: {widths (each core's (x, z, its width at the heap's 0)), columns
+# (the core spheres), widest, eddies, at (where the heap is on the noise,
+# texels), scale (texels a metre), turn (the cosine and sine of az), top
+# (the most it rises, metres), table:
+# {x0, z0, cell, nx, nz, at (heights), light (through), x fastest}}. The
+# table reaches a cell past the low spheres either way, so a slope read at
+# their edge (base_normal) reads the base on both sides.
+fn base(cu, body, s, eddies, az) {
+  let columns = turned(cores(cu).map(|(c, _)| c), az)
+  let widths = columns.map(fn ((x, y, z, r)) {
+    (x, z, Math.sqrt(Math.max(r * r - y * y, 1.0)))
+  })
+  let widest = widths.map(|(_, _, b)| b).max()
+  let key = counter.draw(cu.key, BASE_STREAM)
+  let out = {
+    widths,
+    columns,
+    widest,
+    eddies,
+    at: (
+      counter.uniform(key, 0) * eddies.n,
+      counter.uniform(key, 1) * eddies.n,
+    ),
+    scale: eddies.n / 4.0 / widest,
+    turn: turn_of(az),
+    top: (RISE + ROUGH) * widest,
+  }
+  # the table, over where the spheres low enough to meet the base reach (the
+  # cores always do), in cells of a texel, or as many across the widest core
+  # as the noise has, the larger: the base varies over no less
+  let cell = Math.max(s, 1.0 / out.scale)
+  mut (x0, x1, z0, z1) = (1e30, -1e30, 1e30, -1e30)
+  let low = turned(body.filter(|(_, y, _, r)| y - r < out.top), az)
+  for (x, _, z, r) in low {
+    (x0, x1) = (Math.min(x0, x - r - cell), Math.max(x1, x + r + cell))
+    (z0, z1) = (Math.min(z0, z - r - cell), Math.max(z1, z + r + cell))
+  }
+  let count = |a, b| to_long(Math.ceil((b - a) / cell)) + 1
+  let (nx, nz) = (count(x0, x1), count(z0, z1))
+  let at = repeat(nx * nz, 0.0)
+  let light = repeat(nx * nz, 0.0)
+  for k in range(nz) {
+    for i in range(nx) {
+      let (x, z) = (x0 + i * cell, z0 + k * cell)
+      let e = eddy(out, x, z)
+      at[i + nx * k] = condenses(out, x, z, e)
+      light[i + nx * k] = through(out, x, z, at[i + nx * k], e)
+    }
+  }
+  out.table = {x0, z0, cell, nx, nz, at, light}
+  out
+}
+
+# The base `b`'s eddy at (x, z) in the eye's axes: 0 to 1, the drier the
+# more; read where that is in the air's (turned back).
+fn eddy(b, x, z) {
+  # where (x, z) is in the air: east and south
+  let (east, south) = spin(b.turn, x, z)
+  b.eddies.at(b.at[0] + east * b.scale, b.at[1] + south * b.scale)
+}
+
+# The height the air at (x, z) of the base `b`, its eddy there `e`,
+# condenses at: metres above the heap's 0.
+fn condenses(b, x, z, e) {
+  # the lowest any core's air condenses here, its eddies and all: each
+  # core's height is smooth, so the lowest of them has no step where the
+  # core it is taken from changes
+  mut low = 1e30
+  for (cx, cz, w) in b.widths {
+    let (dx, dz) = ((x - cx) / w, (z - cz) / w)
+    # the share of the air round it its air has taken in here, moved
+    let m = 1.0 - Math.exp(-(dx * dx + dz * dz))
+    let moved = m + EDDY * 4.0 * m * (1.0 - m) * (2.0 * e - 1.0)
+    low = Math.min(low, w * (RISE * Math.clamp(moved, 0.0, 1.0) + ROUGH * e))
+  }
+  low
+}
+
+# The light that comes down through the cloud of the base `b` to (x, z),
+# where the base is `y` above the heap's 0 and the eddy `e`.
+fn through(b, x, z, y, e) {
+  mut top = y
+  for (cx, cy, cz, r) in b.columns {
+    let d2 = (x - cx) * (x - cx) + (z - cz) * (z - cz)
+    continue if d2 >= r * r
+    top = Math.max(top, cy + Math.sqrt(r * r - d2))
+  }
+  let water = 2.0 * (1.0 - e)
+  THROUGH / (1.0 + OPACITY * (top - y) / b.widest * water)
+}
+
+# The base: flat, at the heap's 0, lit by its surface alone (a body of
+# spheres that is no heap has no cores to make one of).
+let FLAT = nil
+
+# The base's height at (x, z): metres above the heap's 0, from its table,
+# between the four cells round the point; off the table, the most it rises.
+fn base_at(base, x, z) {
+  return 0.0 if base == nil
+  read(base.table, base.table.at, x, z, base.top)
+}
+
+# The light that comes down through the cloud to the base `base` at (x, z)
+# (through), from its table; off the table, under no cloud; none to FLAT.
+fn base_light(base, x, z) {
+  return 0.0 if base == nil
+  read(base.table, base.table.light, x, z, THROUGH)
+}
+
+# The light of the base `base` at (x, z) in the heap's light `shine`
+# (Shine): its surface lit (Shine's surface) and what comes down through the
+# cloud to it (base_light), mottled (mottle)
+fn base_lit(base, x, z, shine) {
+  mottled(
+    shine.surface(base_normal(base, x, z)) + base_light(base, x, z),
+    shine.mottle(x, 0.0, z),
+  )
+}
+
+# The value of the table `t`'s cells `v` at (x, z), between the four cells
+# round the point; `off` off the table.
+fn read(t, v, x, z, off) {
+  let (u, w) = ((x - t.x0) / t.cell, (z - t.z0) / t.cell)
+  return off if u < 0.0 || w < 0.0
+  let (fu, fw) = (Math.floor(u), Math.floor(w))
+  let (i, k) = (to_long(fu), to_long(fw))
+  return off if i >= t.nx - 1 || k >= t.nz - 1
+  let (tu, tw) = (u - fu, w - fw)
+  let a = i + t.nx * k
+  let low = v[a] + (v[a + 1] - v[a]) * tu
+  let high = v[a + t.nx] + (v[a + t.nx + 1] - v[a + t.nx]) * tu
+  low + (high - low) * tw
+}
+
+# The base's normal at (x, z), out of the cloud (down): from its slope.
+fn base_normal(base, x, z) {
+  return BASE_NORMAL if base == nil
+  let e = base.table.cell
+  let gx = (base_at(base, x + e, z) - base_at(base, x - e, z)) / (2.0 * e)
+  let gz = (base_at(base, x, z + e) - base_at(base, x, z - e)) / (2.0 * e)
+  let l = Math.sqrt(gx * gx + 1.0 + gz * gz)
+  (gx / l, -1.0 / l, gz / l)
+}
+
+# The heap `cu`'s base seen from straight below, in the air's axes (x east,
+# z south), in texels of `s` metres: where a low sphere of it is cut by its
+# base, the face the cut leaves (lit as picture lights the base), what an
+# eye under the heap sees overhead where its spheres themselves do not hang
+# lower: {w, h, x0, z0 (the texel (0, 0)'s corner, metres), light (a value
+# a texel, nil for none, rows from the north), base (base's, the base
+# itself: base_at, and its top, the most it rises), body (its spheres but
+# those wholly within another: seen)}. `shine` is its light (Shine) in the
+# air's axes; `eddies` the base's.
+fn plate(cu, s, shine, eddies) {
+  let air = spheres(cu, s)
+  let b = base(cu, air, s, eddies, 0.0)
+  let low = air.filter(|(_, y, _, r)| y - r < b.top)
+  mut (x0, x1, z0, z1) = (1e30, -1e30, 1e30, -1e30)
+  for (x, _, z, r) in low {
+    (x0, x1) = (Math.min(x0, x - r), Math.max(x1, x + r))
+    (z0, z1) = (Math.min(z0, z - r), Math.max(z1, z + r))
+  }
+  (x0, z0) = (Math.floor(x0 / s) * s - s, Math.floor(z0 / s) * s - s)
+  let w = to_long(Math.ceil((x1 - x0) / s)) + 2
+  let h = to_long(Math.ceil((z1 - z0) / s)) + 2
+  let n = w * h
+  # the base's height under each texel's middle, and whether a sphere holds
+  # it there
+  let under = range(n).map(fn (k) {
+    base_at(b, x0 + (k % w + 0.5) * s, z0 + (k / w + 0.5) * s)
+  }).collect()
+  let cut = repeat(n, false)
+  for (sx, sy, sz, r) in low {
+    let i0 = Math.max(0, to_long(Math.floor((sx - r - x0) / s)))
+    let i1 = Math.min(w - 1, to_long(Math.ceil((sx + r - x0) / s)))
+    let k0 = Math.max(0, to_long(Math.floor((sz - r - z0) / s)))
+    let k1 = Math.min(h - 1, to_long(Math.ceil((sz + r - z0) / s)))
+    for k in k0..k1 + 1 {
+      let dz = z0 + (k + 0.5) * s - sz
+      for i in i0..i1 + 1 {
+        let dx = x0 + (i + 0.5) * s - sx
+        let t = i + w * k
+        let dy = under[t] - sy
+        cut[t] = true if dx * dx + dy * dy + dz * dz < r * r
+      }
+    }
+  }
+  let light = range(n).map(fn (t) {
+    return nil unless cut[t]
+    let (x, z) = (x0 + (t % w + 0.5) * s, z0 + (t / w + 0.5) * s)
+    base_lit(b, x, z, shine)
+  }).collect()
+  {w, h, x0, z0, light, base: b, body: seen(air)}
+}
+
+# the ways an eye in a heap looks for the way out (depth): to the faces,
+# edges and corners of a cube about it, each of length 1
+let WAYS = []
+for i in -1..2 {
+  for j in -1..2 {
+    for k in -1..2 {
+      continue if i == 0 && j == 0 && k == 0
+      let n = Math.sqrt(to_float(i * i + j * j + k * k))
+      WAYS.push((i / n, j / n, k / n))
+    }
+  }
+}
+
+# How deep the point (x, y, z) (the heap's axes: east, up from its 0,
+# south) is in the heap of the spheres `body` over its underside
+# `floor_at(x, z)` (the height the heap begins at over a place, metres up
+# from its 0), metres: the shortest way out of the spheres, one into the
+# next, along any of WAYS, or down through the underside (taken level under
+# the point); 0 outside. Within a sphere where it meets another the way out
+# goes on through the other, so the seams in a heap are as deep as the heap
+# round them.
+fn depth(body, floor_at, (x, y, z)) {
+  let inside = body.any(fn ((cx, cy, cz, r)) {
+    (x - cx) * (x - cx) + (y - cy) * (y - cy) + (z - cz) * (z - cz) < r * r
+  })
+  return 0.0 unless inside
+  let floor = y - floor_at(x, z)
+  return 0.0 if floor <= 0.0
+  mut least = Math.inf
+  for (ux, uy, uz) in WAYS {
+    # the spans of the spheres along the way, from where it begins
+    let spans = []
+    for (cx, cy, cz, r) in body {
+      let (dx, dy, dz) = (cx - x, cy - y, cz - z)
+      let along = dx * ux + dy * uy + dz * uz
+      let off = dx * dx + dy * dy + dz * dz - along * along
+      continue if off >= r * r
+      let half = Math.sqrt(r * r - off)
+      spans.push((along - half, along + half)) if along + half > 0.0
+    }
+    spans.sort()
+    mut out = 0.0
+    for (t0, t1) in spans {
+      break if t0 > out
+      out = Math.max(out, t1)
+    }
+    out = Math.min(out, floor / -uy) if uy < 0.0
+    least = Math.min(least, out)
+  }
+  least
+}
+
+# The body `body` seen from `pitch` radians above its level (negative: from
+# below), on an upright card of texels `s` metres square: {w, h (texels), lo
+# (metres from the heap's 0 up to the card's foot), light (a value a texel,
+# nil where the line meets no cloud, rows from the top), warm (the share of
+# the time's warm light each texel takes, the glow's or the city's: Shine's
+# warm; nil with none), base (a Bool a texel, true where the line meets the base)}. The
+# card is an odd number of texels wide, its middle column on the heap's
+# middle, with a texel to spare round the cloud. `shine` is the heap's light
+# (Shine) in the heap's axes.
+#
+# Each texel's line meets the first of the cloud: a sphere's surface above
+# the base, or from below, the base. Where the outline is rounded (JOIN), a
+# texel the rounding fills takes the light at the depth of the middle of the
+# sphere whose outline is nearest it. A texel's light is the heap's at the
+# point (Shine's at); on the base, its surface's and what comes down through
+# the cloud (base_lit). `base` is the heap's (base), FLAT for one at its 0.
+#
+# A texel's facing (0 to 1) is how squarely the cloud faces the eye there: as
+# squarely as the sphere its line goes deepest into faces it where the line
+# meets it (1 through its middle, 0 grazing it), as the body's spheres do,
+# each thinned by its own normals, what is behind showing
+# (render/cloud_body.cul), so a sphere in front of another shows no outline
+# of its own; 1 on the base, whose outline stays sharp; and where the
+# rounding fills, as a sphere's is as deep within its outline.
+fn picture(body, s, pitch, shine, base = FLAT) {
+  let (sp, cp) = (Math.sin(pitch), Math.cos(pitch))
+  # a point (across, up the screen, toward the eye) in the heap's axes
+  let heap = |x, up, out| (x, up * cp + out * sp, -up * sp + out * cp)
+  # the spheres in the view's axes: across (x), up the screen, and toward
+  # the eye along the lines
+  let view = body.map(fn ((x, y, z, r)) {
+    (x, y * cp - z * sp, y * sp + z * cp, r)
+  })
+  # the card's span: every sphere's outline, an ellipse r / cos(pitch) tall
+  # on the upright card, and the rounding past it
+  let grown = 1.0 + FILL
+  mut (half, y0, y1) = (0.0, 1e30, -1e30)
+  for (x, sy, _, r) in view {
+    half = Math.max(half, Math.abs(x) + r * grown)
+    y0 = Math.min(y0, (sy - r * grown) / cp)
+    y1 = Math.max(y1, (sy + r * grown) / cp)
+  }
+  let w = 2 * to_long(Math.ceil(half / s)) + 3
+  let lo = Math.floor(y0 / s) * s - s
+  let h = to_long(Math.ceil((y1 - lo) / s)) + 1
+  let n = w * h
+  # for each texel: the nearest the eye its line has met the cloud, along the
+  # line, and the sphere it met there; or else the distances to the two
+  # outlines nearest it, the sphere of the first and the radius of the second
+  let near = repeat(n, -1e30)
+  let hit = repeat(n, -1)
+  let first = repeat(n, 1e30)
+  let nearest = repeat(n, -1)
+  let second = repeat(n, 1e30)
+  let second_r = repeat(n, 0.0)
+  # the most facing (squared) of a sphere a texel's line goes into
+  let deep = repeat(n, 0.0)
+  # each texel column's place across, and each row's up the screen
+  let across = range(w).map(|i| (i + 0.5 - w / 2.0) * s).collect()
+  let upward = range(h).map(|j| (lo + (h - j - 0.5) * s) * cp).collect()
+  for b in range(view.size()) {
+    let (cx, sy, sd, r) = view[b]
+    let reach = r * (1.0 + REACH)
+    let (r2, reach2) = (r * r, reach * reach)
+    let inv_r2 = 1.0 / r2
+    let j0 = Math.max(
+      0,
+      to_long(Math.floor(h - 0.5 - ((sy + reach) / cp - lo) / s)),
+    )
+    let j1 = Math.min(
+      h - 1,
+      to_long(Math.ceil(h - 0.5 - ((sy - reach) / cp - lo) / s)),
+    )
+    for j in j0..j1 + 1 {
+      let ys = upward[j]
+      let dy = ys - sy
+      let dy2 = dy * dy
+      continue if dy2 >= reach2
+      # the row's span within the sphere's reach; column i's middle is
+      # (i + 0.5 - w / 2) s across
+      let span = Math.sqrt(reach2 - dy2)
+      let i0 = Math.max(0, to_long(Math.floor((cx - span) / s + w / 2.0 - 0.5)))
+      let i1 = Math.min(
+        w - 1,
+        to_long(Math.ceil((cx + span) / s + w / 2.0 - 0.5)),
+      )
+      let row = j * w
+      for i in i0..i1 + 1 {
+        let dx = across[i] - cx
+        let d2 = dx * dx + dy2
+        continue if d2 >= reach2
+        let k = row + i
+        if d2 < r2 {
+          let f = 1.0 - d2 * inv_r2
+          deep[k] = f if f > deep[k]
+          # inside the outline, unless the line has met the cloud nearer the
+          # eye than any of this sphere: where the line meets it
+          if near[k] < sd + r {
+            let root = Math.sqrt(r2 - d2)
+            let d = reach_of(ys, sd - root, sd + root, sp, cp)
+            if d > near[k] {
+              near[k] = d
+              hit[k] = b
+              continue
+            }
+          }
+        }
+        # the rounding matters only where no line has met the cloud
+        continue if hit[k] >= 0
+        let out = Math.sqrt(d2) - r
+        if out < first[k] {
+          second[k] = first[k]
+          second_r[k] = nearest[k] < 0 ? 0.0 : view[nearest[k]][3]
+          first[k] = out
+          nearest[k] = b
+        } else if out < second[k] {
+          second[k] = out
+          second_r[k] = r
+        }
+      }
+    }
+  }
+  # the base is at the heap's 0 or above (base_at): a line whose first point
+  # above 0 is under the base meets the cloud farther on, if at all
+  let under = repeat(n, false)
+  let on_base = repeat(n, false)
+  mut again = false
+  if base == FLAT && sp < 0.0 {
+    # from below, where a line meets the flat base
+    for j in range(h) {
+      let at = crossing(upward[j], sp, cp)
+      for i in range(w) {
+        let k = j * w + i
+        on_base[k] = hit[k] >= 0 && near[k] == at
+      }
+    }
+  } else if base != FLAT {
+    for j in range(h) {
+      for i in range(w) {
+        let k = j * w + i
+        continue if hit[k] < 0
+        let (x, y, z) = heap(across[i], upward[j], near[k])
+        continue if y >= base.top || y >= base_at(base, x, z)
+        under[k] = true
+        hit[k] = -1
+        near[k] = -1e30
+        again = true
+      }
+    }
+  }
+  if again {
+    rebase(
+      body,
+      view,
+      base,
+      s,
+      (across, upward, w, h),
+      (sp, cp),
+      under,
+      near,
+      hit,
+      on_base,
+    )
+  }
+  # each texel's light: at the surface its line met, the base's, or within
+  # the rounding, at the depth of the nearest sphere's middle, if that is
+  # above the base
+  let light = repeat(n, nil)
+  let warm = shine.warms ? repeat(n, 0.0) : nil
+  let facing = repeat(n, 0.0)
+  for j in range(h) {
+    let ys = upward[j]
+    for i in range(w) {
+      let k = j * w + i
+      mut (x, y, z) = (0.0, 0.0, 0.0)
+      if hit[k] >= 0 {
+        (x, y, z) = heap(across[i], ys, near[k])
+        if on_base[k] {
+          light[k] = base_lit(base, x, z, shine)
+          warm[k] = shine.under if warm != nil
+          facing[k] = 1.0
+          continue
+        }
+        facing[k] = Math.sqrt(deep[k])
+      } else {
+        continue if under[k] || second[k] >= 1e30
+        let (_, _, sd, r) = view[nearest[k]]
+        let round = JOIN * Math.min(r, second_r[k])
+        let within = smooth_min(first[k], second[k], round)
+        continue if within >= 0.0
+        (x, y, z) = heap(across[i], ys, sd)
+        continue if y < base_at(base, x, z)
+        # (a sphere's facing a depth `d` within its outline: about sqrt(2 d / r))
+        facing[k] = Math.sqrt(Math.min(1.0, -2.0 * within / r))
+      }
+      let m = shine.mottle(x, y, z)
+      let n = shine.normal(x, y, z)
+      light[k] = mottled(shine.at(x, y, z, n), m)
+      warm[k] = warm_mottled(shine.warm(x, y, z, n), m) if warm != nil
+    }
+  }
+  {w, h, lo, light, warm, facing, base: on_base}
+}
+
+# The lines of the texels `under`, whose first point above the heap's 0 is
+# under the base, met again: each line's chords through the spheres low
+# enough to reach the base, joined where they overlap, each run met from the
+# eye to its first point at or above the base (meet). Sets near and hit as
+# picture's first pass does, and on_base where the point is the base's
+# rather than a sphere's surface. The card's texels are (across, upward, w,
+# h), seen at (sin, cos) of the pitch. A line from below that passes under
+# the base clear of every low sphere and on into one wholly above the base
+# is taken to meet none: a heap's high spheres stand on its low ones, so
+# such a line is rare (none in the kinds' heaps).
+fn rebase(
+  body,
+  view,
+  base,
+  s,
+  (across, upward, w, h),
+  (sp, cp),
+  under,
+  near,
+  hit,
+  on_base,
+) {
+  # every under texel's chords: (far end, near end, sphere); the texels
+  # that have any
+  let chords = repeat(w * h, nil)
+  let met = []
+  let row = h > 1 ? upward[0] - upward[1] : 1.0
+  for b in range(view.size()) {
+    # a sphere wholly above the highest the base reaches meets it nowhere
+    continue if body[b][1] - body[b][3] >= base.top
+    let (cx, sy, sd, r) = view[b]
+    let r2 = r * r
+    # the rows and columns its outline spans
+    let j0 = Math.max(0, to_long(Math.floor((upward[0] - (sy + r)) / row)))
+    let j1 = Math.min(h - 1, to_long(Math.ceil((upward[0] - (sy - r)) / row)))
+    let i0 = Math.max(0, to_long(Math.floor((cx - r - across[0]) / s)))
+    let i1 = Math.min(w - 1, to_long(Math.ceil((cx + r - across[0]) / s)))
+    for j in j0..j1 + 1 {
+      let dy = upward[j] - sy
+      continue if dy * dy >= r2
+      for i in i0..i1 + 1 {
+        let k = j * w + i
+        continue if !under[k]
+        let dx = across[i] - cx
+        let d2 = dx * dx + dy * dy
+        continue if d2 >= r2
+        let root = Math.sqrt(r2 - d2)
+        # the chord's part at or above the heap's 0: a point's height along
+        # the line is up cos + d sin
+        mut (d0, d1) = (sd - root, sd + root)
+        if sp < 0.0 {
+          d1 = Math.min(d1, crossing(upward[j], sp, cp))
+        } else if sp > 0.0 {
+          d0 = Math.max(d0, crossing(upward[j], sp, cp))
+        } else if upward[j] < 0.0 {
+          continue
+        }
+        continue if d1 <= d0
+        if chords[k] == nil {
+          chords[k] = []
+          met.push(k)
+        }
+        chords[k].push((d0, d1, b))
+      }
+    }
+  }
+  # a line keeps its place across, so the base along it is the table's
+  # heights there, a column at a time (profile)
+  let profiles = repeat(w, nil)
+  for k in met {
+    let cs = chords[k]
+    let (i, j) = (k % w, k / w)
+    profiles[i] ??= profile(base, across[i])
+    let line = (profiles[i], upward[j], sp, cp)
+    # nearest the eye first; a chord that overlaps the run before joins it
+    mut found = false
+    mut (d, a, open) = (0.0, 0.0, false)
+    for (d0, d1, _) in cs.size() == 1 ? cs : cs.sorted_by(|c| -c[1]) {
+      if open && d1 >= a {
+        a = Math.min(a, d0)
+        continue
+      }
+      if open {
+        (found, d) = meet(base, line, d, a)
+        break if found
+      }
+      (d, a, open) = (d1, d0, true)
+    }
+    if !found && open {
+      (found, d) = meet(base, line, d, a)
+    }
+    continue if !found
+    near[k] = d
+    # the sphere whose chord holds the point; the base's if no chord ends
+    # there
+    hit[k] = cs.find(|c| c[0] <= d && d <= c[1])[2]
+    on_base[k] = !cs.any(|c| c[1] == d)
+  }
+}
+
+# The base `base`'s heights along the table's rows at `x` across: its
+# columns either side of x joined straight, as base_at does; nil off the
+# table.
+fn profile(base, x) {
+  let t = base.table
+  let u = (x - t.x0) / t.cell
+  let fu = Math.floor(u)
+  let i = to_long(fu)
+  return nil if u < 0.0 || i >= t.nx - 1
+  let tu = u - fu
+  let v = t.at
+  range(t.nz).map(fn (k) {
+    let a = i + t.nx * k
+    v[a] + (v[a + 1] - v[a]) * tu
+  }).collect()
+}
+
+# Along a run of cloud from `d1` (nearest the eye) to `d0` on the line
+# `(column, up, sp, cp)` (its base's profile, nil off the table, its place up
+# the screen, and the sine and cosine of the pitch), the first point at or
+# above the base `base`: the base is straight between two of the table's
+# rows, and the line is, so it is met between them where the two meet, if
+# at all. A point at depth t along the line is up cp + t sp high, -up sp +
+# t cp along the rows. (found, depth).
+fn meet(base, (column, up, sp, cp), d1, d0) {
+  let t = base.table
+  let (z0, cell, last, top) = (t.z0, t.cell, t.nz - 2, base.top)
+  # the line's place along the rows, its height, and the base there over
+  # the row `r` and on toward the next (the most it rises off the table)
+  let (zs, ys) = (-up * sp, up * cp)
+  let height = fn (r, z) {
+    return top if column == nil || r < 0 || r > last
+    column[r] + (column[r + 1] - column[r]) * ((z - z0) / cell - r)
+  }
+  mut d = d1
+  mut row = to_long(Math.floor((zs + d * cp - z0) / cell))
+  mut g = height(row, zs + d * cp) - (ys + d * sp)
+  return (true, d) if g <= 0.0
+  while d > d0 {
+    # on to where the line crosses into the row before, or to d0
+    let edge = (z0 + row * cell - zs) / cp
+    let next = Math.max(edge, d0)
+    let h = height(row, zs + next * cp) - (ys + next * sp)
+    return (true, d - (d - next) * g / (g - h)) if h <= 0.0
+    (d, g, row) = (next, h, row - 1)
+  }
+  (false, 0.0)
+}
+
+# the base's normal: straight down
+let BASE_NORMAL = (0.0, -1.0, 0.0)
+# no point of a chord at or above the heap's 0
+let NONE = -1e30
+
+# Where a line `ys` up the screen, through a chord of a sphere from `d0` to
+# `d1` along it (toward the eye), first meets the cloud: the depth along the
+# line of the chord's point nearest the eye at or above the heap's 0 (from
+# below, where the line crosses it, crossing, if the chord reaches past it),
+# or NONE if all the chord is below it. Along the line a point's height is
+# ys cos + d sin.
+fn reach_of(ys, d0, d1, sp, cp) {
+  if sp > 0.0 {
+    # from above: the nearer, the higher
+    return ys * cp + d1 * sp < 0.0 ? NONE : d1
+  }
+  if sp < 0.0 {
+    # from below: the nearer, the lower
+    let at = crossing(ys, sp, cp)
+    return d0 > at ? NONE : Math.min(d1, at)
+  }
+  ys < 0.0 ? NONE : d1
+}
+
+# Where the line `ys` up the screen, seen (sin, cos) of the pitch, crosses
+# the heap's 0: the depth toward the eye.
+fn crossing(ys, sp, cp) {
+  -ys * cp / sp
+}
+
+# The smaller of `a` and `b`, the change from one to the other rounded over
+# `k` (a polynomial smooth minimum, the plain one where they are `k` apart or
+# more, and at most DEPTH k below it): no corner where they cross.
+fn smooth_min(a, b, k) {
+  let g = Math.max(k - Math.abs(a - b), 0.0) / k
+  Math.min(a, b) - g * g * k / 4.0
+}
+
+# how far round past the terminator the sun's light reaches, and the shares
+# of the sun and of the sky in a surface's light
+let WRAP = 0.5
+let SUN_SHARE = 0.75
+let SKY_SHARE = 0.35
+
+# How much of the sun's light a surface whose normal is `facing` (the
+# cosine) toward it takes, wrapped past the terminator by WRAP
+fn wrapped(facing) {
+  Math.clamp((facing + WRAP) / (1.0 + WRAP), 0.0, 1.0)
+}
+
+# The light on a surface of normal `n` under the sun `sun` (unit vectors), a
+# share `share` of whose light is direct (none at twilight and night, when
+# only the sky lights it)
+fn lit((nx, ny, nz), (lx, ly, lz), share) {
+  of_light(SUN_SHARE * share * wrapped(nx * lx + ny * ly + nz * lz), ny, share)
+}
+
+# A surface's light, the sun's `sun` on it and the sky's by `ny` (how far it
+# faces up, -1 to 1), when `share` of the light is direct: the whole over
+# the most it can be at this time (the sun's share and the sky's), so that
+# the brightest surface takes the whitest tone in any light and a heap is as
+# round without the sun as with it, the tones themselves
+# (render/cloudscape.cul's lighting) carrying how bright the time is. With
+# the whole sun (share 1) the light as it was.
+fn of_light(sun, ny, share) {
+  (sun + SKY_SHARE * (0.5 + 0.5 * ny)) *
+    (SUN_SHARE + SKY_SHARE) /
+    (SUN_SHARE * share + SKY_SHARE)
+}
+
+# --- the heap's light ----------------------------------------------------------------
+
+# A heap's light is the whole heap's, not a sphere's: the
+# sun's light spreads in a cloud, scattered again and again, so its shade is
+# shallow, and its roundness is the whole heap's, the way a
+# surface faces out of the heap's shape, never the way a sphere of it faces,
+# so the spheres' seams show in neither its light nor its outline. Its
+# shape is its larger spheres (shape), joined smoothly: a point's way out of
+# it the gradient of a smooth minimum of the distances to their surfaces
+# (Quilez's exponential smooth minimum), so the spheres round it turn the
+# way slowly as the point goes from one to the next. The sun's light comes
+# to a point through what of the shape lies toward the sun (its own shadow)
+# and spreads to the shade through the cloud (SCATTER); the sky's comes to it
+# as far as it faces up. render/art/clouds.toml's [light] holds the values.
+let LIGHT = TOML.parse(Dir.embedded('art').read('clouds.toml')).light
+# the shape: the heap grown down to spheres this share of its middle core's
+# radius, joined over BLEND of its largest sphere's radius
+let SHAPE = LIGHT.shape
+let BLEND = LIGHT.blend
+# the sun's light falls by e through this many of the largest sphere's radii
+# of the shape on the way to the sun
+let SHADOW = LIGHT.shadow
+# the share of the sun's light the shade still takes, scattered through the
+# cloud
+let SCATTER = LIGHT.scatter
+
+# A heap's light is mottled over its surface by a noise of where the point
+# is (a tone's edge is neither stairs nor a grid): raised
+# or lowered by up to `amount` / 2 (render/art/clouds.toml's [light]
+# mottle), a value noise in three dimensions of two octaves, the coarser's
+# cells `size_m` metres, so where the light crosses from one tone to the
+# next the two mix in blotches the noise's size, as a cloud is mottled. It is
+# the point's alone, so the spheres of a body, its base and its card mottle
+# alike where they meet.
+let MOTTLE = LIGHT.mottle
+let MOTTLE_KEY = 4980
+
+# The noise's lattice: a value 0 to 1 at each point, LATTICE points a side,
+# wrapping (its coarser octave repeats every LATTICE cells, far wider than a
+# heap), drawn once
+let LATTICE = 64
+let MASK = LATTICE - 1
+let VALUES = range(LATTICE * LATTICE * LATTICE)
+  .map(|n| counter.uniform(MOTTLE_KEY, n))
+  .collect()
+
+fn ease(t) {
+  t * t * (3.0 - 2.0 * t)
+}
+
+# A value noise at (x, y, z), lattice cells 1 across: 0 to 1, eased between
+# the eight lattice points round it
+fn value3(x, y, z) {
+  let (fx, fy, fz) = (Math.floor(x), Math.floor(y), Math.floor(z))
+  let (i, j, k) = (fx & MASK, fy & MASK, fz & MASK)
+  let (u, v, w) = (ease(x - fx), ease(y - fy), ease(z - fz))
+  let (i1, j1, k1) = (i + 1 & MASK, j + 1 & MASK, k + 1 & MASK)
+  let (r0, r1) = (LATTICE * j, LATTICE * j1)
+  let (p0, p1) = (LATTICE * LATTICE * k, LATTICE * LATTICE * k1)
+  let a = VALUES[i + r0 + p0] + (VALUES[i1 + r0 + p0] - VALUES[i + r0 + p0]) * u
+  let b = VALUES[i + r1 + p0] + (VALUES[i1 + r1 + p0] - VALUES[i + r1 + p0]) * u
+  let c = VALUES[i + r0 + p1] + (VALUES[i1 + r0 + p1] - VALUES[i + r0 + p1]) * u
+  let d = VALUES[i + r1 + p1] + (VALUES[i1 + r1 + p1] - VALUES[i + r1 + p1]) * u
+  let near = a + (b - a) * v
+  near + (c + (d - c) * v - near) * w
+}
+
+# The mottle at (x, y, z) (metres), -0.5 to 0.5: two octaves, the finer of
+# cells 0.43 of the coarser's and half as strong
+fn mottle(x, y, z) {
+  let s = 1.0 / MOTTLE.size_m
+  let f = 2.3 * s
+  (2.0 * value3(x * s, y * s, z * s) + value3(x * f + 17.0, y * f, z * f)) /
+    3.0 -
+    0.5
+}
+
+# The light `light` of a point of a heap whose mottle is `m` (mottle's, at
+# the point in the heap's air's axes) mottled: what a texel there takes
+fn mottled(light, m) {
+  light + MOTTLE.amount * m
+}
+
+# The warm light `warm` (Shine's warm, 0 to 1) of a point whose mottle is
+# `m`, mottled as its light is, lighter warmer, by up to half a step of the
+# warm light's (render/art/clouds.toml's [light] warm_steps) either way, so
+# its steps mix in blotches too
+let WARM_STEP = 1.0 / LIGHT.warm_steps
+fn warm_mottled(warm, m) {
+  return 0.0 if warm <= 0.0
+  Math.clamp(warm + WARM_STEP * m, 0.0, 1.0)
+}
+
+# The heap `cu`'s shape its light is worked out from (Shine): its spheres
+# (spheres), in the air's axes, grown down to SHAPE of its middle core's
+# radius, or to texels of `s` metres if those are coarser
+fn shape(cu, s) {
+  let leaf = SHAPE * CORE_R * cu.h
+  spheres(cu, Math.max(s, 2.0 * leaf / LEAF_TEXELS))
+}
+
+# The light of a heap: its shape `shape` (shape's spheres, in any axes), the
+# sun `sun` (a unit vector toward it in the same axes), the share `share` of
+# its light that is direct (render/cloudscape.cul's lighting: none at
+# twilight and night), and the share `under` (0 to 1) of the city's light
+# from below a surface facing straight down takes, and `glow` whether a
+# surface facing the sun's horizon takes its glow (warm). Its light at a
+# point depends on the point alone, so where two spheres of the heap meet
+# both take the same.
+class Shine {
+  new(@shape, @sun, @share, @under = 0.0, @glow = false, az = 0.0) {
+    # the turn back from its axes to the air's (turned's undone), which the
+    # mottle is taken in
+    @back = turn_of(az)
+    let largest = @shape.map(|(_, _, _, r)| r).max()
+    # the way to the sun's horizon, level
+    let (sx, _, sz) = @sun
+    let level = Math.sqrt(sx * sx + sz * sz)
+    @toward = level < 1e-9 ? (0.0, 0.0, 0.0) : (sx / level, 0.0, sz / level)
+    @k = BLEND * largest
+    @fall = 1.0 / (SHADOW * largest)
+  }
+
+  # The unit way out of the shape at (x, y, z): the spheres' ways out from
+  # their middles, each weighed by exp(-its distance / k) over the
+  # nearest's (in one pass: the sums so far scaled again whenever a nearer
+  # one comes)
+  normal(x, y, z) {
+    let k = @k
+    mut least = Math.inf
+    mut (nx, ny, nz) = (0.0, 0.0, 0.0)
+    for (cx, cy, cz, r) in @shape {
+      let (dx, dy, dz) = (x - cx, y - cy, z - cz)
+      let l = Math.max(Math.sqrt(dx * dx + dy * dy + dz * dz), 1e-9)
+      let d = l - r
+      mut w = 1.0
+      if d < least {
+        let keep = least == Math.inf ? 0.0 : Math.exp((d - least) / k)
+        (nx, ny, nz) = (nx * keep, ny * keep, nz * keep)
+        least = d
+      } else {
+        w = Math.exp((least - d) / k)
+      }
+      w /= l
+      nx += w * dx
+      ny += w * dy
+      nz += w * dz
+    }
+    let n = Math.max(Math.sqrt(nx * nx + ny * ny + nz * nz), 1e-12)
+    (nx / n, ny / n, nz / n)
+  }
+
+  # The share of the sun's light that comes to (x, y, z) through the
+  # shape: lost by e over 1 / fall of cloud on the way to the sun, the
+  # spheres' chords past the point summed
+  through(x, y, z) {
+    let (lx, ly, lz) = @sun
+    mut cloud = 0.0
+    for (cx, cy, cz, r) in @shape {
+      let (dx, dy, dz) = (cx - x, cy - y, cz - z)
+      let along = dx * lx + dy * ly + dz * lz
+      continue if along + r <= 0.0
+      let off = dx * dx + dy * dy + dz * dz - along * along
+      continue if off >= r * r
+      let half = Math.sqrt(r * r - off)
+      cloud += along + half - Math.max(along - half, 0.0) if along + half > 0.0
+    }
+    Math.exp(-cloud * @fall)
+  }
+
+  # The light at (x, y, z), a point of the heap's surface: the sun's as far
+  # as the shape's way out turns to it and its light comes through, the
+  # SCATTER of it everywhere, and the sky's as far as the way out turns up
+  # (of_light's). The same scale as lit's; smooth, mottled where a texel
+  # takes it (mottled). `n`: the shape's way out there (normal's), if worked
+  # out already.
+  at(x, y, z, n = nil) {
+    let (nx, ny, nz) = n ?? self.normal(x, y, z)
+    let (lx, ly, lz) = @sun
+    let facing = wrapped(nx * lx + ny * ly + nz * lz)
+    # (none to come through where the way out turns from the sun)
+    let direct = @share == 0.0 || facing == 0.0
+      ? 0.0
+      : self.through(x, y, z) * facing
+    of_light(
+      SUN_SHARE * @share * (SCATTER + (1.0 - SCATTER) * direct),
+      ny,
+      @share,
+    )
+  }
+
+  # The light on a surface of its own normal `n` (lit's), as the base is lit
+  surface(n) {
+    lit(n, @sun, @share)
+  }
+
+  # The share of the time's warm light (x, y, z) takes, 0 to 1: the city's,
+  # `under` as far as the shape's way out there turns down, and the glow
+  # round the sun's horizon, `glow` as far as it turns toward the sun's
+  # azimuth; smooth, mottled where a texel takes it (warm_mottled). `n` as
+  # at's.
+  warm(x, y, z, n = nil) {
+    return 0.0 unless self.warms
+    let (nx, ny, nz) = n ?? self.normal(x, y, z)
+    let (tx, _, tz) = @toward
+    let glow = @glow ? Math.max(nx * tx + nz * tz, 0.0) : 0.0
+    Math.min(@under * Math.max(-ny, 0.0) + glow, 1.0)
+  }
+
+  # The mottle (mottle's) of the point (x, y, z), in its axes, taken where
+  # the point is in the air, so the blotches stay on the heap however the
+  # eye goes round it, and a card's lie where its body's and base's do
+  mottle(x, y, z) {
+    let (ex, ez) = spin(@back, x, z)
+    mottle(ex, y, ez)
+  }
+
+  # Whether it takes a warm light besides (warm): the city's from below or
+  # the glow round the sun's horizon
+  get warms() {
+    @under > 0.0 || @glow
+  }
+}
+
+export {JOIN, REACH, mottled, warm_mottled, mottle, spheres, seen, turned, heading, base, base_at, base_light, base_lit, picture, plate, WAYS, depth, extent, shape, LIGHT, Shine}

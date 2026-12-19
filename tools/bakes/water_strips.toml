@@ -1,0 +1,29 @@
+args = []
+culebra = "culebra 0.10.0 (vm+jit)"
+machine = "Linux x86_64"
+rewrites = []
+tool = "tools/water_strips.cul"
+
+[cache]
+
+[code]
+"sim/units.cul" = "c037b8bb72dccf856cfdb1312ec5be9391bb114447919188d420ed5645a63a96"
+"tools/lib/clip.cul" = "d42cb4a2fbefa74727fed6464048e09e3dd01b9a6ab5974378ba3dfd7bbb87bf"
+"tools/lib/common.cul" = "52e42d4ec01957dc542163ada77695b72a232be2da80ba3b83b1cdb689dc05a9"
+"tools/lib/notes.cul" = "db7e2f6ef864e02eb6e0e8d8132d429e29c6f10bbb8b09025e7aa3ddb3df536e"
+"tools/water_strips.cul" = "c3015778dc3d27e4d726b56d1dd233294f4e637be96af0e629187963ac36eaa1"
+"world/area.cul" = "96b49c926fd8870ee4cbbe42cf1b00433c220ad88d703f1b227e1261e43439d6"
+"world/data.cul" = "ec3d1d9d7774680cc1e3f368601f45e53713850c4ee995b8ebd672e6e4a98602"
+"world/data_dir.cul" = "d1c5cd19bce7562a6b252ec842eb2ec005a5ab717530c18fb2f306ac09f217ca"
+"world/geo.cul" = "f22d2b51c8947752f4460526f7c6d150f302652f208f74d3e161b2bd2e38e365"
+"world/polygon.cul" = "805bde61e4e248695f45d4871ed7dcbbdd7827ff060d8f91c5738d384fdb9df6"
+"world/runways.cul" = "e812a2b68cf0483e3d4dcd375b8248a4a9576f5867f1d14f7a301de19d82c15a"
+
+[inputs]
+"world/data/rofa.toml" = "toml cff52f624cf3df4574b10ef7dd39f66e62bbec3012ffbbf9e6cc85085300730d"
+"world/data/runways.toml" = "toml 646a734dd304add4a530e66cca323d71f915235ba2bf51dab7a96b7344790ec0"
+"world/data/water.bin" = "a0cfffec4010461b4b823c4ffc6f9d604d254612"
+
+[outputs]
+"world/data/water_strips.bin" = "f3c9e689b0cf6c4bb2288a89a560f45ceb79b913"
+"world/data/water_strips.meta.toml" = "toml f62f0acbeb9dd6392407dd271313cc29410f0b18fd4d9e19c1ffd0a21646e6b3"

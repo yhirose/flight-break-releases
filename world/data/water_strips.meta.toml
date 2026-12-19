@@ -1,0 +1,5 @@
+source = "water.bin (US Census Bureau TIGER/Line), filed by tools/water_strips.cul"
+strip_m = 20.0
+tiles = 1946
+edges = 577306
+area = "f42bee69a16d"

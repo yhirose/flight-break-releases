@@ -1,0 +1,282 @@
+# What the cockpit hears, as values: the numbers that steer
+# the sound's layers, and the contact sounds the steps make. audio/cockpit.cul
+# plays them; the tests read them here, no sound made.
+#
+#   let of = sources(ac)            what the aircraft's engine and warning sound of
+#   let ears = Ears()
+#   ears.step(o, verdict)           after each step: a contact sound or nil
+#   let now = controls(o, c, ears)  the layers' numbers after a step
+#   let sent = Sends(now)           those the sound was started from
+#   sent.take(controls(o, c, ears)) once a frame: [(name, value)] moved enough
+#
+# --- the layers ---------------------------------------------------------------
+#
+# Each is one number: in the air the rpm, the power, the
+# indicated airspeed and the stall warning; on the ground the speed the
+# wheels (on the water the hull) roll at, the brakes, whether a tyre slides
+# across, by how fast (Obs.skid, from SKID_HEARD; at its limit it sticks and
+# slips from step to step, so the Ears hold it for SKID_S),
+# and what they roll on, a share each of the pavement, grass and dirt, and
+# the water. A layer is silent where its number is 0: the ground's in the
+# air, the brakes' at rest.
+#
+# A graph keeps every change made to it (about 100 bytes each), so a number
+# is sent only when it has moved by a step the ear could tell (STEP); the
+# graph glides over the step. Rolling at a steady speed sends nothing.
+#
+# --- the contacts -------------------------------------------------------------
+#
+# A short sound once at the moment a part meets the ground or the water,
+# its kind told by what it met and with what part, its loudness by how fast
+# it closed. A sound is {kind, part, ground (world/kinds.cul's name of the
+# ground under the part: Obs.wheel_ground, strike_ground, the water under
+# the hull; '' when it does not say), speed (m/s closing), level (0..1: the
+# speed over the kind's FULL), tick (the step's, Obs.tick: a frame's sounds
+# are heard as far apart as their steps)}, one of:
+#
+#   tyre    the main wheels (or all) on pavement or grass: a short scrub as
+#           they spin up and a thump, the thump the more the harder
+#   nose    the nose wheel let down after the mains: a small thump
+#   scrape  the belly, a wingtip, the tail or the prop on pavement or
+#           grass: metal scraping (a gear-up landing on land too)
+#   water   a wheel or a part with no hull meeting the water: a splash
+#   hull    the hull meeting the water: a splash and the hull's slap
+#   crash   the step the Judge gives a crash's verdict (sim/judge.cul): in
+#           place of any other sound of that step, its ground the
+#           verdict's and its level 1
+#
+# A part meets the ground on the step it touches after OFF_S clear of it:
+# the wheels (Obs.wheels), the nose wheel (Obs.nose_h, with the mains on),
+# the hull afloat (Obs.afloat) and the structure (Obs.strike: which part it
+# names may change from step to step as two of them slide, so the structure
+# is heard as it first touches). So a bounce is heard at each touchdown, and
+# a wheel unloaded for a step on a rough field is not. Keeps a few numbers
+# from step to step and makes an Object only on the steps a sound is heard.
+
+import fdm from './fdm.cul'
+import units from './units.cul'
+import kinds from '../world/kinds.cul'
+
+# --- the layers ---------------------------------------------------------------
+
+# What moves a layer's number by a step the ear can tell: 10 rpm, 2 % of the
+# power, 1 kt (the airspeed and the roll), 2 % of the brakes; the others
+# are on or off
+let STEP = {
+  rpm: 10.0,
+  power: 0.02,
+  ias: 1.0,
+  horn: 0.5,
+  roll: 1.0,
+  brake: 0.02,
+  skid: 0.2,
+  paved: 0.5,
+  open: 0.5,
+  water: 0.5,
+}
+
+# The layers' numbers after a step: `o` its Obs, `c` the controls it flew
+# with, `ears` the Ears that heard the steps. `roll` in knots, the rest
+# 0..1.
+fn controls(o, c, ears) {
+  let wheels = o.wheels > 0
+  let on = cond {
+    o.afloat > 0 => kinds.WATER,
+    wheels => o.wheel_ground,
+    _ => kinds.NONE,
+  }
+  {
+    rpm: o.rpm,
+    power: Math.clamp(o.power, 0.0, 1.0),
+    ias: o.ias / units.KT,
+    horn: fdm.stall_warning(o) ? 1.0 : 0.0,
+    roll: on == kinds.NONE ? 0.0 : o.gs / units.KT,
+    brake: wheels ? Math.clamp(c.brake, 0.0, 1.0) : 0.0,
+    skid: ears.skid,
+    paved: on == kinds.PAVED ? 1.0 : 0.0,
+    # an obstacle is a crash: heard as the rough ground it is
+    open: on == kinds.OPEN || on == kinds.OBSTACLE ? 1.0 : 0.0,
+    water: on == kinds.WATER ? 1.0 : 0.0,
+  }
+}
+
+# The numbers last sent to a sound started from `first` (controls' Object)
+class Sends {
+  new(first) {
+    @sent = {...first}
+  }
+
+  # The numbers of `now` that moved by their STEP since they were last
+  # sent: [(name, value)], kept as sent
+  take(now) {
+    mut out = []
+    for key, v in now {
+      if Math.abs(v - @sent[key]) >= STEP[key] {
+        out.push((key, v))
+        @sent[key] = v
+      }
+    }
+    out
+  }
+}
+
+# --- what the aircraft sounds of ----------------------------------------------
+
+# the stall warnings a table can name (its [stall_warning] sound): a reed the
+# air blows (the trainer's), an electric horn (the amphibian's), a tone on
+# and off (the jet's, in place of the SF50's voice saying STALL: the game
+# plays no recording but the instructor's)
+let WARNINGS = ['reed', 'horn', 'tone']
+
+# What the cockpit hears of `ac`, audio/cockpit.cul's graph
+# built by it: {engine, warning}. A piston engine is heard by its periods,
+# each in Hz per unit of State.rpm (the propeller's revolutions a minute),
+# from the table's cylinders, gear ratio and blades: {kind: 'piston', fire
+# (the cylinders' firings: a four-stroke fires each once every two
+# revolutions of the crankshaft), lope (each cylinder's own, the lumpiness
+# of an idle), blade (the propeller's blades passing), shaft (its
+# revolution)}. A turbofan is {kind: 'turbofan'}: a broad noise, brighter
+# and louder with the fan's speed. `warning` is one of WARNINGS.
+# revolutions of a four-stroke's crankshaft for each firing of a cylinder
+let STROKE_REVS = 2.0
+# seconds a minute: the rpm's minute to the Hz's second
+let MINUTE = 60.0
+
+fn sources(ac) {
+  let e = ac.engine
+  let engine = match e.kind {
+    'piston' => {
+      kind: 'piston',
+      fire: e.gear_ratio * e.cylinders / STROKE_REVS / MINUTE,
+      lope: e.gear_ratio / STROKE_REVS / MINUTE,
+      blade: e.blades / MINUTE,
+      shaft: 1.0 / MINUTE,
+    },
+    k => {kind: k},
+  }
+  let warning = ac.stall_sound
+  if !WARNINGS.contains(warning) {
+    throw "{ac.name}: no stall warning '{warning}' ({WARNINGS.join(', ')})"
+  }
+  {engine, warning}
+}
+
+# --- the contacts -------------------------------------------------------------
+
+# How long a part is clear of the ground before it meets it again (s)
+let OFF_S = 0.1
+let OFF_STEPS = to_long(Math.round(OFF_S / fdm.DT))
+# The closing speed (m/s) a kind is at its loudest at: a tyre as the gear
+# bottoms (1200 fpm), a part and the water as hard
+let FULL = {tyre: 6.1, nose: 2.0, scrape: 6.1, water: 6.1, hull: 6.1}
+# How long a tyre is heard sliding after it last slid (s): at its limit it
+# sticks and slips from step to step, heard as one slide
+let SKID_S = 0.1
+let SKID_STEPS = to_long(Math.round(SKID_S / fdm.DT))
+# How fast (m/s) a tyre's patch must slide across to be heard at all, and
+# how fast to be heard at its loudest: a wheel unloading at the take-off's
+# rotation creeps at a few mm/s, a nose wheel steered at 50 kt scrubs at
+# 0.2 to 1.5 m/s, a tyre dragged sideways at a touchdown is beyond
+let SKID_HEARD = 0.1
+let SKID_LOUD = 3.0
+# The loudness comes in quarters, so a slide at its limit that sticks and
+# slips sends little
+let SKID_LEVELS = 4.0
+
+# What the steps make heard, step by step: the contact sounds, and whether a
+# tyre slides across (`skid`)
+class Ears {
+  new() {
+    # the loudest slide heard and the steps since it was last as loud
+    @skid_level = 0.0
+    @slid = SKID_STEPS
+    # the steps each part has been clear of the ground, from a long while
+    @wheels_off = OFF_STEPS
+    @nose_off = OFF_STEPS
+    @hull_off = OFF_STEPS
+    @strike_off = OFF_STEPS
+    @nose_h = 0.0
+    @crashed = false
+  }
+
+  # The sound the step whose Obs is `o` makes, the Judge's `verdict` after
+  # it (nil while the flight is on): a sound or nil
+  step(o, verdict = nil) {
+    let level = o.skid < SKID_HEARD
+      ? 0.0
+      : Math.round(Math.min(o.skid / SKID_LOUD, 1.0) * SKID_LEVELS) /
+        SKID_LEVELS
+    if level > 0.0 && level >= @skid_level {
+      @skid_level = level
+      @slid = 0
+    } else {
+      @slid += 1
+      if @slid >= SKID_STEPS {
+        @skid_level = level
+        @slid = 0
+      }
+    }
+    let wheels_in = o.wheels > 0 && @wheels_off >= OFF_STEPS
+    let nose_on = o.wheels > 0 && o.nose_h <= 0.0
+    let nose_in = nose_on && @nose_off >= OFF_STEPS && !wheels_in
+    let hull_in = o.afloat > 0 && @hull_off >= OFF_STEPS
+    let strike_in = !o.strike.empty() && @strike_off >= OFF_STEPS
+    let nose_mps = Math.max((@nose_h - o.nose_h) / fdm.DT, 0.0)
+    @wheels_off = o.wheels > 0 ? 0 : @wheels_off + 1
+    @nose_off = nose_on ? 0 : @nose_off + 1
+    @hull_off = o.afloat > 0 ? 0 : @hull_off + 1
+    @strike_off = o.strike.empty() ? @strike_off + 1 : 0
+    @nose_h = o.nose_h
+    let down = Math.max(-o.vs, 0.0)
+    if verdict?.kind == 'crashed' && !@crashed {
+      @crashed = true
+      return {
+        kind: 'crash',
+        part: verdict.cause,
+        ground: verdict.ground,
+        speed: Math.max(down, o.strike_speed),
+        level: 1.0,
+        tick: o.tick,
+      }
+    }
+    cond {
+      hull_in => sound(o, 'hull', 'hull', kinds.WATER, down),
+      wheels_in => sound(
+        o,
+        o.wheel_ground == kinds.WATER ? 'water' : 'tyre',
+        'wheel',
+        o.wheel_ground,
+        down,
+      ),
+      nose_in => sound(o, 'nose', 'nose wheel', o.wheel_ground, nose_mps),
+      strike_in => sound(
+        o,
+        o.strike_ground == kinds.WATER ? 'water' : 'scrape',
+        o.strike,
+        o.strike_ground,
+        o.strike_speed,
+      ),
+      _ => nil,
+    }
+  }
+
+  # how loud a tyre is heard sliding, 0..1 (SKID_HEARD to SKID_LOUD m/s):
+  # the loudest of the last SKID_S, so a slide at its limit that sticks and
+  # slips is one slide
+  get skid() {
+    @skid_level
+  }
+}
+
+fn sound(o, kind, part, ground, speed) {
+  {
+    kind,
+    part,
+    ground: kinds.name(ground),
+    speed,
+    level: Math.clamp(speed / FULL[kind], 0.0, 1.0),
+    tick: o.tick,
+  }
+}
+
+export {STEP, controls, Sends, WARNINGS, sources, OFF_S, FULL, SKID_S, SKID_STEPS, Ears}

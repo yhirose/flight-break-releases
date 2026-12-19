@@ -1,0 +1,172 @@
+# The high-wing trainer seen from outside: its parts in the
+# body's axes about the centre of gravity (x forward, y right, z down,
+# metres), the form in README.md. The sizes follow
+# sim/aircraft/trainer.toml: the span, the wing's height, the contact points
+# (the wheels touch where its wheels do).
+aircraft = "trainer"
+
+[colours]
+body = 27       # white
+stripe = 23     # brick red
+glass = 7       # glass blue
+tyre = 1
+metal = 4
+prop = 2
+
+# the fuselage, nose to tail: the spinner, the cowl, the windshield, the
+# cabin with its windows, the tail cone
+[[body]]
+colour = "body"
+stations = [
+  [2.28, 0.04, -0.20, -0.10],
+  [2.12, 0.16, -0.33, 0.03],
+  [1.98, 0.42, -0.55, 0.42],
+  [0.95, 0.53, -0.72, 0.60],
+  [0.45, 0.55, -1.02, 0.62],
+  [-0.95, 0.55, -1.02, 0.60],
+  [-1.70, 0.45, -0.86, 0.48],
+  [-3.60, 0.24, -0.56, 0.18],
+  [-5.70, 0.09, -0.36, -0.08],
+]
+paint = [
+  { bands = [0, 1], colour = "stripe" },
+  { bands = [2, 4, 5, 6, 7], edges = [3, 7], colour = "stripe" },
+  { bands = [3], edges = [0, 1, 9], colour = "glass" },
+  { bands = [4, 5], edges = [1, 9], colour = "glass" },
+]
+
+# the wing: the panel ahead of the flap, the flap, the tapering outer panel
+# (its aileron in one with it); a little dihedral
+[[surface]]
+colour = "body"
+mirror = true
+stations = [
+  [0.50, -0.63, 0.0, -1.08, 0.20],
+  [0.50, -0.63, 2.6, -1.16, 0.18],
+]
+
+[[surface]]
+colour = "body"
+mirror = true
+moves = "flap"
+pivot = [-0.63, 0.0, -1.08]
+axis = [0.0, 1.0, 0.0]
+stations = [
+  [-0.63, -1.12, 0.4, -1.09, 0.07],
+  [-0.63, -1.12, 2.6, -1.16, 0.06],
+]
+
+[[surface]]
+colour = "body"
+mirror = true
+stations = [
+  [0.50, -1.12, 2.6, -1.16, 0.18],
+  [0.38, -0.72, 5.5, -1.25, 0.12],
+]
+
+# the horizontal tail, across both sides
+[[surface]]
+colour = "body"
+stations = [
+  [-5.05, -5.85, -1.7, -0.22, 0.10],
+  [-4.65, -5.85, 0.0, -0.22, 0.10],
+  [-5.05, -5.85, 1.7, -0.22, 0.10],
+]
+
+# the fin, swept back, the stripe across its top
+[[surface]]
+colour = "body"
+stations = [
+  [-4.30, -5.85, 0.0, -0.40, 0.10],
+  [-5.30, -5.82, 0.0, -1.75, 0.10],
+  [-5.50, -5.90, 0.0, -2.15, 0.08],
+]
+paint = [{ bands = [1], colour = "stripe" }]
+
+# the wing's struts
+[[beam]]
+colour = "body"
+mirror = true
+from = [-0.35, 0.50, 0.50]
+to = [-0.35, 2.55, -1.00]
+width = 0.08
+
+# the gear: the legs, the wheel pants, the wheels
+[[beam]]
+colour = "metal"
+mirror = true
+from = [-0.45, 0.50, 0.55]
+to = [-0.55, 1.15, 0.90]
+width = 0.07
+
+[[beam]]
+colour = "metal"
+from = [1.45, 0.0, 0.40]
+to = [1.00, 0.0, 0.85]
+width = 0.07
+
+[[body]]
+colour = "body"
+mirror = true
+y = 1.25
+stations = [
+  [-0.07, 0.03, 0.88, 0.98],
+  [-0.25, 0.12, 0.77, 1.12],
+  [-0.75, 0.13, 0.76, 1.12],
+  [-1.03, 0.02, 0.86, 0.95],
+]
+
+[[body]]
+colour = "body"
+stations = [
+  [1.48, 0.03, 0.88, 0.98],
+  [1.30, 0.12, 0.77, 1.12],
+  [0.80, 0.13, 0.76, 1.12],
+  [0.52, 0.02, 0.86, 0.95],
+]
+
+[[wheel]]
+colour = "tyre"
+mirror = true
+at = [-0.55, 1.25, 0.965]
+radius = 0.20
+width = 0.14
+
+[[wheel]]
+colour = "tyre"
+at = [1.00, 0.0, 0.965]
+radius = 0.20
+width = 0.12
+
+# the propeller turning: a faint disc
+[disc]
+colour = "prop"
+at = [2.30, 0.0, -0.15]
+radius = 0.95
+opacity = 70
+
+# its own lights (README.md, [[light]]): the position lights and strobes a
+# little out of the wingtips (the outer panel's tip), the white light at the
+# tail cone's end, the beacon over the fin's top, the landing light in the
+# left wing's leading edge
+[[light]]
+kind = "nav"
+mirror = true
+at = [0.30, 5.55, -1.25]
+
+[[light]]
+kind = "strobe"
+mirror = true
+at = [0.10, 5.55, -1.25]
+
+[[light]]
+kind = "tail"
+at = [-5.75, 0.0, -0.22]
+
+[[light]]
+kind = "beacon"
+at = [-5.62, 0.0, -2.20]
+
+[[light]]
+kind = "landing"
+at = [0.55, -2.0, -1.14]

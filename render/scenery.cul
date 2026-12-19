@@ -1,0 +1,254 @@
+# The scenery as the game draws it, in one Scene view: its light, the frame
+# (render/frame.cul: the sky, the clouds, the haze, the picture and the 2D
+# over it), the terrain with its ground images (render/terrain.cul), the
+# ground beyond the area (render/far.cul), the runways' grids
+# (render/runways.cul), the taxiways and aprons (render/pavement.cul) and the
+# buildings (render/buildings.cul), with the time a frame spends making them
+# (render/budget.cul), and at a time with lamps the street lamps
+# (render/street_lamps.cul), the lit windows afar (render/window_lights.cul),
+# the landmarks' lights and the obstruction lights
+# (render/night_lights.cul), and the airports' lights, the PAPI at every
+# time (render/airport_lights.cul). The game's screen (ui/flight.cul) and the tool that
+# looks at the scenery (dev/look.cul) both build it here, so they draw the
+# same thing.
+#
+# A scenery is of one time of day (render/daytime.cul):
+# its light is baked into what it makes, once, so a frame costs the same at
+# every time. A flight at another time takes another scenery: unload() takes
+# this one off the view (its parts hang from one node of it).
+#
+#   let sc = Scenery(view, clouds: 'auto', seed: 0, time: 'evening')
+#   sc.making.update(eye, fwd: fwd)  # every frame, before drawing
+#   sc.frame.scenery(eye, fwd, up)   # the picture
+#   sc.frame.show()                  # into the window; then the 2D, present()
+#   sc.flash(t)                      # every frame: the flashing and the
+#                                    twinkling lights at t s
+#                                    (the airports' lights follow the eye in the making)
+#   sc.haze(edge_m)                  # every frame: the haze near the edge
+#   sc.drift(dx, dy)                 # every frame: how far the clouds' air has gone
+#   sc.film('vintage')            # the film look the picture is graded in
+#   sc.unload()                      # off the view, its threads let go
+
+import budget from './budget.cul'
+import daytime from './daytime.cul'
+import facade from './facade.cul'
+import film from './film.cul'
+import beyondm from './far.cul'
+import blds from './buildings.cul'
+import fr from './frame.cul'
+import land from './terrain.cul'
+import patches from './patches.cul'
+import profile from './profile.cul'
+import pvm from './pavement.cul'
+import nl from './night_lights.cul'
+import apl from './airport_lights.cul'
+import rws from './runways.cul'
+import sl from './street_lamps.cul'
+import wl from './window_lights.cul'
+import ww from './window_worker.cul'
+import heights from '../world/terrain.cul'
+
+class Scenery {
+  # `ss` the frame's supersampling (nil: the machine's for its size),
+  # `clouds` and `seed` its sky
+  # (render/backdrop.cul), `fit` its size the window's (render/frame.cul),
+  # `time` its time of day (a name of render/daytime.cul's DRAWN, or of its
+  # NAMES), `look` and `still` the frame's film look and its grain
+  # (render/frame.cul), `laid` the landmarks of the player's packages laid
+  # over the built-in ones (render/package_marks.cul's lay; nil: the
+  # built-in ones alone)
+  new(
+    @view,
+    *,
+    ss = nil,
+    clouds = 'auto',
+    seed = 0,
+    fit = false,
+    @time = daytime.DEFAULT,
+    look = film.DEFAULT,
+    still = false,
+    @laid = nil,
+  ) {
+    # the packages' styles the scenery is drawn with, before its light
+    facade.use_styles(@laid?.styles ?? {})
+    view.sun(-0.4, -1.0, 0.3, 1.0, 255, 250, 240)
+    view.ambient(0.6, 200, 210, 230)
+    let t = daytime.of(@time)
+    let light = t.light
+    @frame = fr.Frame(view, t, ss:, clouds:, seed:, fit:, look:, still:)
+    @root = view.add_node()
+    let root = @root
+    # what the terrain and the buildings keep of what they no longer draw,
+    # within the machine's budget
+    @held = patches.Held(profile.HELD_BYTES)
+    @terrain = land.Terrain(view, light, root, held: @held)
+    @beyond = beyondm.Far(view, light, root)
+    @grids = rws.Runways(view, light, root)
+    # the near clouds' shadows on the ground, in front of it as the
+    # aircraft's is
+    @frame.backdrop.clouds.shade(
+      heights.shared(),
+      @beyond.ground,
+      self.on_ground_bias,
+    )
+    @pavement = pvm.Pavement(view, light, root)
+    # the lights that shine of themselves, under a node of their own (lit)
+    @glow = root.add_node()
+    let glow = @glow
+    # (the lamps hung on the landmarks' members with them; the buildings in
+    # view, and their lit windows, made finer zoomed in: render/lens.cul's
+    # magnified of the frame's field as it is drawn)
+    let frame = @frame
+    let fov = || frame.fov
+    @city = blds.Buildings(
+      view,
+      light,
+      root,
+      @terrain.paint,
+      held: @held,
+      glow: t.light.lamps ? glow : nil,
+      fov:,
+      laid: @laid,
+    )
+    # the street lamps, at a time with lamps (render/street_lamps.cul)
+    @lamps = t.light.lamps
+      ? sl.StreetLamps(view, glow, shine: light.shine)
+      : nil
+    # the lit windows afar, dots on the outlines and the boxes made ahead
+    # (render/window_lights.cul)
+    @windows = t.light.lamps
+      ? wl.WindowLights(
+        view,
+        glow,
+        @city.tiles,
+        |keeps| ww.Worker(@city.skip, keeps),
+        @city.ahead,
+        shine: light.shine,
+        fov:,
+      )
+      : nil
+    # and the landmarks' lights and the obstruction lights
+    # (render/night_lights.cul)
+    @lights = t.light.lamps
+      ? nl.NightLights(view, glow, @city.placed, @city.skip, shine: light.shine)
+      : nil
+    # the airports' lights: all of them at a time with lamps, else the PAPI,
+    # in front of every runway they lie on
+    @airport = apl.AirportLights(
+      view,
+      glow,
+      lamps: t.light.lamps,
+      bias: self.on_ground_bias,
+      shine: light.shine,
+    )
+    # the scenery's making, sharing a frame's time, by name (the airports'
+    # lights make the nodes of what shows from where the eye is; the clouds
+    # picture their heaps as the eye sees them, and lay their shadows on the
+    # ground)
+    @parts = [
+      ('terrain', @terrain),
+      ('beyond', @beyond),
+      ('grids', @grids),
+      ('city', @city),
+      ('airport', @airport),
+      ('clouds', @frame.backdrop.clouds),
+    ] +
+      (@lamps == nil
+        ? []
+        : [('lamps', @lamps), ('lights', @lights)] + @windows.parts)
+    @making = budget.Budget(@parts)
+  }
+
+  # Make what the eye at world `eye` calls for in a frame's time (`all`:
+  # everything), then draw the scenery from it looking along `fwd` with `up`
+  # up, and lay the picture in the window; returns the making's
+  # milliseconds (render/budget.cul)
+  draw(eye, fwd, up, *, all = false) {
+    let took = @making.update(eye, fwd:, all:)
+    @frame.scenery(eye, fwd, up)
+    @frame.show()
+    took
+  }
+
+  # (slope, units) of the depth bias of what lies on the ground in front of
+  # every surface of it, the runways' pavement too: the airports' lights,
+  # an aircraft's shadow (render/runways.cul's on_top_bias)
+  get on_ground_bias() {
+    @grids.on_top_bias
+  }
+
+  # How many nodes of lights it holds on screen (the street lamps, the lit
+  # windows afar, the landmarks' and obstruction lights, the airports'), in
+  # view or not: as many as Scene may draw
+  get lit_nodes() {
+    (@lamps?.node_count ?? 0) +
+      (@windows?.node_count ?? 0) +
+      (@lights?.nodes ?? 0) +
+      @city.lamp_nodes +
+      @airport.shown
+  }
+
+  # Whether the lights that shine of themselves (the street lamps, the lit
+  # windows afar and on the walls, the landmarks', obstruction and airports'
+  # lights) are drawn: they are, but where the blinks of the scenery's
+  # surfaces are counted apart from theirs (dev/look.cul)
+  lit(on) {
+    on ? @glow.show() : @glow.hide()
+    @city.lit(on)
+  }
+
+  # The lights that change with time as they are at `t` seconds of the
+  # caller's clock, every frame before drawing: the flashing ones (the
+  # obstruction lights, the airports' flashers) and the twinkling ones (the
+  # street lamps and the lit windows afar past the near ones,
+  # render/twinkle.cul). A picture kept calls it never, and they stay on,
+  # all of their light; at a time with no lamps it does nothing.
+  flash(t) {
+    @lights?.flash(t)
+    @airport.flash(t)
+    @lamps?.twinkle(t)
+    @windows?.twinkle(t)
+  }
+
+  # The haze for an eye `edge_m` metres inside the area's edge
+  # (world/area.cul's edge_m; render/sky.cul's haze), every frame before
+  # drawing: thicker over the band in from it. The game's alone: a view
+  # that never calls it (dev/look.cul's) keeps the haze of everywhere.
+  haze(edge_m) {
+    @frame.backdrop.haze(edge_m)
+  }
+
+  # How far the air the clouds stand in has gone since the flight began,
+  # world metres east and north (render/clouds.cul's drift), every frame
+  # before drawing. The game's alone: a view that never calls it keeps the
+  # air still.
+  drift(dx, dy) {
+    @frame.backdrop.clouds.drift(dx, dy)
+  }
+
+  # The sky `clouds` (render/backdrop.cul's kinds, or 'auto') for a flight
+  # with `seed`, in place of the one shown: a flight of the game's after
+  # another at the same time, the scenery kept
+  sky(clouds, seed) {
+    @frame.backdrop.clouds.show(clouds, seed)
+  }
+
+  # The film look `look` (render/film.cul's) in place of the one shown: a
+  # flight of the game's after another, the scenery kept
+  film(look) {
+    @frame.film(look)
+  }
+
+  # Take the scenery off the view, and let its buildings' threads go. Its
+  # root is one of the view's (node.remove() only detaches a child: on a
+  # root it logs and leaves it drawn, under the next scenery)
+  unload() {
+    @view.remove(@root)
+    @frame.unload()
+    @city.close()
+    @lamps?.close()
+    @windows?.close()
+  }
+}
+
+export {Scenery}

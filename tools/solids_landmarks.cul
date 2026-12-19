@@ -1,0 +1,61 @@
+# The landmarks and the bridges as the aircraft meets them (world/solids.cul):
+# every landmark of render/art/landmarks/, placed as the scenery places it
+# (render/landmarks.cul's `place`, on the buildings' footprints and the
+# terrain), its shape (Landmark.solids) made into pieces
+# (world/landmark_solids.cul), kept by landmark (a package that replaces one
+# leaves its pieces out). Written to world/data/solids_landmarks.bin
+# (world/solids.cul's pack_marks); prints each landmark's pieces and the
+# heights they reach. What it was made of is kept by tools/bake.cul.
+#
+#   just bake solids_landmarks
+#
+# The same landmarks, code and assets give the same bytes.
+
+import data from '../world/data.cul'
+import marks from '../world/landmark_solids.cul'
+import solids from '../world/solids.cul'
+import landmarks from '../render/landmarks.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+
+#   how far under a bridge's top (`spireless`) its pieces may stop, m: what
+#   a roof's rounding and a piece's fitting leave
+let SHORT_M = 0.5
+
+# The highest a bridge's parts reach (m above sea level) but its spires (a
+# finial: Landmark.mast's, not met): its towers, and the cables and stays
+# that leave from their tops. A tower whose legs are lone struts is not met,
+# and reaches higher than its pieces.
+fn spireless(mark) {
+  mark.ground + mark.top_of(|q| !q.get('spire', false))
+}
+
+let t0 = Time.monotonic()
+let placed = landmarks.place(data.load_buildings())
+let groups = []
+for p in placed {
+  let pieces = marks.pieces(p.mark.solids(), bridge: p.bridge)
+  groups.push((p.key, pieces))
+  let floors = pieces.map(|(_, r)| to_float(r[0]) * solids.ROOF_STEP)
+  let roofs = pieces.map(|(_, r)| to_float(r[1]) * solids.ROOF_STEP)
+  println(pieces.empty()
+    ? "{p.key}: no pieces"
+    : "{p.key}: {pieces.size()} pieces, {floors.min():.1f} to {roofs.max():.1f} m")
+  if p.bridge {
+    let top = spireless(p.mark)
+    throw "{p.key}: its pieces reach {roofs.max():.1f} m, its towers and cables {top:.1f} m: are its towers lone struts? (a lattice or an outline is met)" if roofs.max() <
+      top - SHORT_M
+  }
+}
+let count = groups.map(|(_, pieces)| pieces.size()).sum()
+let bytes = solids.pack_marks(groups)
+FS.write("{common.DATA}/{solids.MARKS_ASSET}", bytes)
+notes.write(
+  'solids_landmarks',
+  {
+    source: 'made of render/art/landmarks/, on buildings.bin, buildings_out.bin and heights.bin',
+    landmarks: placed.size(),
+    pieces: count,
+  },
+)
+println("solids_landmarks: {count} pieces of {placed.size()} landmarks, {bytes.size()} bytes, {Time.monotonic() - t0:.1f} s")

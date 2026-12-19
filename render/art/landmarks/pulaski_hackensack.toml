@@ -1,0 +1,87 @@
+# The Pulaski Skyway's crossing of the Hackensack River and the viaduct on to
+# Jersey City: the crossing as the Passaic River's (pulaski_passaic.toml), its
+# own approaches.
+#
+# On the middle of the eastbound carriageway's line in OpenStreetMap
+# (© OpenStreetMap contributors) between the shores of the water polygons,
+# along it; the approaches measured as the Passaic crossing's.
+name = "Pulaski Skyway, Hackensack River"
+at = [40.735093, -74.094898]
+angle = 6.3
+kind = "cantilever"
+piers = [-190.5, -84, 84, 190.5]
+
+# The deck runs through the trusses, as the Passaic crossing's
+# (pulaski_passaic.toml): four 11 ft lanes, a median barrier and the
+# inspection walks (NJDOT; photographed: Commons "2018-07-08 10 01 56 View
+# south along U.S. Route 1 and U.S. Route 9 (Pulaski Skyway) crossing the
+# Hackensack River").
+[deck]
+width = 17
+z = [37.5, 41]
+look = "steel"
+roadways = [
+  { y = -3.95, width = 6.7, lanes = 2, way = 1 },
+  { y = 3.95, width = 6.7, lanes = 2, way = -1 },
+]
+strips = [
+  { y = 0, width = 0.6, z = [0, 0.8], look = "steel" },
+  { y = -7.6, width = 0.6, z = [0, 0.2], look = "concrete", road = "sidewalk" },
+  { y = 7.6, width = 0.6, z = [0, 0.2], look = "concrete", road = "sidewalk" },
+  { y = -7.85, width = 0.1, z = [0.2, 1.1], look = "steel" },
+  { y = 7.85, width = 0.1, z = [0.2, 1.1], look = "steel" },
+]
+
+[pier]
+block = [9, 14]
+look = "stone"
+
+# the upper chord's knots [x, z]: 68 m over the piers, 52 m mid-span, 50 m
+# at the anchor piers
+# the trusses as the Passaic crossing's
+[truss]
+y = [-8.3, 8.3]
+upper = [[-190.5, 50], [-84, 68], [0, 52], [84, 68], [190.5, 50]]
+panel = 21
+posts = true
+diagonals = "v"
+radius = { chord = 1.0, web = 0.6 }
+look = "steel"
+
+# each station [beyond the deck's end, across, height], west then east; the
+# viaduct's depth at the deck and at the ground
+[approach]
+ends = [
+  [
+    [210, -0.3, 36.5],
+    [304, 0.1, 34.5],
+    [379, 0.9, 32.8],
+    [541, 14.0, 29.3],
+    [740, 45.4, 25.0],
+  ],
+  [
+    [91, -0.2, 40.3],
+    [164, 1.3, 39.7],
+    [236, 5.1, 39.1],
+    [309, 11.7, 38.5],
+    [577, 45.2, 36.3],
+    [643, 49.6, 35.8],
+    [836, 72.7, 34.2],
+    [896, 84.3, 33.7],
+    [1334, 140.8, 30.1],
+    [1538, 166.4, 28.4],
+    [1719, 189.3, 27.0],
+    [1783, 195.6, 26.4],
+    [1844, 198.0, 25.9],
+    [1915, 197.0, 25.4],
+    [2085, 189.2, 24.0],
+    [2301, 181.3, 22.2],
+    [2363, 176.3, 21.7],
+    [2428, 161.0, 21.2],
+    [2449, 157.5, 21.0],
+  ],
+]
+look = "steel"
+truss = { panel = 20, posts = true, diagonals = "v", radius = { chord = 0.6, web = 0.4 }, look = "steel" }
+depth = [8, 6]
+piers = { every = 46, size = 2.5, look = "steel" }

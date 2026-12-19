@@ -1,0 +1,239 @@
+# A view with Scene's input methods (controls.cul) played from a script,
+# for headless runs and tests: keys held from a timetable, and a gamepad,
+# joysticks and a mouse whose state the caller sets.
+#
+#   let view = script.ScriptView([(0.0, 2.5, 'e'), (16.0, 17.2, 'k')])
+#   view.refresh(t)    # once a frame, before Input.poll(view, dt)
+#   view.tap('escape') # or a key down and pressed until the next refresh
+#   view.type('th')    # text typed until the next refresh, its keys tapped
+#   view.clip = 'text' # what clipboard() gives
+#   view.click()       # the left button pressed until the next refresh
+#   view.move(dx, dy)  # the mouse moved, and
+#   view.wheel(n)      # its wheel turned, until the next refresh
+#   view.captured      # the pointer is locked (mouse_capture)
+
+import bindings from './bindings.cul'
+
+# A Thrustmaster T.A320 Pilot's SDL GUID, for the runs and tests with a
+# joystick: its USB ids 044f:0405 (devices/ta320.toml's usb) as the GUID
+# holds them (bindings.cul's usb_id)
+let TA320 = '03000000' + '4f040000' + '05040000' + '11010000'
+
+# A gamepad: its name, its axes (sticks centred, triggers at rest unless
+# set), the buttons held and those pressed this frame
+class ScriptPad {
+  new(*, @name = 'Script pad') {
+    @axes = {}
+    @held = Set()
+    @pressed = Set()
+  }
+
+  axis(name) {
+    @axes.get(name, name == 'lt' || name == 'rt' ? -1.0 : 0.0)
+  }
+}
+
+# A joystick: its GUID, its name, how many axes and buttons it has, the axes
+# by number, the buttons held, hat 0's bits
+class ScriptJoy {
+  new(
+    @guid,
+    *,
+    @name = 'Script joystick',
+    @axis_count = 8,
+    @button_count = 16,
+  ) {
+    @axes = {}
+    @held = Set()
+    @hat = 0
+  }
+}
+
+class ScriptView {
+  # `holds` are (from_s, to_s, key): the key held from one to the other, its
+  # start a press
+  new(holds = [], *, pad = nil, @joys = []) {
+    @holds = holds.map(|(a, b, k)| (a, b, bindings.key_name(k)))
+    @gamepad = pad
+    @t = 0.0
+    @pressed = Set()
+    @down = Set()  # the keys held at @t
+    @clip = ''
+    @typing = false  # text_input(on)
+    @text = ''
+    @clicked = false
+    @moved = (0.0, 0.0)
+    @turned = 0.0
+    @captured = false
+    @full = false
+  }
+
+  # The window's fullscreen, as Scene's view has it
+  fullscreen(on) {
+    @full = on
+  }
+
+  is_fullscreen() {
+    @full
+  }
+
+  get captured() {
+    @captured
+  }
+
+  click() {
+    @clicked = true
+  }
+
+  move(dx, dy) {
+    @moved = (dx, dy)
+  }
+
+  wheel(n) {
+    @turned = n
+  }
+
+  mouse_pressed(button) {
+    button == 'left' && @clicked
+  }
+
+  mouse_dx() {
+    @moved[0]
+  }
+
+  mouse_dy() {
+    @moved[1]
+  }
+
+  mouse_wheel() {
+    @turned
+  }
+
+  mouse_capture(on) {
+    @captured = on
+  }
+
+  # Once a frame, at `t` seconds
+  refresh(t) {
+    @pressed = Set()
+    @text = ''
+    @clicked = false
+    @moved = (0.0, 0.0)
+    @turned = 0.0
+    for (a, _, k) in @holds {
+      @pressed.add(k) if a > @t && a <= t || a == 0.0 && @t == 0.0 && t == 0.0
+    }
+    @t = t
+    @down = Set()
+    for (a, b, k) in @holds {
+      @down.add(k) if t >= a && t < b
+    }
+  }
+
+  # `key` down and pressed until the next refresh: a tap at a frame the
+  # caller picks rather than the timetable's
+  tap(key) {
+    let k = bindings.key_name(key)
+    @pressed.add(k)
+    @down.add(k)
+  }
+
+  # `s` typed before the next refresh: each character's key tapped (named by
+  # the character), the text kept only while text input is on, as the
+  # platform's text input reads it as the keys go down
+  type(s) {
+    for c in s.iter() {
+      self.tap(c)
+    }
+    @text += s if @typing
+  }
+
+  typed() {
+    @text
+  }
+
+  text_input(on) {
+    @typing = on
+    @text = '' unless on
+  }
+
+  get typing() {
+    @typing
+  }
+
+  key(name) {
+    @down.contains(name)
+  }
+
+  key_pressed(name) {
+    @pressed.contains(name)
+  }
+
+  clipboard() {
+    @clip
+  }
+
+  pad_available(_index = 0) {
+    @gamepad != nil
+  }
+
+  pad_axis(name, _index = 0) {
+    @gamepad.axis(name)
+  }
+
+  pad(name, _index = 0) {
+    @gamepad.held.contains(name)
+  }
+
+  pad_pressed(name, _index = 0) {
+    @gamepad.pressed.contains(name)
+  }
+
+  pad_name(_index = 0) {
+    @gamepad?.name ?? ''
+  }
+
+  joy_count() {
+    @joys.size()
+  }
+
+  # the joystick at `index`, nil past the last
+  joy_at(index) {
+    index < @joys.size() ? @joys[index] : nil
+  }
+
+  joy_guid(index = 0) {
+    self.joy_at(index)?.guid ?? ''
+  }
+
+  joy_name(index = 0) {
+    self.joy_at(index)?.name ?? ''
+  }
+
+  joy_axes(index = 0) {
+    self.joy_at(index)?.axis_count ?? 0
+  }
+
+  joy_buttons(index = 0) {
+    self.joy_at(index)?.button_count ?? 0
+  }
+
+  # hat 0 only
+  joy_hats(index = 0) {
+    self.joy_at(index) == nil ? 0 : 1
+  }
+
+  joy_axis(axis, index = 0) {
+    self.joy_at(index)?.axes.get(axis, 0.0) ?? 0.0
+  }
+
+  joy(button, index = 0) {
+    self.joy_at(index)?.held.contains(button) ?? false
+  }
+
+  joy_hat(_hat, index = 0) {
+    self.joy_at(index)?.hat ?? 0
+  }
+}
+
+export {ScriptView, ScriptPad, ScriptJoy, TA320}

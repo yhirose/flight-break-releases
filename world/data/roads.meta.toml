@@ -1,0 +1,30 @@
+source = "NYC Street Centerline (OTI) and OpenStreetMap (Geofabrik extracts)"
+nyc_url = "https://data.cityofnewyork.us/d/inkn-q76z"
+nyc_version = "rows updated 2026-11-28"
+osm_licence = "ODbL 1.0: © OpenStreetMap contributors"
+lines = 265509
+pieces = 305722
+vertices = 1404152
+nyc_lines = 117209
+nyc_structures_left_out = 96
+osm_lines = 200747
+area = "f42bee69a16d"
+
+[osm]
+
+[osm.connecticut]
+url = "https://download.geofabrik.de/north-america/us/connecticut/connecticut-261201.osm.pbf"
+version = "Wed, 02 Dec 2026 00:42:13 GMT"
+
+[osm.new-jersey]
+url = "https://download.geofabrik.de/north-america/us/new-jersey/new-jersey-261201.osm.pbf"
+version = "Wed, 02 Dec 2026 00:48:26 GMT"
+
+[osm.new-york]
+url = "https://download.geofabrik.de/north-america/us/new-york/new-york-261201.osm.pbf"
+version = "Wed, 02 Dec 2026 00:40:36 GMT"
+
+[sidewalk_lines]
+24 = 94423
+23 = 72651
+22 = 35664

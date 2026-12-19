@@ -1,0 +1,21 @@
+# All that the ground images take of the airports: the rings each draws flat
+# (world/airports.cul: its runways' grids and its pavement), which
+# tools/ground.cul keeps the towns it paints off. Each ring is the flat
+# [x0, y0, x1, y1, ...].
+#
+# tools/keepouts.cul bakes these rings into world/data/keepouts.bin, which
+# the ground reads (tools/lib/keepouts.cul): a change to the runways'
+# markings or to how a bot picks a runway that moves no flat ring bakes them
+# to the same bytes, and the ground not at all.
+
+import airports from '../../world/airports.cul'
+import keepouts from './keepouts.cul'
+
+# Each airport's rings, in the order of the airports' names (world/airports.cul
+# ALL) and of their values: an airport apart, so a point far from one is told
+# so by its box alone.
+fn by_airport() {
+  airports.ALL.map(|a| keepouts.in_order(a.rings))
+}
+
+export {by_airport}

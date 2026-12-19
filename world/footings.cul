@@ -1,0 +1,96 @@
+# How a building stands on the ground (the
+# City's alike): level, at the highest the ground comes under it, so its
+# roof is its own height over the slope and never sinks into it; its walls
+# reach a storey, PLINTH_M, under that, a basement storey that takes the
+# ground falling away under it. Where the ground under it rises more than
+# that, the building stands on a pad, cut and filled (world/benches.cul),
+# its top level at halfway up the slope, so what is cut is about what is
+# filled. A pad's top is its lot as it is graded, a rectangle round the
+# outline along the way its edges run (`box`): four corners, however many
+# the outline has, so a hillside of pads cuts the terrain's cells along few
+# lines. Where pads that meet or the shore leave the ground under a building
+# still falling further than its walls reach (REACH_M), it is set into the
+# slope: its ground is as high as its walls reach down to the lowest, its
+# uphill side under the ground, and its roof still over the highest.
+#
+# The ground under a building is looked at its outline's corners and its
+# middle (the average of its corners): the grid of 100 m cells is bilinear
+# between its nodes, so between the corners of a house it is all but
+# straight. The cut terrain is not: a bench's bank or a pad's next door can
+# rise between two corners, past the ground the corners give: seldom by more
+# than a little, and through a roof at a handful of the area's buildings, by
+# a metre or so (a limit kept, not worth sampling the edges for).
+# tools/benches.cul picks the pads by `pad`; tools/footings.cul sets each
+# building's ground by `ground`, and holds that every roof stands over the
+# highest ground at its corners and middle.
+
+import poly from './polygon.cul'
+
+# A storey (render/facade.cul TILE_M): the plinth, the part of a building's
+# walls under its ground that takes the slope, and how much the ground under
+# it may rise before it stands on a pad.
+let PLINTH_M = 4.0
+# How much further a wall reaches, so a rounding leaves no slit under it:
+# the ground on whole decimetres, and the terrain the pads are picked on
+# (the grids and the benches' cones, tools/benches.cul) a little off the
+# terrain cut in triangles (tools/mesh.cul), which a building stands on.
+let BELOW_M = 2.0
+# how far under its ground a building's walls reach (render/city.cul foot)
+let REACH_M = PLINTH_M + BELOW_M
+
+# The rectangle round the outline `pts` (a flat [x, y, ...]) along the way
+# its edges run (world/polygon.cul edge_sums), its corners counter-clockwise.
+fn box(pts) {
+  let (ec, es) = poly.edge_sums(pts)
+  let a = Math.atan2(es, ec) / 4.0
+  let (c, s) = (Math.cos(a), Math.sin(a))
+  mut (u0, u1, v0, v1) = (Math.inf, -Math.inf, Math.inf, -Math.inf)
+  for k in 0..pts.size() / 2 {
+    let (x, y) = (pts[2 * k], pts[2 * k + 1])
+    let (u, v) = (x * c + y * s, y * c - x * s)
+    u0 = Math.min(u0, u)
+    u1 = Math.max(u1, u)
+    v0 = Math.min(v0, v)
+    v1 = Math.max(v1, v)
+  }
+  [
+    (u0, v0),
+    (u1, v0),
+    (u1, v1),
+    (u0, v1),
+  ].flat_map(|(u, v)| [u * c - v * s, u * s + v * c])
+}
+
+# The lowest and the highest the ground `height(x, y)` comes under the
+# outline `pts` (a flat [x, y, ...], plane metres): (low, high).
+fn span(pts, height) {
+  let n = pts.size() / 2
+  mut (cx, cy) = (0.0, 0.0)
+  for i in 0..n {
+    cx += pts[2 * i]
+    cy += pts[2 * i + 1]
+  }
+  let mid = height(cx / to_float(n), cy / to_float(n))
+  mut (low, high) = (mid, mid)
+  for i in 0..n {
+    let z = height(pts[2 * i], pts[2 * i + 1])
+    low = Math.min(low, z)
+    high = Math.max(high, z)
+  }
+  (low, high)
+}
+
+# The height of the pad a building whose ground spans (low, high) stands
+# on, or nil where its plinth takes the slope.
+fn pad((low, high)) {
+  high - low > PLINTH_M ? (low + high) / 2.0 : nil
+}
+
+# The ground a building stands on, of the span (low, high) of the ground
+# under it: the highest, or as high as its walls reach down to the lowest
+# where that is lower (set into the slope).
+fn ground((low, high)) {
+  Math.min(high, low + REACH_M)
+}
+
+export {PLINTH_M, BELOW_M, REACH_M, box, span, pad, ground}

@@ -1,0 +1,325 @@
+# The lights the scenery gives off at the times that have them,
+# as values: render/art/lights.toml's street lamps along
+# the roads and lit windows of the facades. A light is drawn in its own
+# colour, never in the time's light, and the haze is laid over it as over
+# the rest: what gives off light is drawn with these colours as they are.
+# render/street_lamps.cul puts the street lamps on screen and
+# render/facade.cul lights the windows; nothing here draws.
+#
+#   along_road(road, spacing)    # [x, y, ...] of a road piece's lamps
+#   street_lamps(roads, keep)    # [x, y, class, ...] of a tile's lamps kept
+#   look()                       # lights.toml's values, read when first asked
+#   lit_bays(style, close: c)    # the Set of a style's lit bays (close up: more)
+#   light_of(style, n)           # the light (of look().window_lights) its n-th lit window shows
+#   material(view, bias: b, shine: s)  # what every light is drawn with (bias: lamps'
+#                                      # unless given; shine: the light's share, 1 unless given)
+#   lines(root, mat, width, segs) # a node of lights under `root`
+
+import counter from '../sim/counter.cul'
+import data from '../world/data.cul'
+import depth from './depth.cul'
+import pal from './palette.cul'
+import space from './space.cul'
+
+# The lights' look (render/art/lights.toml), read when first asked for and
+# kept, not on import: the modules the bakes of the assets kept in git reach
+# import this one for what they draw (render/facade.cul's night tiles, the
+# landmarks' lights) and never ask, so no look of a light is an input of one
+# (tools/lib/bakes.cul); the far boxes, not kept in git, take their night
+# colours from it (tools/boxes.cul). Where a light stands, as far as a baked
+# asset is made by it, is render/art/light_places.toml's
+# (render/obstruction.cul).
+#   art            the file's values, by its tables
+#   street         its [street]
+#   windows        its [windows]
+#   window_lights  the lights a lit window shows ([[windows.lights]]):
+#                  {colour, home, office}, its colour and its weights by the
+#                  style's kind
+#   street_colour  each road class's lamps' colour, by class
+#   levels         render/detail.cul's tiers: a cell within `until` keeps
+#                  `keep` of its lamps, and past the last none
+#   lit            each style's lit bays (lit_bays), worked out once: the
+#                  night's tiles and far colours read them often
+#   lit_close      the same close up (lit_bays' `close`)
+# Kept in an Object, not a `mut`, so that a function reading it crosses to
+# an isolate (language.md, "A module's members"): the copy there holds what
+# was read here, or reads it there.
+let SHARED = {}
+
+fn look() {
+  SHARED.get_or_put('look', read_look)
+}
+
+fn read_look() {
+  let art = TOML.parse(Dir.embedded('art').read('lights.toml'))
+  let windows = art.windows
+  let levels = art.street.levels + [{until: Math.inf, keep: 0.0, width: 0.0}]
+  # the noise's cells tile the bays whole, so it repeats with them (lit_bays)
+  let bays = windows.bays
+  for n in [windows.noise.bays, windows.noise.floors] {
+    throw "lamps: a noise cell of {n} does not divide {bays} bays" if bays %
+      n !=
+      0
+  }
+  for k in 1..levels.size() {
+    throw 'lamps: a level keeps more than the one nearer' if levels[k].keep >
+      levels[k - 1].keep
+  }
+  let ob = art.obstruction
+  throw 'obstruction: a flash is on for part of its period' unless ob.on_s >
+    0.0 &&
+    ob.on_s < ob.period_s
+  throw 'obstruction: one group or more' unless ob.groups >= 1
+  {
+    art,
+    street: art.street,
+    windows,
+    window_lights: windows.lights.map(|l| {...l, colour: pal.colour(l.colour)}),
+    street_colour: art.street.colour.map(pal.colour),
+    levels,
+    lit: windows
+      .style
+      .keys()
+      .map(|style| (style, lit_of(windows, style)))
+      .to_object(),
+    lit_close: windows
+      .style
+      .keys()
+      .map(|style| (style, lit_of(windows, style, close: true)))
+      .to_object(),
+  }
+}
+
+# (slope, units) of the lights' depth bias (Scene's mat.depth_bias):
+# render/depth.cul's LAMPS
+let BIAS = depth.LAMPS
+
+# The opacity (Scene's, 0 to 255) of a light drawn `shine` of its light
+fn opacity(shine) {
+  to_long(Math.round(255.0 * shine))
+}
+
+# What every light is drawn with, on `view`: its lines' own colours, the haze
+# laid over them, in front of the ground by `bias` (BIAS unless given),
+# `shine` of the way from what is behind them to their colour (the time's
+# light's, render/facade.cul's Light)
+fn material(view, *, bias = BIAS, shine = 1.0) {
+  view
+    .add_material()
+    .rgb(255, 255, 255)
+    .opacity(opacity(shine))
+    .fog(true)
+    .casts_shadow(false)
+    .depth_bias(bias[0], bias[1])
+}
+
+# A node of lines `width` pixels of the standard's frame across under `root`, drawn
+# with `mat`, of `segs` [(rgb, ((x, y, z), (x, y, z)))] in the world (a
+# light a segment of no length), about their middle (no vertex far from its
+# origin); nil for none.
+fn lines(root, mat, width, segs) {
+  return nil if segs.empty()
+  let n = to_float(segs.size())
+  let cx = segs.map(|(_, (a, _))| a[0]).sum() / n
+  let cy = segs.map(|(_, (a, _))| a[1]).sum() / n
+  let node = root.add_lines(width)
+  let (ox, oy, oz) = space.scene(cx, cy, 0.0)
+  node.material(mat).move(ox, oy, oz)
+  mut last = nil
+  for (rgb, ((ax, ay, az), (bx, by, bz))) in segs {
+    if rgb != last {
+      let (r, g, b) = rgb
+      node.color(r, g, b)
+      last = rgb
+    }
+    let (sx, sy, sz) = space.scene(ax - cx, ay - cy, az)
+    let (tx, ty, tz) = space.scene(bx - cx, by - cy, bz)
+    node.segment(sx, sy, sz, tx, ty, tz)
+  }
+  node.build()
+  node
+}
+
+# Nodes of lines under `root` drawn with `mat` (`lines`), one a width, of
+# `lights` [{segs, rgb, width}], the narrowest first
+fn by_width(root, mat, lights) {
+  let by = lights.group_by(|l| to_float(l.width))
+  by
+    .keys()
+    .sorted()
+    .map(|w| lines(
+      root,
+      mat,
+      w,
+      by[w].flat_map(|l| l.segs.map(|s| (l.rgb, s))),
+    ))
+}
+
+# A stream key of name `s` (sim/counter.cul's): the same name, the same key
+fn key_of(s) {
+  s.bytes().collect().reduce(0, |h, c| h * 31 + c & 0xFFFFFFFF)
+}
+
+# Perlin's gradient noise at (x, y), about -1 to 1, repeating every (px, py)
+# (whole numbers of its cells, a cell a unit), its gradients `seed`'s: smooth,
+# so what is above a level comes in patches rather than dots.
+fn perlin(x, y, px, py, seed) {
+  let (x0, y0) = (Math.floor(x), Math.floor(y))
+  let (fx, fy) = (x - x0, y - y0)
+  let (i0, j0) = (to_long(x0), to_long(y0))
+  let dot = |di, dj| {
+    let i = ((i0 + di) % px + px) % px
+    let j = ((j0 + dj) % py + py) % py
+    let turn = counter.uniform(seed, i * py + j) * 2.0 * Math.pi
+    Math.cos(turn) * (fx - di) + Math.sin(turn) * (fy - dj)
+  }
+  let fade = |t| t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+  let (u, v) = (fade(fx), fade(fy))
+  let lo = dot(0, 0) + (dot(1, 0) - dot(0, 0)) * u
+  let hi = dot(0, 1) + (dot(1, 1) - dot(0, 1)) * u
+  (lo + (hi - lo) * v) * Math.sqrt(2.0)
+}
+
+# The lamps of road piece `road` (world/data.cul's roads: {class, along, pts})
+# every `spacing` metres along its whole road, so the pieces of one road in
+# two tiles agree where they meet: [x, y, x, y, ...], plane metres.
+fn along_road(road, spacing) {
+  let out = []
+  return out if spacing <= 0.0
+  let p = road.pts
+  mut s = road.along
+  mut next = Math.ceil(s / spacing) * spacing
+  for i in 1..p.size() / 2 {
+    let (ax, ay) = (p[2 * i - 2], p[2 * i - 1])
+    let (bx, by) = (p[2 * i], p[2 * i + 1])
+    let d = Math.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay))
+    while next < s + d {
+      let f = (next - s) / d
+      out.push(ax + (bx - ax) * f)
+      out.push(ay + (by - ay) * f)
+      next += spacing
+    }
+    s += d
+  }
+  out
+}
+
+# The lamps of the road pieces `roads` (a tile's, world/data.cul's roads)
+# that a share `keep` keeps (`rank`): [x, y, class, x, y, class, ...].
+fn street_lamps(roads, keep) {
+  let spacing = look().street.spacing
+  let out = []
+  for road in roads {
+    continue if !data.on_ground(road)
+    let pts = along_road(road, spacing[road.class])
+    for i in 0..pts.size() / 2 {
+      let (x, y) = (pts[2 * i], pts[2 * i + 1])
+      continue if rank(x, y) >= keep
+      out.push(x)
+      out.push(y)
+      out.push(road.class)
+    }
+  }
+  out
+}
+
+# A lamp at plane (x, y)'s own number, 0 to 1: a cell keeping a share `keep`
+# of its lamps keeps those under it, so the lamps a share keeps are among
+# those every larger one keeps, wherever the lamp is drawn from.
+fn rank(x, y) {
+  counter.uniform(to_long(Math.floor(x * 10.0)), to_long(Math.floor(y * 10.0)))
+}
+
+# The windows of `style` that are lit, as the Set of bays (i + j * bays, of
+# `windows`' bays bays across and as many floors up) lit: its share of them, those where a
+# noise of the style's own is highest (render/art/lights.toml's [windows]
+# noise), so lit windows come in runs along a floor and in clusters of
+# floors as a building's offices and flats do, not as dots strewn evenly.
+# The noise repeats with the bays, so the walls show no seam where a
+# building's run of them starts again. Empty for a style with no windows.
+# `close`: the windows lit where a wall wears its tile, more of them
+# ([windows.far]'s close_more of the share again, to its close_most), as
+# the dots afar add light; those lit afar among them.
+fn lit_of(windows, style, *, close = false) {
+  let bays = windows.bays
+  let w = windows.style.get(style, nil) ?? ADDED.style[style]
+  let n = windows.noise
+  let seed = key_of(style)
+  let (cx, cy) = (bays / n.bays, bays / n.floors)
+  let value = |k| {
+    let (i, j) = (k % bays, k / bays)
+    let (x, y) = ((i + 0.5) / n.bays, (j + 0.5) / n.floors)
+    perlin(x, y, cx, cy, seed) +
+      n.fine * perlin(2.0 * x, 2.0 * y, 2 * cx, 2 * cy, seed + 1) +
+      n.jitter * (counter.uniform(seed + 2, k) * 2.0 - 1.0)
+  }
+  let values = range(bays * bays).collect().map(value)
+  let order = range(bays * bays).collect().sorted_by(|k| -values[k])
+  let far = windows.far
+  let share = close
+    ? Math.max(w.share, Math.min(w.share * (1.0 + far.close_more), far.close_most))
+    : w.share
+  let lit = to_long(Math.round(share * bays * bays))
+  order.slice(0, lit).to_set()
+}
+
+fn lit_bays(style, *, close = false) {
+  let k = close ? 'lit_close' : 'lit'
+  look()[k].get(style, nil) ?? ADDED[k].get(style, nil) ?? Set.new()
+}
+
+# The light (an index of look().window_lights) the `n`th lit window of
+# `style` shows: one drawn by the weights of the style's kind, the same for
+# the same window. A wall's bay `n` (i + j * bays, lit_bays's) and a far
+# dot's draw from streams of their own (render/window_dots.cul).
+fn light_of(style, n) {
+  let l = look()
+  let kind = windows_spec(style).kind
+  counter.weighted(
+    counter.draw(key_of(style) + 3, n),
+    iota(l.window_lights.size()),
+    |i| l.window_lights[i][kind],
+  )
+}
+
+# the role (the letter of facades.toml's rows) of `style`'s windows, or nil
+fn window_role(style) {
+  let w = windows_spec(style)
+  w == nil ? nil : w.role
+}
+
+# The lit windows of the packages' styles in use (`use_windows`), beside
+# lights.toml's: {style, lit, lit_close} as look()'s, by the style's name
+let ADDED = {style: {}, lit: {}, lit_close: {}}
+
+# Make the lit windows of the packages' styles `windows` (`{role, share,
+# kind}` as lights.toml's [windows.style] by the style's name) those in use,
+# in place of any before (render/facade.cul's use_styles)
+fn use_windows(windows) {
+  for t in ADDED.values() {
+    for s in t.keys() {
+      t.remove(s)
+    }
+  }
+  let l = look()
+  for s, w in windows {
+    ADDED.style[s] = w
+    ADDED.lit[s] = lit_of(l.windows, s)
+    ADDED.lit_close[s] = lit_of(l.windows, s, close: true)
+  }
+}
+
+# The lit windows of `style` ({role, share, kind}), lights.toml's or a
+# package's in use, or nil: none
+fn windows_spec(style) {
+  look().windows.style.get(style, nil) ?? ADDED.style.get(style, nil)
+}
+
+# Whether a wall from z0 to z1 metres has the lit windows' dots afar
+# ([windows.far]'s min_m): a lower one's walls carry their light in their
+# colour (render/facade.cul's Light, face's `dots`)
+fn dots_on(z0, z1) {
+  z1 - z0 >= look().windows.far.min_m
+}
+
+export {use_windows, look, lines, by_width, rank, light_of, BIAS, along_road, street_lamps, lit_bays, window_role, dots_on, opacity, material, key_of, perlin}

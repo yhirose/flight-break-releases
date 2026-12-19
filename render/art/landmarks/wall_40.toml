@@ -1,0 +1,39 @@
+# 40 Wall Street: buff brick over the L of its lot from Wall Street to Pine
+# Street, set back to the shaft, the green copper pyramid from 246 m and its
+# spire to 283 m.
+name = "40 Wall Street"
+at = [40.70703, -74.00980]
+bins = [1001018]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 70]
+look = "masonry"
+tint = 1
+
+# the tower, 10.5 m east and 3 m south of the middle
+[[part]]
+kind = "group"
+at = [10.5, -3]
+
+[[part.part]]
+kind = "setbacks"
+ring = { rect = [43, 60] }
+z = 70
+tiers = [[40, 0], [30, [8, 2, 8, 2]], [106, [3, 1, 3, 1]]]
+look = "masonry"
+tint = 1
+
+[[part.part]]
+kind = "loft"
+ring = { rect = [35, 38] }
+upper = { rect = [6, 6] }
+z = [246, 268]
+look = "verdigris"
+
+[[part.part]]
+kind = "mast"
+radius = [1.6, 0.3]
+z = [268, 283]
+look = "verdigris"

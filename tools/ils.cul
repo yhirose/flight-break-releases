@@ -1,0 +1,112 @@
+# Convert the ILS of the FAA's NASR (ILS_BASE.csv, the localizers, and
+# ILS_GS.csv, their glide slopes; the edition tools/lib/nasr.cul reads) into
+# world/data/ils.toml: one table per runway end of the airports one can land
+# at (those of world/data/runways.toml) that has a localizer in service, in
+# the order of (airport, runway), so the same download always gives the same
+# file. Each holds NASR's values as it gives them (world/ils.cul puts them on
+# the plane): the localizer's identifier, kind (ILS, ILS/DME, LOC/DME,
+# LDA, ...) and frequency, the approach bearing (magnetic, by the
+# facility's own variation), its antenna's place and elevation, and the
+# glide slope's antenna, elevation and angle where the end has one in
+# service. The runway is named as runways.toml names it (TEB's '6', NASR's
+# '06'); an ILS of an end runways.toml does not have stops the tool.
+#
+#   culebra tools/ils.cul [--refresh]
+#
+# The download is cached under $HOME/Projects/.cache/flight-break
+# (--refresh fetches it again). Only GETs are made. Source and licence:
+# world/data/README.md.
+
+import common from './lib/common.cul'
+import nasr from './lib/nasr.cul'
+
+let OUT = "{common.DATA}/ils.toml"
+# NASR's SYSTEM_TYPE_CODE -> the kind as charts name it (ILS DATA LAYOUT.pdf)
+let KINDS = {
+  LS: 'ILS',
+  LD: 'ILS/DME',
+  LC: 'LOC',
+  LE: 'LOC/DME',
+  LG: 'LOC/GS',
+  LA: 'LDA',
+  DD: 'LDA/DME',
+  SF: 'SDF',
+  SD: 'SDF/DME',
+}
+
+# The runway ends one can land at: nasr.end_key -> the ident runways.toml
+# has
+let ENDS = TOML
+  .parse(FS.read("{common.DATA}/runways.toml"))
+  .end
+  .map(|e| (nasr.end_key(e.airport, e.ident), e.ident))
+  .to_object()
+let AIRPORTS = ENDS.keys().map(|k| k.split(' ')[0]).to_set()
+
+# A component NASR lists as in service (OPERATIONAL IFR, OPERATIONAL
+# RESTRICTED; not SHUTDOWN, DECOMMISSIONED)
+fn in_service(r) {
+  r.COMPONENT_STATUS.starts_with('OPERATIONAL')
+}
+
+# A number NASR must give: a blank cell stops the tool, not a 0 further on
+fn num(r, field) {
+  let s = r[field]
+  throw "{r.ARPT_ID} {r.RWY_END_ID} {r.ILS_LOC_ID}: no {field} in NASR {nasr.EDITION}" if s.empty()
+  to_float(s)
+}
+
+# The rows of the CSV `name` of our airports' ends in service, keyed by
+# nasr.end_key; two for one end stop the tool
+fn rows(zip, name) {
+  let out = {}
+  for r in CSV.parse(zip.read(name), header: true) {
+    continue unless AIRPORTS.contains(r.ARPT_ID) && in_service(r)
+    let key = nasr.end_key(r.ARPT_ID, r.RWY_END_ID)
+    throw "{key}: two rows in {name} of NASR {nasr.EDITION}" if out.has(key)
+    throw "{key}: {name} of NASR {nasr.EDITION} has it, runways.toml has no such end" unless ENDS.has(key)
+    out[key] = r
+  }
+  out
+}
+
+let zip = nasr.csv_zip('ILS')
+let locs = rows(zip, 'ILS_BASE.csv')
+let slopes = rows(zip, 'ILS_GS.csv')
+for key in slopes.keys() {
+  throw "{key}: a glide slope in NASR {nasr.EDITION} with no localizer" unless locs.has(key)
+}
+
+let out = []
+for key, r in locs {
+  let kind = KINDS.get(r.SYSTEM_TYPE_CODE, nil)
+  throw "{key}: system type {r.SYSTEM_TYPE_CODE}?" if kind == nil
+  let west = r.MAG_VAR_HEMIS == 'W'
+  throw "{key}: variation {r.MAG_VAR_HEMIS}?" unless west ||
+    r.MAG_VAR_HEMIS == 'E'
+  let ils = {
+    airport: r.ARPT_ID,
+    runway: ENDS[key],
+    id: r.ILS_LOC_ID,
+    kind: kind,
+    freq_mhz: num(r, 'LOC_FREQ'),
+    bearing_mag: num(r, 'APCH_BEAR'),
+    magvar: (west ? -1.0 : 1.0) * num(r, 'MAG_VAR'),
+    lat: num(r, 'LAT_DECIMAL'),
+    lon: num(r, 'LONG_DECIMAL'),
+    elevation_ft: num(r, 'SITE_ELEVATION'),
+  }
+  if slopes.has(key) {
+    let g = slopes[key]
+    ils.gs = {
+      lat: num(g, 'LAT_DECIMAL'),
+      lon: num(g, 'LONG_DECIMAL'),
+      elevation_ft: num(g, 'SITE_ELEVATION'),
+      angle_deg: num(g, 'G_S_ANGLE'),
+    }
+  }
+  out.push(ils)
+}
+let sorted = out.sorted_by(|i| (i.airport, i.runway))
+FS.write(OUT, TOML.stringify({nasr: nasr.EDITION, ils: sorted}))
+println("{sorted.size()} localizers, {slopes.size()} with a glide slope -> {OUT}")

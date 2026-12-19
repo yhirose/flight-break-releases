@@ -1,0 +1,44 @@
+# The buildings as the aircraft meets them (world/solids.cul): every
+# footprint of both buildings' files as its box's pieces, its roof where the
+# city draws it (render/facade.cul's roof_of), on the ground the city stands
+# it on. A landmark stands in place of some footprints in the scenery; the
+# aircraft meets those footprints as the data has them. Written to
+# world/data/solids.bin (layout: world/solids.cul), what it was made of in
+# its notes, which the game checks.
+#
+#   culebra --jit tools/solids.cul
+#
+# Reads the assets through world/data.cul; the same assets give the same
+# bytes.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import solids from '../world/solids.cul'
+import facade from '../render/facade.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+
+let buildings = data.load_buildings()
+let all = []
+mut seen = 0
+for k in area.TILES {
+  for b in buildings.of(k) {
+    continue if b.pts.size() < 6
+    seen += 1
+    all.extend(solids.pieces(b.pts, b.ground + facade.roof_of(b)))
+  }
+}
+
+let bytes = solids.pack(all)
+FS.write("{common.DATA}/{solids.ASSET}", bytes)
+notes.write(
+  'solids',
+  {
+    source: 'made of buildings.bin and buildings_out.bin',
+    buildings: seen,
+    pieces: all.size(),
+    tile_m: facade.TILE_M,
+    made_of: data.buildings_made_of(),
+  },
+)
+println("solids: {all.size()} pieces of {seen} buildings, {bytes.size()} bytes")

@@ -1,0 +1,431 @@
+# The frame: the scenery is drawn some times larger
+# each way (render/profile.cul's supersample for w x h: 4 for the standard's
+# on the Mac and the PC, 3 for the fine's 1920 x 1080, 2 for 2560 x 1440)
+# into a w x h target and averaged down, so an edge or a marking thinner than
+# a pixel comes out grey instead of jumping between two (the strong blinks
+# go). The texture levels are chosen as at w x h. The picture goes into
+# the window as one image, point-sampled so its dots stay square; the HUD and
+# text go on after it, in the overlay's pixels scaled the same way, so they
+# are dots too, never averaged: each u x u of the frame's, the standard's
+# frame's pixel (render/lens.cul's overlay_unit; 1 on the standard's), so
+# they look the same size whichever screen is chosen.
+#
+# The game's frame follows its window (`fit`): each of its pixels is k x k of
+# the window's, k whole, so every dot is as wide as the next, and its size is
+# the window's over k (render/lens.cul's fitted), made again when the window
+# changes (a drag, fullscreen, a screen of another density). The tools'
+# frame stays W x H, laid into the window the largest it goes, k not whole,
+# so their pictures are the same whatever the window.
+#
+#   let t = daytime.of('day')            # the time of day (render/daytime.cul)
+#   let frame = Frame(view, t)         # a kind of sky by weight, seed 0
+#   let frame = Frame(view, t, clouds: 'few', seed: 3)   # render/backdrop.cul
+#   let frame = Frame(view, t, fit: true)                # the game's
+#   let (eye, fwd, _, down) = space.cockpit(state)
+#   frame.fov = lens.fov_at(cam.field_zoom)  # zoomed (input/camera.cul); FOV else
+#   frame.scenery(eye, fwd, (-down[0], -down[1], -down[2]))   # up is down reversed
+#   frame.show()                       # the picture in the window
+#   frame.text('ALT 1500', 8, 8, 10, 244, 242, 236)   # overlay pixels
+#   view.present()
+#
+# The text is the built-in letters' (raylib's), their dots as large as the
+# overlay's. What they lack, the language's pixel font draws
+# (use_fonts: ui/text.cul's fonts('flight')): its em its design's dots
+# tall at the built-in letters' dots, on their baseline, a dot after a run
+# of them as between two of them.
+#
+#   frame.use_fonts(text.fonts('flight'), text.chars())
+#
+# The standard look bakes its light into the surfaces' colours, and
+# render_to draws without Scene's shadow cascades or post pass:
+# the frame has neither.
+#
+# A film look (render/film.cul) grades the picture as
+# show() lays it in, one sprite graded by Scene: its LUT, its vignette
+# and its grain, a frame pixel's grain moving every frame shown.
+# The HUD and text go on after it, in their own colours:
+#
+#   let frame = Frame(view, t, look: 'vintage')
+#   frame.film('sepia')                # another look, from the next show()
+#   let frame = Frame(view, t, look: 'sepia', still: true)   # the grain stays:
+#                                      # a fixed view's shot is the same bytes
+#
+# A graded sprite (view.sprite's lut:, vignette:, grain:, seed:) needs
+# culebra 0d18dd92 or later.
+#
+# The sky, the clouds and the haze are the backdrop's (render/backdrop.cul): the
+# frame makes them with the view and moves them with the camera. A view has one
+# Frame: it sets the view's background and fog, and puts the dome and the
+# clouds in the scene.
+#
+# render_target's `supersample` needs culebra 697354bd or later.
+
+import backdrop from './backdrop.cul'
+import filmm from './film.cul'
+import lens from './lens.cul'
+import lettering from './lettering.cul'
+import pngw from './png.cul'
+import profile from './profile.cul'
+import space from './space.cul'
+
+# the tools' frame's size, the widest vertical field of view in degrees, the
+# focal length in that frame's pixels at it, and the far plane in metres
+let (W, H, FOV, FOCAL, FAR) = (lens.W, lens.H, lens.FOV, lens.FOCAL, lens.FAR)
+# how many times larger each way the tools' frame is drawn: the machine's
+# for W x H (render/profile.cul's supersample)
+let SS = profile.supersample(W, H)
+# nothing 3D is drawn nearer than 2 m (the
+# cockpit's frame and instruments are 2D), and at 4 times 2 m leaves no
+# strong blink from depth
+let NEAR = 2.0
+# The most triangles one pass draws (Scene's view.pass_triangles): the GPUs of
+# the Mac and the handheld sort a pass's triangles into their screen tiles
+# before they draw, in memory the driver grows to the largest pass and keeps.
+# At 650,000 a pass, 22l-4nm holds 56 MB of it for 148, queens-600 73 for 197;
+# a pixel here and there where two far surfaces tie in depth can
+# change at a pass's end. view.pass_triangles needs culebra db9c4f2e or later.
+let PASS_TRIANGLES = 650_000
+# the built-in letters' em in their own dots: raylib's font is 10 tall
+let BUILT_IN_DOTS = 10
+# the look-at point this far ahead: the GPU takes it as 32-bit floats and
+# subtracts the eye, and a point a metre ahead comes back a few milliradians
+# off at tens of kilometres from the origin
+let LOOK_D = 10000.0
+
+class Frame {
+  # `look` the film look (a name of render/film.cul's NAMES), `still` its
+  # grain the same every frame (seed 0), for the tools' fixed views; `ss`
+  # the times larger the scenery is drawn, nil the machine's for the frame's
+  # size as it is (the game's follows its window)
+  new(
+    @view,
+    t,
+    *,
+    ss = nil,
+    clouds = 'auto',
+    seed = 0,
+    fit = false,
+    look = filmm.DEFAULT,
+    still = false,
+  ) {
+    @ss_given = ss
+    @fit = fit
+    # the film look's LUTs, by look, made when a look is first taken; the
+    # frames shown, the grain's seed
+    @luts = {}
+    @still = still
+    @shown = 0
+    self.use_fonts([], '')
+    self.film(look)
+    # the frame's size in its pixels (size_to sets them)
+    @w = 0
+    @h = 0
+    @target = nil
+    # the vertical field of view the scenery is drawn with, degrees: FOV, or
+    # narrower zoomed in (render/lens.cul's fov_at)
+    @fov = FOV
+    self.size_to(W, H)
+    # the overlay's pixel in the frame's (scenery() sets the game's, which
+    # follows its window)
+    @u = lens.overlay_unit(W, H)
+    view.clip_planes(NEAR, FAR)
+    view.pass_triangles(PASS_TRIANGLES)
+    # the sky, the clouds and the haze behind the scenery
+    @backdrop = backdrop.Backdrop(view, t, clouds:, seed:)
+    # where the picture lies in the window, and the window points a frame
+    # pixel and an overlay pixel take (show() sets them)
+    @x = 0.0
+    @y = 0.0
+    @s = 1.0
+    @o = 1.0
+  }
+
+  # Grade the picture in film look `name` (render/film.cul's) from the next
+  # show(): its LUT made the first time the look is taken, a texture without
+  # mipmaps whose bilinear filter mixes the two nearest cells of a slice
+  # (Scene mixes the two slices), as the look was made to be sampled
+  film(name) {
+    @look = filmm.of(name)
+    if @look.colour != nil && !@luts.has(name) {
+      let img = Scene.Image.from_png(pngw.image(filmm.lut(name)))
+      @luts[name] = @view.texture(img, false, false)
+    }
+    @lut = @luts.get(name, nil)
+  }
+
+  # The target `w` x `h` pixels, made again only when that is another size,
+  # drawn at the times given or the machine's for its size. The lights (the
+  # scenery's lines, every one a light) are as many pixels of the standard's
+  # frame across as they say, whatever the frame's rows: a light's share of
+  # the picture is the light it gives, so a finer frame drawing them a pixel
+  # of its own would dim a night's city to a quarter at twice the rows.
+  size_to(w, h) {
+    return if w == @w && h == @h
+    @w = w
+    @h = h
+    @ss = @ss_given ?? profile.supersample(w, h)
+    @target = @view
+      .render_target(
+        w,
+        h,
+        supersample: @ss,
+        line_scale: to_float(h) / lens.OPEN_H,
+      )
+      .filter('point')
+  }
+
+  # The picture's focal length, in the frame's pixels: its size's and its
+  # field's as they are drawn
+  get focal() {
+    lens.focal(@h, @fov)
+  }
+
+  # The overlay's size and the picture's focal length in the overlay's
+  # pixels (the HUD's lines on the outside view go by it)
+  get overlay_w() {
+    @w / to_float(@u)
+  }
+
+  get overlay_h() {
+    @h / to_float(@u)
+  }
+
+  get overlay_focal() {
+    self.focal / @u
+  }
+
+  # Draw the scenery into the frame from `eye`, looking along `fwd` with
+  # `up` up: world (x, y, z), the directions unit length.
+  scenery((ex, ey, ez), (fx, fy, fz), (ux, uy, uz)) {
+    let (sx, sy, sz) = space.scene(ex, ey, ez)
+    let (dx, dy, dz) = space.scene(fx, fy, fz)
+    let (vx, vy, vz) = space.scene(ux, uy, uz)
+    if @fit {
+      # the screen's density too: a window moved to another screen keeps its
+      # points but may change what its rows are on the screen
+      let (ww, wh) = (@view.width(), @view.height())
+      let (w, h, _) = lens.fitted(ww, wh, density: @view.display_density())
+      @u = lens.overlay_unit(w, h, ww, wh)
+      self.size_to(w, h)
+    }
+    @backdrop.follow(sx, sy, sz)
+    @view.render_to(
+      @target,
+      sx,
+      sy,
+      sz,
+      sx + dx * LOOK_D,
+      sy + dy * LOOK_D,
+      sz + dz * LOOK_D,
+      vx,
+      vy,
+      vz,
+      @fov,
+    )
+  }
+
+  # Open the window's 2D frame and lay the picture in it, centred on black:
+  # fit, k whole (fitted's, the largest that goes whole while the window
+  # changes between scenery() and here); else the largest it goes, k not
+  # whole. Graded in the film look, its grain by the frames shown (still: 0)
+  show() {
+    @shown += 1
+    let (ww, wh) = (@view.width(), @view.height())
+    let k = Math.min(ww / @w, wh / @h)
+    @s = @fit ? Math.max(1.0, Math.floor(k)) : k
+    @x = to_float(Math.floor((ww - @w * @s) / 2.0))
+    @y = to_float(Math.floor((wh - @h * @s) / 2.0))
+    @o = @s * @u
+    @view.begin_2d()
+    # opaque, whatever the last frame's overlay left the opacity at
+    @view.alpha(255)
+    @view.rect(0.0, 0.0, ww, wh, 0, 0, 0)
+    @view.sprite(
+      @target,
+      @x,
+      @y,
+      @w * @s,
+      @h * @s,
+      lut: @lut,
+      lut_amount: @look.amount,
+      vignette: @look.vignette,
+      grain: @look.grain,
+      seed: @still ? 0 : @shown,
+    )
+  }
+
+  # --- the overlay, in its pixels (0..overlay_w, 0..overlay_h) --------------
+
+  rect(x, y, w, h, r, g, b) {
+    @view.rect(@x + x * @o, @y + y * @o, w * @o, h * @o, r, g, b)
+  }
+
+  line(x0, y0, x1, y1, thick, r, g, b) {
+    @view.line(
+      @x + x0 * @o,
+      @y + y0 * @o,
+      @x + x1 * @o,
+      @y + y1 * @o,
+      thick * @o,
+      r,
+      g,
+      b,
+    )
+  }
+
+  # The fonts drawing what the built-in letters lack: `fonts` [{font,
+  # dots}] (render/art/fonts/'s, ui/text.cul's fonts('flight')), `chars`
+  # every character the text may hold (empty: printable ASCII)
+  use_fonts(fonts, chars) {
+    @fonts = lettering.Fonts(@view, [nil] + fonts.map(|f| f.font), chars)
+    @dots = [BUILT_IN_DOTS] + fonts.map(|f| f.dots)
+    @made = {}
+  }
+
+  # Run font `i` (0 the built-in letters) beside the built-in letters at
+  # `px`: (font, its size, how far below the top it is drawn, the gap after
+  # the run): the built-in letters with the dot they leave between two of
+  # theirs (their width leaves out the last), another its em its dots at
+  # theirs, on their baseline
+  sized(i, px) {
+    let key = "{i}@{px}"
+    if !@made.has(key) {
+      # the built-in letters' pixels a dot
+      let dot = @view.text_em(px) / BUILT_IN_DOTS
+      @made[key] = if i == 0 {
+        (nil, px, 0.0, Math.floor(dot))
+      } else {
+        let (
+          f,
+          n,
+          drop,
+        ) = @fonts.fit(i, @dots[i] * dot, @view.text_baseline(px))
+        (f, n, drop, 0.0)
+      }
+    }
+    @made[key]
+  }
+
+  # `size` in overlay pixels: the built-in font's dots grow with the window
+  text(s, x, y, size, r, g, b) {
+    let px = Math.round(size * @o)
+    let (ox, oy) = (@x + x * @o, @y + y * @o)
+    if self.built_in(s) {
+      @view.text(s, ox, oy, px, r, g, b)
+    } else {
+      @fonts.draw(s, ox, oy, r, g, b, |i| self.sized(i, px))
+    }
+  }
+
+  # the overlay pixels `text` covers across
+  text_width(s, size) {
+    let px = Math.round(size * @o)
+    let w = self.built_in(s)
+      ? @view.text_width(s, px)
+      : @fonts.width(s, |i| self.sized(i, px))
+    w / @o
+  }
+
+  # whether `s` is the built-in letters' alone: the HUD's text, every frame
+  built_in(s) {
+    let runs = @fonts.runs(s)
+    runs.size() == 1 && runs[0][1] == 0
+  }
+
+  # the opacity (0-255) of the overlay's draws that follow
+  alpha(a) {
+    @view.alpha(a)
+  }
+
+  rect_line(x, y, w, h, thick, r, g, b) {
+    @view.rect_line(
+      @x + x * @o,
+      @y + y * @o,
+      w * @o,
+      h * @o,
+      thick * @o,
+      r,
+      g,
+      b,
+    )
+  }
+
+  circle(x, y, radius, r, g, b) {
+    @view.circle(@x + x * @o, @y + y * @o, radius * @o, r, g, b)
+  }
+
+  circle_line(x, y, radius, r, g, b) {
+    @view.circle_line(@x + x * @o, @y + y * @o, radius * @o, r, g, b)
+  }
+
+  triangle(x0, y0, x1, y1, x2, y2, r, g, b) {
+    @view.triangle(
+      @x + x0 * @o,
+      @y + y0 * @o,
+      @x + x1 * @o,
+      @y + y1 * @o,
+      @x + x2 * @o,
+      @y + y2 * @o,
+      r,
+      g,
+      b,
+    )
+  }
+
+  # A convex polygon through [x0, y0, x1, y1, ...], filled, or its outline
+  # `thick` wide
+  polygon(pts, r, g, b, *, thick = nil) {
+    @view.path_begin()
+    for i in range(pts.size(), step: 2) {
+      @view.path_to(@x + pts[i] * @o, @y + pts[i + 1] * @o)
+    }
+    @view.path_close()
+    if thick == nil {
+      @view.path_fill(r, g, b)
+    } else {
+      @view.path_stroke(thick * @o, r, g, b)
+    }
+  }
+
+  # The `sw` x `sh` pixels of texture `tex` from (sx, sy) into a `w` x `h`
+  # box turned `rot` degrees clockwise about its point (ox, oy), which lands
+  # at (x, y) (as raylib's DrawTexturePro places it: with (ox, oy) its
+  # middle, (x, y) is the box's middle, turned or not)
+  sprite_rec(tex, sx, sy, sw, sh, x, y, w, h, rot, ox, oy) {
+    @view.sprite_rec(
+      tex,
+      sx,
+      sy,
+      sw,
+      sh,
+      @x + x * @o,
+      @y + y * @o,
+      w * @o,
+      h * @o,
+      rot,
+      ox * @o,
+      oy * @o,
+    )
+  }
+
+  # The draws between clip and clip_end inside the `w` x `h` box at (x, y)
+  clip(x, y, w, h) {
+    @view.clip(@x + x * @o, @y + y * @o, w * @o, h * @o)
+  }
+
+  clip_end() {
+    @view.clip_end()
+  }
+
+  # Take what the frame put in the scene (the sky, the clouds) off the view.
+  unload() {
+    @backdrop.unload()
+  }
+
+  # where the picture lies in the window: (x, y, window points a frame pixel)
+  placement() {
+    (@x, @y, @s)
+  }
+}
+
+export {Frame, W, H, SS, NEAR, FAR, FOV, FOCAL}

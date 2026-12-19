@@ -1,0 +1,56 @@
+# What the loading card says: the flight about to
+# be flown, told while its scenery is made. Makes values only: the title
+# screen draws it (ui/title_screen.cul's loading), so the tests read it.
+#
+#   let c = card(text, f)   # f the flight chosen (ui/settings.cul's flight_of)
+#   c.head                  # "JFK 22L", or the place started over
+#   c.start                 # "On final", "In the air, 1500 ft, heading 020"
+#   c.flight                # "Trainer, Night, wind 240/12G22"
+#   c.wait                  # "Loading..."
+
+import geo from '../world/geo.cul'
+import units from '../sim/units.cul'
+
+# The place flight `f` starts over: its name where it is one of
+# world/data/places.toml (f.place), else its latitude and longitude (a point
+# picked on the map, or given with --at)
+fn place_of(text, f) {
+  return text.get("settings.place.{f.place}") if f.place != nil
+  let (lat, lon) = geo.to_latlon(f.setup.air.x, f.setup.air.y)
+  text.get(
+    'loading.latlon',
+    lat: "{Math.abs(lat):.3f} {lat < 0.0 ? 'S' : 'N'}",
+    lon: "{Math.abs(lon):.3f} {lon < 0.0 ? 'W' : 'E'}",
+  )
+}
+
+# The card of flight `f` ({setup, time, place, ...}) in `text`'s language
+fn card(text, f) {
+  let s = f.setup
+  let wind = text.wind(s.wind)
+  let flight = text.get(
+    'loading.flight',
+    aircraft: text.get("aircraft.{s.aircraft}"),
+    time: text.get("settings.time.{f.time}"),
+    wind:,
+  )
+  let wait = text.get('loading.wait')
+  if s.start == 'air' {
+    let a = s.air
+    return {
+      head: place_of(text, f),
+      start: text.get(
+        'loading.air',
+        start: text.get('settings.start.air'),
+        alt: "{a.alt / units.FT:.0f}",
+        # as the settings show it (ui/flow.cul's value)
+        heading: geo.direction_text(a.heading),
+      ),
+      flight,
+      wait,
+    }
+  }
+  {head: s.dep, start: text.get("settings.start.{s.start}"), flight, wait}
+}
+
+export {card}

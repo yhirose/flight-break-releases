@@ -1,0 +1,16 @@
+source = "the game's landmarks and airports, USGS GNIS domestic names, US Census Bureau TIGER/Line area and point landmarks and address ranges"
+tiger_url = "https://www2.census.gov/geo/tiger/TIGER2025/"
+tiger_year = 2025
+tiger_counties = ["36005", "36047", "36061", "36081", "36085", "09190", "34003", "34013", "34017", "34023", "34025", "34027", "34031", "34037", "34039", "36027", "36059", "36071", "36079", "36087", "36105", "36111", "36119"]
+gnis_url = "https://prd-tnm.s3.amazonaws.com/StagedProducts/GeographicNames/DomesticNames"
+gnis_states = ["CT", "NJ", "NY"]
+names = 6800
+counties = 23
+streets = 40771
+blocks = 81799
+edges = 307960
+points = 757298
+area = "f42bee69a16d"
+
+[languages]
+ja = 6790

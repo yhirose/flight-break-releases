@@ -1,0 +1,6 @@
+source = "made of buildings.bin and buildings_out.bin"
+buildings = 2763871
+pieces = 4402617
+tile_m = 4.0
+made_of = "buildings:area=f42bee69a16d;degenerate_outlines=0;footprints=1071878;footprints_version=rows updated 2026-11-08;mappluto_url=https://www.arcgis.com/home/item.html?id=1564ace0b4f44318ac39920737f9bd07;mappluto_version=26v3;outside_area=11055;source=NYC Building Footprints (OTI) joined to MapPLUTO (DCP);url=https://data.cityofnewyork.us/d/5zhs-2jue;vertices=6346619;without_lot=23608;without_roof_height=705|buildings_out:area=f42bee69a16d;buildings=1691993;canopies=1655;degenerate_outlines=7;estimated=266654;floors_only=2750;inside_city=185;licence=ODbL 1.0: © OpenStreetMap contributors, Overture Maps Foundation;number_clashes=1072;outside_area=534653;release=2026-11-18.0;source=Overture Maps Foundation, buildings theme (OpenStreetMap, Microsoft, Esri);unclassed_houses=1208695;unclassed_on_grounds=420;url=https://docs.overturemaps.org/guides/buildings/;vertices=10040920"
+area = "f42bee69a16d"

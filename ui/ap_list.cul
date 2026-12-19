@@ -1,0 +1,149 @@
+# The gamepad's autopilot list: the modes and the values the pad has no
+# button of its own for. Select opens it on the mode last pressed (the one
+# [ and ] move; HDG when none is) and each press after goes on to the next
+# (pilots/autopilot.cul's listed: HDG, ALT, VS, FLC, SPD on an aircraft
+# with an autothrottle, NAV, APR, then the first again). An item's value
+# starts from its own, or from what its key would take now
+# (Autopilot.value_of); X and Y step it down and up as [ and ] do (held:
+# on and on, past FAST_S ten steps at a time), A engages its mode at that
+# value and closes it, B closes it as it was, and so does CLOSE_S untouched.
+# While it is open its buttons are its own (bindings.AP_LIST): the flight's
+# actions on them (the pad's A, B, X and Y: the autopilot on and off, NAV,
+# the gear, APR) do nothing. It does not open while the bot flies, and the
+# bot taking over closes it. Makes values only: render/panel.cul draws
+# `shown` where the controls feel's strip goes, the tests work it headless.
+#
+#   let l = ApList(input, text)
+#   l.frame(dt, session)  # once a flying frame, after the poll, before the
+#                         # flight reads the input
+#   l.open                # it shows
+#   l.mode, l.value       # its item, and that item's value
+#   l.claim()             # once a frame right after the poll: its buttons
+#                         # taken from the flight's actions while it shows
+#   l.close()             # the flight stopped or started again
+#   l.shown               # nil, or the lines it shows: its item and value,
+#                         # and its buttons
+
+import bindings from '../input/bindings.cul'
+import hud from '../render/hud.cul'
+import menum from './menu.cul'
+import tunem from './tune.cul'
+
+# Untouched this long (the player's seconds), it closes
+let CLOSE_S = 5.0
+# X or Y held this long (the player's seconds), each repeat is ten steps
+# (as Shift with [ and ])
+let FAST_S = 2.0
+let FAST_STEPS = 10
+
+class ApList {
+  # `input` the devices' actions (input/controls.cul), `text` the player's
+  # language (ui/text.cul)
+  new(@input, @text) {
+    @open = false
+    @mode = nil   # the item shown: a mode of Autopilot.listed
+    @value = nil  # its value, as Autopilot.value_of gives it
+    @idle = 0.0   # the player's seconds since it was last touched
+    @repeat = tunem.Repeat()
+    # the flight's actions on its buttons (Input.beside), found as it opens
+    @beside = Set()
+  }
+
+  get open() {
+    @open
+  }
+
+  # the item shown, and its value (Autopilot.value_of's units)
+  get mode() {
+    @mode
+  }
+
+  get value() {
+    @value
+  }
+
+  close() {
+    @open = false
+  }
+
+  # One flying frame `dt` of the player's seconds after the last, the input
+  # polled, of the Session `ss` (pilots/session.cul)
+  frame(dt, ss) {
+    let k = @input
+    if ss.bot != nil {
+      self.close()
+      return
+    }
+    let ap = ss.hands.ap
+    if !@open {
+      return unless k.take('ap_list')
+      @open = true
+      @beside = k.beside(bindings.AP_LIST)
+      self.claim()
+      let modes = ap.listed
+      self.show(ap, ss, modes.contains(ap.selected) ? ap.selected : modes[0])
+    } else if k.take('ap_list') {
+      self.show(ap, ss, menum.cycle(ap.listed, @mode, 1))
+    }
+    if k.take('ap_list_back') {
+      return self.close()
+    }
+    if k.take('ap_list_ok') {
+      ap.enter(@mode, @value, ss.o, ss.c)
+      return self.close()
+    }
+    let by = self.presses('ap_list_plus', dt) -
+      self.presses('ap_list_minus', dt)
+    @value = ap.stepped(@mode, @value, by) if by != 0 && @value != nil
+    @idle = ['ap_list_plus', 'ap_list_minus'].any(|a| k.held(a))
+      ? 0.0
+      : @idle + dt
+    self.close() if @idle >= CLOSE_S
+  }
+
+  # While it shows, the flight's actions on its buttons dropped this frame:
+  # once a frame right after the poll (ui/play.cul), before anything takes
+  # one, and as it opens
+  claim() {
+    return unless @open
+    for a in @beside {
+      @input.drop(a)
+    }
+  }
+
+  # `mode` shown, its value as it starts
+  show(ap, ss, mode) {
+    @mode = mode
+    @value = ap.value_of(mode, ss.o)
+    @idle = 0.0
+  }
+
+  # The steps of `action` this frame: a press one, held on and on
+  # (tune.cul's Repeat), FAST_STEPS each once held FAST_S
+  presses(action, dt) {
+    let k = @input
+    let n = @repeat.presses(action, k.take(action), k.held(action), dt)
+    @repeat.held_s(action) >= FAST_S ? n * FAST_STEPS : n
+  }
+
+  # Its lines: AP, the item and its value as the top strip writes them
+  # (render/hud.cul's ap_value), then its buttons
+  get shown() {
+    return nil unless @open
+    let value = hud.ap_value(@mode, @value)
+    # the pad's names, whatever was touched last: the list is the pad's
+    let names = |actions| menum.named(@input, @text, actions, 'gamepad')
+    [
+      value == nil ? "AP  {@mode}" : "AP  {@mode} {value}",
+      @text.get(
+        "ap_list.{value == nil ? 'hint_mode' : 'hint'}",
+        next: names(['ap_list']),
+        step: names(['ap_list_minus', 'ap_list_plus']),
+        ok: names(['ap_list_ok']),
+        back: names(['ap_list_back']),
+      ),
+    ]
+  }
+}
+
+export {ApList, CLOSE_S, FAST_S, FAST_STEPS}

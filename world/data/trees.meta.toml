@@ -1,0 +1,8 @@
+source = "2015 Street Tree Census - Tree Data (NYC Department of Parks and Recreation)"
+url = "https://data.cityofnewyork.us/d/uvpi-gqnh"
+version = "rows updated 2017-10-04"
+trees = 652173
+records = 809904
+outside = 11085
+reach = 122.0
+area = "f42bee69a16d"

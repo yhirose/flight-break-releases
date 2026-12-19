@@ -1,0 +1,210 @@
+# The facade styles of the player's packages: each package's facades.toml,
+# its [style.<name>] tables in the form of render/art/facades.toml's (their
+# colours palette indexes: a package adds no colour), and of a style whose
+# windows light at night, `windows = {role, share, kind}` in the form of
+# render/art/lights.toml's [windows.style]. A style is called
+# <package id>/<name> outside its package; in a package's files a name alone
+# is that package's style, or else the built-in one.
+#
+#   let styles = {}
+#   let warnings = []
+#   package_styles.read(l, styles, warnings)   # each layer, the highest first
+#   let looks = package_styles.Looks(l.id, styles)
+#   landmarks.entry(key, text, id: l.id, looks:)
+#
+# A style that does not read (a key it does not know, a letter with no
+# colour, an index past the palette's) is passed over, told by its package,
+# file and name, and so is every landmark that wears it: its look is then a
+# name of no style.
+#
+# Reads files and draws nothing: the tests read it.
+
+import packages from '../world/packages.cul'
+import facade from './facade.cul'
+import lamps from './lamps.cul'
+import pal from './palette.cul'
+
+# what a style may hold, `tints` needed and `rows` and `roles` too
+let KEYS = [
+  'rows',
+  'roles',
+  'afar',
+  'tints',
+  'sky_keep',
+  'roof',
+  'stones',
+  'windows',
+]
+# whose lights a style's lit windows show (lights.toml's [[windows.lights]]
+# weights)
+let KINDS = lamps.look().window_lights[0].keys().filter(|k| k != 'colour')
+# the letters of a style's name
+let NAME = Regex.compile('^[a-z0-9][a-z0-9_-]*$')
+
+# the rows of a style's tile, and as many letters a row
+let PX = facade.rows_of(facade.STYLES[0]).size()
+
+# The palette index `v` at `where`, or a throw
+fn index(v, where) {
+  throw "{where}: a palette index (0 to {pal.COUNT - 1}), not {v}" unless v is Long &&
+    v >= 0 &&
+    v < pal.COUNT
+  v
+}
+
+# A share from 0 to 1 at `where`, or a throw
+fn share(v, where) {
+  throw "{where}: a share from 0 to 1, not {v}" unless (v is Float ||
+    v is Long) &&
+    v >= 0 &&
+    v <= 1
+  v * 1.0
+}
+
+# Each letter of the String `v` at `where`, which `roles` must all colour
+fn letters(v, roles, where) {
+  throw "{where}: letters, not {v}" unless v is String
+  for i in 0..v.size() {
+    let c = v.slice(i, i + 1)
+    throw "{where}: {c} has no colour in roles" unless roles.has(c)
+  }
+  v
+}
+
+# The style `st` called `name` in `where`, checked whole but for its `rows`
+# when they name another style (`rows_of` follows them): a throw that says
+# what of it does not read.
+fn checked(st, where) {
+  throw "{where}: a table, not {st}" unless st is Object
+  for k in st.keys() {
+    throw "{where}: no key {k} ({KEYS.join(', ')})" unless KEYS.contains(k)
+  }
+  for k in ['rows', 'roles', 'tints'] {
+    throw "{where}: {k} is missing" unless st.has(k)
+  }
+  let roles = st.roles
+  throw "{where}.roles: a table of letters, not {roles}" unless roles is Object
+  for c, i in roles {
+    throw "{where}.roles: {c} is not one letter" unless c.size() == 1
+    index(i, "{where}.roles.{c}")
+  }
+  if st.rows is Array {
+    let px = PX
+    throw "{where}.rows: {px} rows, not {st.rows.size()}" unless st.rows.size() ==
+      px
+    for row in st.rows {
+      letters(row, roles, "{where}.rows")
+      throw "{where}.rows: {px} letters a row, not {row}" unless row.size() ==
+        px
+    }
+  } else {
+    throw "{where}.rows: rows, or the name of a style, not {st.rows}" unless st.rows is String
+  }
+  if st.has('afar') {
+    let a = st.afar
+    throw "{where}.afar: two rows of two letters, not {a}" unless a is Array &&
+      a.size() == 2 &&
+      a.all(|r| r is String && r.size() == 2)
+    a.for_each(|r| letters(r, roles, "{where}.afar"))
+  }
+  let tints = st.tints
+  throw "{where}.tints: a list of [r, g, b], not {tints}" unless tints is Array &&
+    !tints.empty() &&
+    tints.all(|t| t is Array &&
+      t.size() == 3 &&
+      t.all(|c| c is Long && c >= 0 && c <= 255))
+  share(st.sky_keep, "{where}.sky_keep") if st.has('sky_keep')
+  index(st.roof, "{where}.roof") if st.has('roof')
+  if st.has('stones') {
+    letters(st.stones, roles, "{where}.stones")
+    throw "{where}.stones: one letter or more" if st.stones.empty()
+  }
+  if st.has('windows') {
+    let w = st.windows
+    let kinds = KINDS
+    throw "{where}.windows: a table of role, share and kind, not {w}" unless w is Object &&
+      w.keys().all(|k| ['role', 'share', 'kind'].contains(k)) &&
+      w.keys().size() == 3
+    throw "{where}.windows.role: one letter, not {w.role}" unless w.role is String &&
+      w.role.size() == 1
+    letters(w.role, roles, "{where}.windows.role")
+    share(w.share, "{where}.windows.share")
+    throw "{where}.windows.kind: one of {kinds.join(', ')}, not {w.kind}" unless kinds.contains(w.kind)
+  }
+}
+
+# Read the styles of layer `l` (a package of world/packages.cul) into
+# `styles` (by their full names), what does not read told in `warnings`
+fn read(l, styles, warnings) {
+  let t = packages.toml(l, 'facades.toml', warnings)
+  return if t == nil
+  let file = "{l.where}/facades.toml"
+  for k in t.keys() {
+    warnings.push("{file}: [{k}] is no [style.<name>], passed over") unless k ==
+      'style'
+  }
+  let own = t.get('style', {})
+  if own !is Object {
+    warnings.push("{file}: style is no table of [style.<name>], passed over")
+    return
+  }
+  let good = {}
+  for name, st in own {
+    let where = "{file} [style.{name}]"
+    try {
+      throw "{where}: a name of a to z, 0 to 9, _ and -" unless NAME.match(name) !=
+        nil
+      checked(st, where)
+      good[name] = st
+    } catch e {
+      warnings.push("{e.message ?? e}, passed over")
+    }
+  }
+  # rows that name a style (one of the package's that reads, or a built-in
+  # one): its rows, in this one's colours
+  for name, st in good {
+    let where = "{file} [style.{name}]"
+    let rows = cond {
+      st.rows is Array => st.rows,
+      good.has(st.rows) && good[st.rows].rows is Array => good[st.rows].rows,
+      !st.rows.contains('/') &&
+        facade.STYLES.contains(st.rows) => facade.rows_of(st.rows),
+      _ => nil,
+    }
+    if rows == nil {
+      warnings.push("{where}.rows: no style {st.rows} whose rows it shares, passed over")
+      continue
+    }
+    try {
+      rows.for_each(|r| letters(r, st.roles, "{where}.rows"))
+      styles["{l.id}/{name}"] = {...st, rows}
+    } catch e {
+      warnings.push("{e.message ?? e}, passed over")
+    }
+  }
+}
+
+# The facade styles the looks of the files of package `id` name, of
+# `styles` (every package's read, by their full names) and the built-in
+# ones (render/landmarks.cul's BuiltInLooks): `style(v)` the style a look's
+# name is, the package's own by its name alone, else a built-in one, another
+# package's by its full name (nil: none); `tints(s)` how many tints style
+# `s` has.
+class Looks {
+  new(@id, @styles) {}
+
+  style(v) {
+    cond {
+      @styles.has("{@id}/{v}") => "{@id}/{v}",
+      v.contains('/') => @styles.has(v) ? v : nil,
+      facade.STYLES.contains(v) => v,
+      _ => nil,
+    }
+  }
+
+  tints(s) {
+    (@styles.get(s, nil) ?? facade.style_def(s)).tints.size()
+  }
+}
+
+export {read, Looks}

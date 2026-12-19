@@ -1,0 +1,61 @@
+# What the keys of made things are hashed from (the bakes' ledgers',
+# tools/lib/bakes.cul; the buildings' meshes', dev/lib/city_key.cul): the
+# modules a program imports, as culebra parses them, and the files of the
+# assets. Paths are relative to the checkout's root.
+
+import common from './common.cul'
+import shake from '../../tests/lib/reach.cul'
+import im from '../../tests/lib/imports.cul'
+
+let ROOT = common.ROOT
+
+# `roots` and the modules they import, sorted (tests/lib/imports.cul).
+fn closure(roots) {
+  im.closure(roots, |m| FS.read("{ROOT}/{m}"))
+}
+
+# Each module's parse by its path (tests/lib/reach.cul's parses).
+fn parses(programs) {
+  shake.parses(programs, ROOT)
+}
+
+fn sha(s) {
+  Hash.sha256(s)
+}
+
+# The hash of `names`, each by its name and the hash of `body(name)`.
+fn digest(names, body) {
+  sha(names.map(|n| "{n}\n{sha(body(n))}").join("\n"))
+}
+
+# The hash of modules `mods` by their parses `ast` (parses()).
+fn code(mods, ast) {
+  digest(mods, fn (m) {
+    throw "culebra --ast printed no parse of {m}" unless ast.has(m)
+    ast[m]
+  })
+}
+
+# A key of `parts` ({name: hash}), 24 hex digits.
+fn key(parts) {
+  sha(parts.keys().map(|k| "{k} {parts[k]}").join("\n")).slice(0, 24)
+}
+
+# Whether a file of the assets is an input at all: not a README, not a hidden
+# file (a .DS_Store).
+fn counted(f) {
+  !f.ends_with('.md') && !FS.basename(f).starts_with('.')
+}
+
+# The files under `dir` (absolute) that count, relative to it, but those
+# `left(f)` leaves out, sorted.
+fn files(dir, left = |_| false) {
+  FS
+    .walk(dir)
+    .filter(|f| FS.is_file(f))
+    .map(|f| f.strip_prefix("{dir}/"))
+    .filter(|f| counted(f) && !left(f))
+    .sorted()
+}
+
+export {ROOT, closure, parses, sha, digest, code, key, counted, files}

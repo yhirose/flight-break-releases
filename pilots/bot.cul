@@ -1,0 +1,933 @@
+# Pilots: anything that writes Controls from Obs.
+#
+#   pilot.fly(o, c)    called once per step, before the model steps
+#
+# Keyboard, gamepad, autopilot, script, replay and learned bots all fit this
+# one shape. A pilot sees Obs only, never the model's State.
+
+import fdm from '../sim/fdm.cul'
+import geo from '../world/geo.cul'
+import units from '../sim/units.cul'
+import att from './attitude.cul'
+import landing_target from '../sim/landing_target.cul'
+import guide from '../sim/guide.cul'
+import join from './join.cul'
+
+let KT = units.KT
+let FT = units.FT
+let D2R = units.D2R
+
+# The landing at full flap, at the approach speed of the aircraft's table.
+# The flare begins when the wheels are the style's `flare_s` from the
+# hold-off at the sink rate they come down at (time to go, as autolands
+# start theirs), so its course takes the same time in any wind: some 15 ft
+# up on a 3 deg path at the approach speed in calm air, where the round out
+# begins 10 to 20 ft up (Airplane Flying Handbook; sim/landing_target.cul)
+let HOLD_OFF_M = landing_target.HOLD_OFF_M  # the wheels' "few inches"
+
+# How the landing is flown. The defaults are a skilled pilot's; the
+# debrief's tests fly each of the others badly on purpose (tests/flights/
+# test_debrief.cul), to see that the debrief names what was wrong.
+#   extra_kt     speed over the approach speed, all the way down
+#   flare_s      the flare's time constant: shorter starts it later and
+#                holds it harder, longer starts it earlier (a skilled
+#                pilot's is the landing target's, by the approach speed)
+#   offset_m     metres right of the centreline it aims along
+#   wing_low     false: no wing held low into a crosswind in the flare, so
+#                it drifts
+#   path_deg     the angle of the path it flies the final down to the
+#                arrival's aim point: nil, the arrival's approach path
+#                (world/runways.cul path_height), or as far as 5 where the
+#                speed loop holds the speed at idle
+#   round_out    false: no round out, the sink the path needs at the ground
+#                speed is held down to the touchdown
+let SKILLED = {
+  extra_kt: 0.0,
+  offset_m: 0.0,
+  wing_low: true,
+  path_deg: nil,
+  round_out: true,
+}
+let NOSE_DOWN_ELEVATOR = 0.4  # the most yoke back once the nose wheel is down
+# The phases the bot trims in (ScriptBot.fly)
+let TRIMS = ['climb', 'enroute', 'final', 'go_around']
+# The brake held on the roll (0..1), and the runway it leaves ahead of the
+# stop at the least, braking harder where the runway is short (m; `braking`)
+let BRAKE = 0.5
+let STOP_SHORT_M = 60.0
+# How fast (1/s) the brake follows a deceleration short of the one needed,
+# as a share of what the brakes' friction gives at full
+let BRAKE_RATE = 2.0
+# A steady slip needs about this much bank (deg) per degree of sideslip,
+# the wing low into the wind (the trim of test_performance.cul's item 7)
+let SLIP_BANK = 0.3
+# the nose held within this of its highest in the flare (deg): a balloon
+# is held, not pushed
+let FLARE_GIVE_DEG = 1.0
+# A balloon or a bounce (the handbook's "Ballooning During Round Out" and
+# "Bouncing During Touchdown"): the wheels climbing BALLOON_FT over their
+# lowest since the flare began. A small one is settled from with the
+# attitude held and power that keeps the airspeed from falling under the
+# touchdown speed ("to keep the airspeed from decelerating too rapidly and
+# the wings from suddenly losing lift"); a large one is a go-around: the
+# wheels more than GO_AROUND_FT over that lowest. So is the airspeed down
+# to the stall with the wheels STALL_HIGH_FT or more over the runway, in
+# the flare or a bounce: a lull there can drop the aircraft into the strong
+# touchdowns' band, and full power as it goes around cushions what touch
+# there is. The go-around is flown as `begin_go_around` has it.
+let BALLOON_FT = 1.0
+let GO_AROUND_FT = 5.0
+let STALL_HIGH_FT = 1.5
+# In turbulent air, full power in the flare for a sink this much faster
+# than the flare wants (fpm; `flare`)
+let SINK_FULL_FPM = 100.0
+# while the wheels are this long (s) above the runway at the present sink:
+# power takes that long to lift (at 49 kt and full flap, full power over
+# idle gains 2 kt, 8% more lift, in a second, and 3% in half of one), so
+# in the last second it only carries speed onto the runway, where a gust
+# lifts the aircraft off again
+let SINK_LEAD_S = 1.0
+# Up to this height (m over the ground) the nose rises no higher than the
+# takeoff's attitude, on a takeoff and in a go-around
+let TAKEOFF_AGL = 50.0 * FT
+# Climbing through this (m over the ground) the takeoff's flaps come up and
+# the climb speeds up from the table's `initial_climb_kt` to its `climb_kt`
+# (a jet's acceleration height; the same speed for the trainer)
+let FLAPS_UP_AGL = 400.0 * FT
+# Taken over in the air on the final (pilots/join.cul's on), it flies the
+# final from there unless higher over the path than this: higher, it would
+# come in too high, and it rounds again as from beside the final
+let ON_FINAL_ABOVE_M = 300.0
+
+# The radius of `ac`'s turn at ground speed `gs` (m/s) at its steepest bank
+fn turn_radius(gs, ac) {
+  gs * gs / (units.G * Math.tan(ac.pilot.bank_max_deg * D2R))
+}
+# In turbulent air (the Airplane Flying Handbook's "Turbulent Air Approach
+# and Landing"), for the gusts the pilot expects (`gust_spread_kt`, kt over
+# the mean wind): the approach speed plus half of them; the nose rises no
+# further than the stall warning less the angle of attack a lull of that
+# half would add at the touchdown speed (the lift over the angle of no lift
+# goes with the speed squared), wherever the bot holds a climb or sink rate
+# at full flap (`hold_vs`: on the approach below 500 ft and in the flare;
+# `alpha_max_deg`); the flare flies the aircraft onto the runway with no float
+# (`flare`); and the power stays on through the round out, closed as the
+# wheels come down to HOLD_OFF_M and opened against a sink faster than the
+# flare wants while there is time for it to lift (SINK_FULL_FPM,
+# SINK_LEAD_S). In steady air (no gusts) each is the normal landing's.
+
+# Hands off: holds the controls it was given.
+class Fixed {
+  new(
+    *,
+    @elevator = 0.0,
+    @aileron = 0.0,
+    @rudder = 0.0,
+    @throttle = 0.0,
+    @trim = 0.0,
+  ) {}
+  fly(o, c) {
+    c.elevator = @elevator
+    c.aileron = @aileron
+    c.rudder = @rudder
+    c.throttle = @throttle
+    c.trim = @trim
+  }
+  save() {
+    {}
+  }
+  restore(v) {
+    nil
+  }
+}
+
+# What the scripted bot carries from one step to the next: its phase and
+# timers, and its loops' integrators. Every other field is set in `new`
+# and only read; tests/flights/test_full_flight.cul checks that the three
+# lists name every field.
+let BOT_STATE = [
+  'phase',
+  't',
+  'cruise_alt',
+  'hold_alt',
+  'legs',
+  'leg',
+  'aligned',
+  'align_heading',
+  'rollout_t',
+  'rotate',
+  'td_pitch',
+  'nose_down',
+  'nose_pitch',
+  'flare_throttle',
+  'flare_h',
+  'flare_low',
+  'flare_top',
+  'ballooned',
+  'go_around_why',
+  'brake',
+  'brake_gs',
+  'roll_heading',
+  'done',
+  'events',
+]
+let BOT_LOOPS = ['att', 'vs_loop', 'speed_pitch', 'thr_i', 'align_bank']
+let BOT_CONFIG = [
+  'dep',
+  'arr',
+  'way_in',
+  'target',
+  'path_deg',
+  'tan_path',
+  'field_m',
+  'full_flaps',
+  'log',
+  'dt',
+  'aim',
+  'ac',
+  'style',
+]
+
+# The scripted bot: takeoff, climb, follow legs, intercept the final's path
+# to a runway, flare, roll out. The inner loops (bank and pitch hold) are
+# the same layering the game's autopilot will use.
+class ScriptBot {
+  new(
+    @dep,
+    @arr,
+    ac,
+    *,
+    env,
+    @cruise_alt = 1500.0 * FT,
+    gust_spread_kt = 0.0,
+    @log = true,
+    style = SKILLED,
+  ) {
+    # `env` (sim/env.cul's Env) only tells it, here, the height (m above sea
+    # level) of the field the arrival touches down on (sim/guide.cul
+    # field_m: a lane's water, else the ground at its aim point), which the
+    # final is flown over as its path and gates have it, whatever the
+    # ground below; flying, it sees Obs only
+    @field_m = guide.field_m(@arr, env)
+    @dt = fdm.DT
+    @ac = ac
+    # `gust_spread_kt`: the gusts expected at the arrival (sim/wind.cul's
+    # gust_spread_kt: what the ATIS gives when 10 kt or more, and what the
+    # wind's strength tells a pilot to expect below that); what the landing
+    # aims at for them is the debrief's too (sim/landing_target.cul). At full
+    # flap the climb-rate holds (`hold_vs`) stop at its `alpha_max_deg`, and
+    # the go-around at its stall warning, beginning with no margin left; in
+    # gusts the nose goes no lower than its `nose_up_deg` (the nose wheel
+    # level with the mains: any lower and it would touch first)
+    @target = landing_target.landing_target(ac, gust_spread_kt)
+    # the angle of the path it flies the final down: the style's, else the
+    # arrival's; a style that leaves a knob out has the skilled pilot's,
+    # and the flare that begins at the same height down that path
+    @path_deg = style.path_deg ?? @arr.path_deg
+    @style = {
+      ...SKILLED,
+      flare_s: landing_target.flare_s(ac, @path_deg),
+      ...style,
+    }
+    @tan_path = Math.tan(@path_deg * D2R)
+    # the flaps' last stage, which the short final flies
+    @full_flaps = ac.flap_detents.size() - 1
+    @phase = 'takeoff'
+    @t = 0.0
+    # final approach: start where a final begins on the extended centreline
+    # (pilots/join.cul, as the autopilot's NAV joins it)
+    @aim = @arr.aim_m  # touchdown aim, metres past the physical end
+    @way_in = join.of_end(@arr)
+    @legs = [@way_in.entry()]
+    @leg = 0
+    # the height a leg is held at over the cruise height (start_air)
+    @hold_alt = @cruise_alt
+    # the inner loops; their integrators are the steady pressure a pilot
+    # holds against the propeller's pull to the left (sim/engine.cul, PistonProp.run)
+    @att = att.Attitude(ac)
+    @vs_loop = att.ClimbRate(@att)
+    @speed_pitch = att.PI(0.8, 0.08, -5.0, 12.0)  # speed excess (m/s) -> pitch target
+    @thr_i = att.SpeedThrottle()                  # speed -> throttle
+    @align_bank = att.PI(2.0, 0.5, -10.0, 10.0)   # drift (m/s) -> bank (deg)
+    @aligned = false
+    @align_heading = 0.0
+    @rollout_t = 0.0
+    @rotate = nil    # the pitch target while rotating (deg)
+    @td_pitch = 0.0  # deg, the attitude the mains touched at
+    @nose_down = false
+    @nose_pitch = 0.0      # deg, the attitude the nose wheel touched at
+    @flare_throttle = 0.0  # the power and the wheels' height as the flare began
+    @flare_h = 0.0
+    @flare_low = 0.0      # the wheels' lowest height in the flare (m)
+    @flare_top = -90.0    # the highest pitch in the flare (deg)
+    @ballooned = false    # the wheels rose BALLOON_FT in the flare, or bounced
+    @go_around_why = nil  # what made it go around
+    @brake = BRAKE        # the brake held on the roll (`braking`)
+    @brake_gs = 0.0       # the ground speed a step ago on the roll (m/s)
+    # the heading the roll holds off every runway (deg; `start_roll`), nil
+    # down the arrival's centreline
+    @roll_heading = nil
+    @done = false
+    @events = []
+  }
+
+  # What it carries between steps, as plain data (sim/snapshot.cul).
+  save() {
+    mut v = {}
+    for k in BOT_STATE {
+      let x = self[k]
+      v[k] = type_of(x) == 'Array' ? x.map(|e| e) : x
+    }
+    for k in BOT_LOOPS {
+      v[k] = self[k].save()
+    }
+    v
+  }
+
+  # Not sim/snapshot.cul's restore_fields: that copies a saved Array into
+  # the one held, of the same size, and `events` is a log that grows.
+  restore(v) {
+    for k in BOT_STATE {
+      let x = v[k]
+      self[k] = type_of(x) == 'Array' ? x.map(|e| e) : x
+    }
+    for k in BOT_LOOPS {
+      self[k].restore(v[k])
+    }
+  }
+
+  note(o, msg) {
+    let line = "{@t:7.1f}s {@phase:<9} {msg}  (ias {o.ias / KT:.0f} kt, alt {o.alt / FT:.0f} ft, hdg {o.heading:.0f})"
+    @events.push(line)
+    println(line) if @log
+  }
+
+  # Take over from the controls as they stand: the inner loops start from
+  # the surfaces, the flight-path trim from zero, the speed loop from the
+  # throttle.
+  take_over(c) {
+    @att.take_over(c)
+    @vs_loop.reset()
+    @thr_i.reset(c.throttle)
+  }
+
+  # Take over on final approach already flying (a start "on final").
+  start_final(o, c, alt) {
+    @cruise_alt = alt
+    c.gear_down = @arr.gear_down
+    self.take_over(c)
+    self.set_phase(o, 'final')
+  }
+
+  # Take over in the air, wherever (a start in the air, or the hands handing
+  # over in Coffee Break): on the final already (pilots/join.cul's on) and
+  # not too high, the final; else first to the final's start by join's legs
+  # (the turns at its cruise speed's radius), at the height the path has
+  # there, coming down to it along the path's slope backwards from there
+  start_air(o, c) {
+    let (along, _) = @arr.frame(o.x, o.y)
+    if @way_in.on(o) && o.alt < self.path_alt(along) + ON_FINAL_ABOVE_M {
+      return self.start_final(o, c, o.alt)
+    }
+    @legs = @way_in.legs(o, turn_radius(@ac.pilot.cruise_kt * KT, @ac))
+    @leg = 0
+    @cruise_alt = self.path_alt(@way_in.entry_along_read())
+    @hold_alt = Math.max(o.alt, @cruise_alt)
+    c.flaps = 0
+    self.take_over(c)
+    self.set_phase(o, 'enroute')
+  }
+
+  # Take over on the ground after a touchdown (the hands handing over on the
+  # roll in Coffee Break): the roll out to a stop, not a takeoff.
+  # A bot made with the runway end under the aircraft as its arrival rolls
+  # down that end's centreline, aligned with it from the heading it has (a
+  # bounce's flare swings the nose from there); `off_runways`, on none, it
+  # holds the track it took over on (an off-field landing, the water).
+  start_roll(o, c, off_runways) {
+    @roll_heading = off_runways ? o.track : nil
+    self.take_over(c)
+    self.begin_align(o)
+    self.begin_roll(o)
+  }
+
+  # The height a leg is flown at, `dist` m short of the last leg's end: the
+  # cruise height, or, taken over higher in the air, the height held until
+  # the path's slope back from that end reaches it
+  enroute_alt(dist) {
+    Math.max(@cruise_alt, Math.min(@hold_alt, @cruise_alt + dist * @tan_path))
+  }
+
+  # The height (m above sea level) of the wheels on the path it flies the
+  # final down, `along` m along the arrival's centreline: over the field,
+  # as world/runways.cul's path_height has it down its own path
+  path_alt(along) {
+    @field_m + (@aim - along) * @tan_path
+  }
+
+  # How it flies the final `to_aim` m short of its aim point, the wheels
+  # `agl` m over the field: pilots/attitude.cul final_stage's flap stage and
+  # speed (KIAS) for the gusts it expects, its style's extra speed added
+  final_stage(to_aim, agl) {
+    att.final_stage(
+      @ac,
+      to_aim,
+      agl,
+      approach_kt: @target.approach_kt,
+      extra_kt: @style.extra_kt,
+    )
+  }
+
+  # Where and how it flies its final `out` m short of the arrival's
+  # threshold, on its path there: x, y, alt (m above sea level), heading
+  # (grid degrees), the flap stage and the speed (KIAS) of `final_stage`,
+  # the path's angle (deg) and the gear its lever's. An aircraft placed in
+  # it (pilots/place.cul on_final) is flown on with the flaps and
+  # the speed it has.
+  on_final(out) {
+    let (x, y) = @arr.along(-out)
+    let path = self.path_alt(-out)
+    let stage = self.final_stage(@aim + out, path - @field_m)
+    {
+      x,
+      y,
+      alt: path + @ac.gear_height,
+      heading: @arr.course,
+      flaps: stage.flaps,
+      kt: stage.kt,
+      path_deg: @path_deg,
+      gear_down: @arr.gear_down,
+    }
+  }
+
+  set_phase(o, p) {
+    @phase = p
+    self.note(o, 'begin')
+  }
+
+  # --- inner loops (Attitude) and the climb-rate and speed loops ----------
+  # the bank its outer loops pick, rolled to at the table's roll rate
+  # (Attitude.roll_to)
+  hold_bank(o, c, bank) {
+    @att.roll_to(o, c, bank)
+    @att.coordinate(o, c)
+  }
+
+  hold_pitch(o, c, pitch, rate = 0.0, lo = -1.0, hi = 1.0) {
+    @att.pitch(o, c, pitch, rate, lo, hi)
+  }
+
+  # Climb or sink at `vs` (m/s), which moves at `vs_rate` (m/s a second),
+  # not under `pitch_min` degrees (ClimbRate), nor past the angle of attack
+  # the target allows at full flap (its lull's margin worked out), or the
+  # autopilot's limit with less flap
+  hold_vs(o, c, vs, pitch_min = -90.0, vs_rate = 0.0) {
+    @vs_loop.run(
+      o,
+      c,
+      vs,
+      c.flaps == @full_flaps ? @target.alpha_max_deg : @ac.pilot.alpha_max_deg,
+      pitch_min,
+      vs_rate,
+    )
+  }
+
+  # --- outer loops --------------------------------------------------------
+  # bank to fly a ground track (degrees)
+  fly_track(o, c, track) {
+    let err = geo.diff_deg(track, o.track)
+    let limit = @ac.pilot.bank_max_deg
+    self.hold_bank(o, c, Math.clamp(1.2 * err, -limit, limit))
+  }
+
+  # track to follow the line from (x0, y0) toward (x1, y1)
+  follow_line(o, c, x0, y0, x1, y1, lookahead) {
+    self.fly_track(o, c, att.line_track(o, x0, y0, x1, y1, lookahead))
+  }
+
+  # The point `d` metres along the line it aims along: the centreline, or
+  # parallel to it by the style's offset
+  aim_line(rwy, d) {
+    let (x, y) = rwy.along(d)
+    (x + @style.offset_m * rwy.uy, y - @style.offset_m * rwy.ux)
+  }
+
+  # The crosswind landing: rudder lines the nose up with the runway and a
+  # wing held low into the wind stops the drift (a sideslip). The wind is
+  # read the way a pilot reads it, from the drift over the ground.
+  align_runway(o, c, rwy) {
+    let (_, centre) = rwy.frame(o.x, o.y)
+    let cross = centre - @style.offset_m                                  # off the line it aims along
+    let drift = o.gs * Math.sin(geo.diff_deg(o.track, rwy.course) * D2R)  # m/s, + right
+    # swing the nose to the runway at 2 deg/s so the bank keeps up
+    let left = geo.diff_deg(rwy.course, @align_heading)
+    let swing = Math.clamp(left, -2.0 * @dt, 2.0 * @dt)
+    @align_heading = geo.wrap_deg(@align_heading + swing)
+    @att.heading(o, c, @align_heading, swing / @dt)
+    # the loop trims out what the slip's bank leaves
+    if @style.wing_low || @phase != 'flare' {
+      @att.bank(
+        o,
+        c,
+        self.slip_bank(o) + @align_bank.run(-(drift + 0.25 * cross), @dt),
+      )
+    } else {
+      @att.bank(o, c, 0.0)
+    }
+  }
+
+  # The crosswind landing's alignment begins (`align_runway`): the nose
+  # swung to the runway from the heading it has now, the wing-low loop from
+  # level
+  begin_align(o) {
+    @align_bank.reset(0.0)
+    @align_heading = o.heading
+    @aligned = true
+  }
+
+  # Steer on the ground along the runway centreline, the ailerons asking
+  # for the bank of a slip into the wind. The gear holds the wings nearly
+  # level, so the aileron that asks stays into the wind, the more the
+  # slower the aircraft goes (Axis scales its correction with the dynamic
+  # pressure), as the handbook has it; the loop's integrator learns nothing
+  # there and is held, so it winds up nothing to carry into the air. Once a
+  # gust or the takeoff lifts the aircraft, the bank stops at the slip's.
+  steer_runway(o, c, rwy) {
+    let (_, cross) = rwy.frame(o.x, o.y)
+    self.steer(
+      o,
+      c,
+      rwy.course -
+        Math.clamp(Math.atan(cross / 40.0) * 180.0 / Math.pi, -10.0, 10.0),
+    )
+  }
+
+  # Steer on the ground to the heading `want` (deg), the ailerons as on
+  # the runway (`steer_runway`)
+  steer(o, c, want) {
+    @att.heading(o, c, want)
+    @att.bank(o, c, self.slip_bank(o), 0.0, fdm.supported(o))
+  }
+
+  # the bank (deg) a steady slip at the present sideslip needs
+  slip_bank(o) {
+    SLIP_BANK * o.beta / D2R
+  }
+
+  fly(o, c) {
+    @t += @dt
+    # its brakes alike, whatever the hands that handed over leaned them to
+    c.brake_diff = 0.0
+    match @phase {
+      'takeoff' => self.takeoff(o, c),
+      'climb' => self.climb(o, c),
+      'enroute' => self.enroute(o, c),
+      'final' => self.final(o, c),
+      'flare' => self.flare(o, c),
+      'rollout' => self.rollout(o, c),
+      'go_around' => self.go_around(o, c),
+      _ => nil,
+    }
+    # it trims as a pilot does, in the air but for the flare: the take-off's
+    # trim is not the cruise's nor the approach's, and an aircraft handed
+    # over is trimmed for what it was doing
+    @att.trim_out(c) if TRIMS.contains(@phase)
+  }
+
+  takeoff(o, c) {
+    c.throttle = 1.0
+    let off = @ac.takeoff(@dep.water)
+    c.flaps = off.flaps
+    c.brake = 0.0
+    c.gear_down = @dep.gear_down
+    if o.ias > off.rotate_kt * KT || !fdm.supported(o) {
+      @rotate = Math.min(
+        (@rotate ?? o.pitch) + @ac.pilot.rotate_dps * @dt,
+        @ac.pilot.rotate_deg,
+      )
+      self.hold_pitch(
+        o,
+        c,
+        @rotate,
+        @rotate < @ac.pilot.rotate_deg ? @ac.pilot.rotate_dps : 0.0,
+      )
+    } else {
+      c.elevator = 0.0
+    }
+    if fdm.supported(o) {
+      self.steer_runway(o, c, @dep)
+    } else {
+      self.hold_bank(o, c, 0.0)
+    }
+    if o.agl > TAKEOFF_AGL {
+      @speed_pitch.reset(@ac.pilot.rotate_deg)  # the climb starts from the takeoff attitude
+      # climbing away: the gear comes up (a fixed one ignores the lever)
+      c.gear_down = false
+      self.set_phase(o, 'climb')
+    }
+  }
+
+  climb(o, c) {
+    c.throttle = 1.0
+    # past the acceleration height (once the takeoff's flaps are up, a
+    # sink back under it does not undo it), the flaps up and the climb's
+    # full speed; speeding up, the nose goes no lower than level flight's
+    # attitude, as in the go-around: the height is not traded for speed
+    let off = @ac.takeoff(@dep.water)
+    let accelerate = o.agl > FLAPS_UP_AGL || c.flaps < off.flaps
+    c.flaps = 0 if accelerate
+    let kt = accelerate ? @ac.pilot.climb_kt : off.climb_kt
+    let top = @speed_pitch.hi
+    let (level, _) = @vs_loop.aim(o, 0.0)
+    let floor = accelerate ? Math.min(level, top) : @speed_pitch.lo
+    self.hold_pitch(o, c, @speed_pitch.run(o.ias - kt * KT, @dt, floor, top))
+    if o.agl < 500.0 * FT {
+      self.fly_track(o, c, @dep.course)
+    } else {
+      self.navigate(o, c)
+    }
+    if o.alt > @cruise_alt - 100.0 * FT {
+      @vs_loop.reset()
+      @thr_i.reset(0.65)
+      self.set_phase(o, 'enroute')
+    }
+  }
+
+  # direct to the next leg's end, from where we are when the leg starts
+  navigate(o, c) {
+    let (x1, y1) = @legs[@leg]
+    let course = geo.bearing(o.x, o.y, x1, y1)
+    self.fly_track(o, c, course)
+  }
+
+  enroute(o, c) {
+    let (x1, y1) = @legs[@leg]
+    let dist = Math.sqrt((x1 - o.x) ** 2 + (y1 - o.y) ** 2)
+    let last = @leg == @legs.size() - 1
+    # the legs after this one, to the final's start
+    mut beyond = 0.0
+    for i in range(@leg, @legs.size() - 1) {
+      let ((ax, ay), (bx, by)) = (@legs[i], @legs[i + 1])
+      beyond += Math.sqrt((bx - ax) ** 2 + (by - ay) ** 2)
+    }
+    let alt = self.enroute_alt(dist + beyond)
+    # taken over high, down the path's slope back from the final's start, as
+    # fast as that asks; else at the climb rate's usual most
+    let most = @hold_alt > @cruise_alt
+      ? Math.max(3.0, 1.5 * o.gs * @tan_path)
+      : 3.0
+    self.hold_vs(o, c, Math.clamp(0.1 * (alt - o.alt), -most, most))
+    @thr_i.hold(o, c, @ac.pilot.cruise_kt)
+    self.navigate(o, c)
+    # turn onto the next leg, or the final's line, early enough to roll out
+    # on it: the turn at this leg's end, from the course to it (not the
+    # track, which is still swinging round while the aircraft turns toward
+    # the end)
+    let out = if last {
+      @arr.course
+    } else {
+      let (nx, ny) = @legs[@leg + 1]
+      geo.bearing(x1, y1, nx, ny)
+    }
+    let inbound = geo.bearing(o.x, o.y, x1, y1)
+    if join.turn_due(dist, inbound, out, turn_radius(o.gs, @ac)) {
+      if last {
+        c.flaps = 1
+        c.gear_down = @arr.gear_down
+        self.set_phase(o, 'final')
+      } else {
+        @leg += 1
+      }
+    }
+  }
+
+  # The sink (m/s) that holds the path it flies the final down
+  glide_sink(o) {
+    o.gs * @tan_path
+  }
+
+  final(o, c) {
+    let rwy = @arr
+    let (along, cross) = rwy.frame(o.x, o.y)
+    let to_aim = @aim - along
+    # the wheels' height over the field, which the path is of
+    let agl = o.alt - @ac.gear_height - @field_m
+    # lateral: crabbed along the extended centreline, then from 100 ft the
+    # wing-low sideslip, so it is steady well before the flare
+    if agl < 100.0 * FT {
+      self.begin_align(o) if !@aligned
+      self.align_runway(o, c, rwy)
+    } else {
+      # (the line drawn from where the final begins: any point on it out
+      # there gives its way)
+      let (x0, y0) = self.aim_line(rwy, @way_in.near_along)
+      let (x1, y1) = self.aim_line(rwy, 0.0)
+      self.follow_line(o, c, x0, y0, x1, y1, Math.max(300.0, 0.15 * to_aim))
+    }
+    # vertical: the path to the aim point, once it is below us
+    let path_alt = to_aim * @tan_path
+    let stage = self.final_stage(to_aim, agl)
+    c.flaps = stage.flaps
+    let vs = if path_alt < agl + 30.0 * FT {
+      -self.glide_sink(o) + Math.clamp(0.15 * (path_alt - agl), -2.0, 2.0)
+    } else {
+      Math.clamp(0.1 * (@cruise_alt - o.alt), -3.0, 3.0)
+    }
+    self.hold_vs(o, c, vs)
+    @thr_i.hold(o, c, stage.kt)
+    if o.wheel_h < landing_target.flare_begins_m(@style.flare_s, -o.vs) {
+      @flare_throttle = c.throttle
+      @flare_top = o.pitch
+      @flare_h = o.wheel_h
+      @flare_low = o.wheel_h
+      @ballooned = false
+      self.set_phase(o, 'flare')
+    }
+  }
+
+  # The round out and the hold-off as one law: the exponential flare of
+  # autolands (NASA TN D-6066), its asymptote the landing target's
+  # `flare_aim_m`. The sink wanted falls with the wheels' height. With the
+  # asymptote a few inches above the runway (the trainer), near the runway
+  # the aircraft floats, the nose rising as it slows, until the angle of
+  # attack reaches the stall warning's and it settles onto the mains (the
+  # Airplane Flying Handbook's hold-off); with it below (the jet), the
+  # aircraft is flown onto the runway at the sink the asymptote's depth
+  # leaves, near the aim point, its speed bled only by the flare. The
+  # throttle closes over 2 s. In turbulent air the asymptote is below the
+  # runway for any aircraft, so it is flown on at a gentle sink rather
+  # than floated down to the speed where a lull drops it (the handbook's
+  # "little or no floating"), and the throttle closes with the wheels'
+  # height down to HOLD_OFF_M: their lowest in the flare, so a balloon takes
+  # no power back and the aircraft settles from it as the handbook has it.
+  # A sink faster than the flare wants (a lull's, once the angle of attack
+  # stops the nose) is softened with power (the handbook's "Use of Power":
+  # it accelerates the airplane "to increase lift without increasing the
+  # angle of attack"), all of it at SINK_FULL_FPM faster, while the wheels
+  # are SINK_LEAD_S or more from the runway at that sink; nearer, power
+  # only carries speed onto it, and the touchdown closes what is left
+  # (`rollout`).
+  flare(o, c) {
+    @flare_low = Math.min(@flare_low, o.wheel_h)
+    let rise_ft = (o.wheel_h - @flare_low) / FT
+    self.settle(o, c, 'balloon') if !@ballooned && rise_ft >= BALLOON_FT
+    let stalled_high = o.ias <= @target.vs0_kt * KT &&
+      o.wheel_h / FT >= STALL_HIGH_FT
+    if rise_ft > GO_AROUND_FT || stalled_high {
+      self.begin_go_around(
+        o,
+        c,
+        stalled_high
+          ? "stall {o.wheel_h / FT:.1f} ft up"
+          : "balloon {rise_ft:.1f} ft",
+      )
+      return nil
+    }
+    # the sink wanted, and how fast it moves as the wheels come down (the
+    # round out's, led so the path follows it with no lag: ClimbRate.run)
+    let (
+      sink_wanted,
+      sink_rate,
+    ) = @style.round_out
+      ? (
+        -(o.wheel_h - @target.flare_aim_m) / @style.flare_s,
+        -o.vs / @style.flare_s,
+      )
+      : (-self.glide_sink(o), 0.0)
+    c.throttle = if @target.gusty {
+      let left = (@flare_low - HOLD_OFF_M) / (@flare_h - HOLD_OFF_M)
+      # power needs about a second to lift: none in the last one, a cut
+      # as a pilot closes the throttle (once or twice a flare, not a chatter)
+      let lead_s = o.wheel_h / Math.max(-o.vs, 0.01)
+      let excess = (sink_wanted - o.vs) / (SINK_FULL_FPM / units.FPM)
+      let sink_power = lead_s >= SINK_LEAD_S
+        ? Math.clamp(excess, 0.0, 1.0)
+        : 0.0
+      Math.max(@flare_throttle * Math.clamp(left, 0.0, 1.0), sink_power)
+    } else {
+      @thr_i.closing(c.throttle)
+    }
+    # settling from a balloon or a bounce: power keeps the speed up
+    c.throttle = Math.max(
+      c.throttle,
+      @thr_i.throttle(o, @target.touch_kt),
+    ) if @ballooned
+    # a balloon is held, not pushed: the nose goes no lower than
+    # FLARE_GIVE_DEG under its highest in the flare (the handbook's
+    # "Ballooning During Round Out"). That balloon is the flare's, flown
+    # slow; in turbulent air a gust lifts an aircraft that still has its
+    # speed, and held there it climbs feet up, where the lull after the
+    # gust leaves it slow. There the nose comes down as far as the attitude
+    # that keeps the nose wheel off (the handbook's touchdown "in
+    # approximately level flight attitude").
+    @flare_top = Math.max(@flare_top, o.pitch)
+    let floor = @flare_top - FLARE_GIVE_DEG
+    self.hold_vs(
+      o,
+      c,
+      sink_wanted,
+      @target.gusty ? Math.min(floor, @target.nose_up_deg) : floor,
+      vs_rate: sink_rate,
+    )
+    self.align_runway(o, c, @arr)
+    c.brake = 0.0  # none in the air, nor on the touchdown (a bounce's too)
+    if fdm.supported(o) {
+      # (a wheel down after under half a second in the air is no touchdown)
+      self.note(
+        o,
+        o.touchdown
+          ? "touchdown sink {o.touchdown_sink * units.FPM:.0f} fpm"
+          : 'wheels down, no touchdown',
+      )
+      self.begin_roll(o)
+    }
+  }
+
+  # The roll out begins: from the attitude the wheels are down at, the nose
+  # lowered from there and the brake held once it is down (`rollout`)
+  begin_roll(o) {
+    @td_pitch = o.pitch
+    @rollout_t = 0.0
+    @brake = BRAKE
+    @brake_gs = o.gs
+    @nose_down = false
+    self.set_phase(o, 'rollout')
+  }
+
+  # Settling from a balloon or a bounce: the power loop picks up from the
+  # throttle as it stands.
+  settle(o, c, what) {
+    @ballooned = true
+    @thr_i.reset(c.throttle)
+    self.note(o, what)
+  }
+
+  # The go-around, in the order of the Airplane Flying Handbook's "Go-Arounds
+  # (Rejected Landings)": power, attitude, configuration. Full power; the
+  # nose kept from rising, "in an attitude that permits a buildup of
+  # airspeed well beyond the stall speed before any effort is made to gain
+  # altitude", and then pitched for the climb speed (speed on pitch, the
+  # power all in: the climb is what the power gives); the flaps a stage
+  # up. The climb speed is the approach speed (the C172S POH's balked
+  # landing is flown at it: 60 KIAS, flaps 20), plus the approach's half of
+  # the gusts. Not
+  # gaining altitude is not losing it: the nose goes no lower than level
+  # flight's attitude (ClimbRate's aim, untrimmed, so nothing builds while
+  # the speed loop flies above it) unless that is over its ceiling (the
+  # takeoff's attitude up to TAKEOFF_AGL, the speed loop's limit above),
+  # and never past the stall warning.
+  # No second approach follows: the climb goes on until whoever flies the
+  # bot ends the flight (tests/lib/landing.cul watches it to GO_AROUND_AGL;
+  # pilots/flight.cul's run, rare as a go-around is, to its time limit).
+  begin_go_around(o, c, why) {
+    c.flaps = Math.max(c.flaps - 1, 0)
+    @speed_pitch.reset(o.pitch)
+    @go_around_why = why
+    self.set_phase(o, 'go_around')
+    self.note(o, why)
+    self.go_around(o, c)
+  }
+
+  go_around(o, c) {
+    c.throttle = 1.0
+    c.brake = 0.0
+    # climbing away: the gear comes up, as on a takeoff
+    c.gear_down = false if o.agl > TAKEOFF_AGL && o.vs > 0.0
+    let top = o.agl < TAKEOFF_AGL ? @ac.pilot.rotate_deg : @speed_pitch.hi
+    let (level, _) = @vs_loop.aim(o, 0.0)
+    let floor = Math.min(level, top)
+    let pitch = @speed_pitch.run(
+      o.ias - @target.approach_kt * KT,
+      @dt,
+      floor,
+      top,
+    )
+    self.hold_pitch(
+      o,
+      c,
+      Math.min(pitch, att.pitch_at_alpha(o, @target.stall_warning_deg)),
+    )
+    let (x0, y0) = self.aim_line(@arr, 0.0)
+    let (x1, y1) = self.aim_line(@arr, 3000.0)
+    self.follow_line(o, c, x0, y0, x1, y1, 300.0)
+  }
+
+  # The brake a pilot holds on the roll: BRAKE, or as much more as stops
+  # the aircraft STOP_SHORT_M short of the runway's end. As a pilot feels
+  # it: the deceleration `felt` (m/s/s) short of the one that stops there
+  # adds brake at BRAKE_RATE, one beyond it takes brake back down to BRAKE.
+  # Felt, not worked out: the friction at full depends on the weight the
+  # braked wheels carry, less what the wing still lifts.
+  braking(o, felt) {
+    # off the runways, no end to stop short of
+    return @brake if @roll_heading != nil
+    let (along, _) = @arr.frame(o.x, o.y)
+    let left = Math.max(@arr.len - along - STOP_SHORT_M, 1.0)
+    let short = o.gs * o.gs / (2.0 * left) - felt
+    @brake = Math.clamp(
+      @brake + BRAKE_RATE * short / (@ac.tyre_brake * units.G) * @dt,
+      BRAKE,
+      1.0,
+    )
+    @brake
+  }
+
+  rollout(o, c) {
+    # a bounce: back in the air, and up BALLOON_FT, settled from or gone
+    # around down the runway; off the runways there is none to fly to, and
+    # the roll's attitude is held at idle as the aircraft comes down
+    if @roll_heading == nil &&
+        !fdm.supported(o) &&
+        o.wheel_h / FT >= BALLOON_FT {
+      @flare_low = 0.0
+      @flare_top = o.pitch
+      self.settle(o, c, 'bounce')
+      self.set_phase(o, 'flare')
+      self.flare(o, c)
+      return nil
+    }
+    @rollout_t += @dt
+    c.throttle = 0.0
+    c.flaps = 0 if @rollout_t > 3.0
+    if @roll_heading == nil {
+      self.steer_runway(o, c, @arr)
+    } else {
+      self.steer(o, c, @roll_heading)
+    }
+    # hold the attitude the mains touched at and lower the nose from there
+    # at a steady rate; once it is down, hold the attitude it came down at
+    # with between neutral and NOSE_DOWN_ELEVATOR of back yoke, and brake.
+    # Only as much back as keeps the nose wheel down (a fixed pull lifts the
+    # nose again if it came down while the wing still flies), and no push
+    # (the handbook's wheelbarrowing).
+    if o.wheels == 3 && !@nose_down {
+      @nose_down = true
+      @nose_pitch = o.pitch
+    }
+    if o.afloat > 0 {
+      # on the water, the yoke back to keep the bow up as the hull comes off
+      # the step: the attitude of the touchdown held, the yoke full back once
+      # the speed cannot hold it
+      self.hold_pitch(o, c, @td_pitch, 0.0, 0.0, 1.0)
+    } else if @nose_down {
+      self.hold_pitch(o, c, @nose_pitch, 0.0, 0.0, NOSE_DOWN_ELEVATOR)
+    } else {
+      self.hold_pitch(
+        o,
+        c,
+        @td_pitch - @ac.pilot.nose_down_dps * @rollout_t,
+        -@ac.pilot.nose_down_dps,
+      )
+    }
+    let felt = (@brake_gs - o.gs) / @dt
+    @brake_gs = o.gs
+    c.brake = @nose_down && @rollout_t > 2.0 ? self.braking(o, felt) : 0.0
+    if o.gs < 1.0 {
+      self.note(o, 'stopped')
+      @done = true
+      @phase = 'done'
+    }
+  }
+}
+
+export {BOT_STATE, BOT_LOOPS, BOT_CONFIG, SKILLED, TAKEOFF_AGL, FLAPS_UP_AGL, Fixed, ScriptBot}

@@ -1,0 +1,89 @@
+# The gamepad's defaults (the keyboard's actions on a pad),
+# by the layout SDL's mapping database gives every pad (the Xbox names:
+# "a" is Cross on a PlayStation pad). The
+# camera, the view and the autopilot are bound (its other modes and values
+# in the list Select opens); Coffee Break, rewind and the screenshot are
+# not bound on a pad yet.
+#
+# An axis row: `axis` the pad's axis; `reverse` reads it the other way;
+# `half` reads a trigger, at rest at -1, as 0..1; past `dead_zone` (of its
+# travel) the value is raised to `curve` (1 straight, more softer about the
+# centre); `max_rate` is the most the value moves a second (1 is centre to
+# full; left out, at once).
+
+name = "Gamepad"
+
+[axes]
+# the right stick: pulled back is nose up, right is right. A thumb's travel
+# is short, so the curve is stronger than a joystick's (1.5) for the small
+# corrections about the centre, and the surface follows a flick, or the
+# stick let go of, no faster than a hand moves a yoke.
+# The pitch has a dead zone, then a straight rise that gives the elevator at
+# most 0.5 (`scale`): a take-off's rotation, about half the elevator at 55 kt,
+# takes the last of the stick's travel, and a quick tap (`max_rate` 1) is
+# small. A curve made the nose jump near the end of the travel (2.8 was tried)
+pitch = { axis = "ry", dead_zone = 0.25, scale = 0.5, max_rate = 1.0 }
+roll = { axis = "rx", dead_zone = 0.08, curve = 2.0, max_rate = 4.0 }
+# the left stick up and down moves the trim while pushed, the further the
+# faster (up is nose down, as the right stick pushed is)
+# (a flick of the thumb no longer reaches full before it is let go, so a
+# tap is a small step: `max_rate` 4 takes a quarter second to full)
+trim_rate = { axis = "ly", dead_zone = 0.08, curve = 2.0, max_rate = 4.0 }
+# its left and right the aileron trim (the jet's), as the jet's stick's
+# four-way hat: the larger of the two axes moves its trim alone
+# (input/pilot.cul), so the two are shaped alike
+roll_trim_rate = { axis = "lx", dead_zone = 0.08, curve = 2.0, max_rate = 4.0 }
+# the triggers are the pedals: each its side's rudder, both pulled the
+# brakes (as much as the lighter one)
+# (the nose wheel turns 10 degrees at full rudder at any speed, so a trigger
+# pulled halfway is a quarter of it, and the foot takes half a second to
+# full (`max_rate` 1.2: about 0.8 s), as a pedal's travel does, so a quick tap
+# is a small step; the brakes
+# follow the shaped values)
+rudder_left = { axis = "lt", half = true, dead_zone = 0.05, curve = 2.0, max_rate = 1.2 }
+rudder_right = { axis = "rt", half = true, dead_zone = 0.05, curve = 2.0, max_rate = 1.2 }
+
+[buttons]
+# the cross: up and down move the throttle while held, as E and D, and it
+# stays where it is left; left and right the flaps a detent (a menu's
+# cross too: a menu is read only while it is open, when the flight reads
+# nothing)
+throttle_up = "up"
+throttle_down = "down"
+flaps_up = "left"
+flaps_down = "right"
+# the shoulders turn the camera while held, as Q and W
+camera_left = "lb"
+camera_right = "rb"
+view = "l3"
+# A, B, X and Y fly the aircraft; the map is the keyboard's
+gear = "x"
+# the route's mode and the approach mode, as 4 and 5: NAV
+# is pressed straight after a take-off on a flight plan
+nav = "b"
+apr = "y"
+# A engages the autopilot holding the heading and the altitude there are,
+# or lets it go; Select opens the list of its modes and values, or goes on
+# to the next (ui/ap_list.cul), in which X and Y step the value down and
+# up, A takes it and B leaves it: while the list is open they are its, not
+# the flight's
+ap_toggle = "a"
+ap_list = "select"
+ap_list_minus = "x"
+ap_list_plus = "y"
+ap_list_ok = "a"
+ap_list_back = "b"
+pause = "start"
+# the menus (the pause, the debrief, the title, the settings): the cross,
+# A to choose, B or Start a step back
+menu_up = "up"
+menu_down = "down"
+menu_left = "left"
+menu_right = "right"
+menu_ok = "a"
+menu_back = ["start", "b"]
+# X opens the start map's search (in a menu alone: X is the gear in a flight),
+# Select switches the window to fullscreen and back (a pad leaves no hand for
+# the mouse's maximize button)
+menu_search = "x"
+menu_fullscreen = "select"

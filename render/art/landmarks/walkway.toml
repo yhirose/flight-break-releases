@@ -1,0 +1,100 @@
+# The Walkway Over the Hudson (the Poughkeepsie-Highland railroad bridge,
+# 1889, a walk since 2009): x from Highland to Poughkeepsie. A deck
+# cantilever truss of seven spans, 61, 167, 160, 166, 160, 167 and 61 m, its
+# deck 65 m over the river (212 ft) on its upper chord, its lower chord 27 m
+# under it (88 ft) at the piers and in the 160 m spans, rising in the
+# cantilevers' arms to the suspended spans 14 m under it; the trusses' posts
+# and crossed diagonals in rust. Each pier in the river a granite block to
+# 9 m and a tapering steel tower on it up to the truss; the viaducts on to
+# the cliffs on steel towers, 321 m west and 808 m east, curving north into
+# Poughkeepsie.
+#
+# Between its piers in the river in OpenStreetMap (© OpenStreetMap
+# contributors), on its footway's line, along it. The approaches' stations:
+# the footway's line, its height straight from the deck to the ground there
+# (heights.bin).
+name = "Walkway Over the Hudson"
+at = [41.710602, -73.944740]
+angle = -0.66
+kind = "cantilever"
+piers = [-471.5, -410.2, -243.2, -83.2, 83.2, 243.2, 410.2, 471.5]
+
+# the deck is the trusses' upper chord
+[deck]
+width = 10.7
+z = [63, 64.6]
+look = "rust"
+# a footway
+road = "sidewalk"
+
+# at every pier, a granite block and a tapering steel tower on it up to the
+# lower chord ("top")
+[[pier.part]]
+kind = "prism"
+ring = { rect = [12, 24] }
+z = [0, 9]
+look = "granite"
+
+[[pier.part]]
+kind = "loft"
+ring = { rect = [9, 16] }
+upper = { rect = [5, 10] }
+z = [9, "top"]
+
+# the pier's tower, a lattice tapering up
+[pier.part.lattice]
+panel = 8
+posts = true
+diagonals = "x"
+radius = { chord = 0.5, web = 0.25 }
+look = "rust"
+
+# the lower chord's knots [x, z]: 37.8 m at the piers and in the 160 m spans,
+# 50.9 m under the suspended spans, 49.6 m at the anchor piers
+[truss]
+y = [-4.6, 4.6]
+lower = [
+  [-471.5, 49.6],
+  [-410.2, 37.8],
+  [-355.2, 50.9],
+  [-298.2, 50.9],
+  [-243.2, 37.8],
+  [-83.2, 37.8],
+  [-28.2, 50.9],
+  [0, 50.9],
+  [28.2, 50.9],
+  [83.2, 37.8],
+  [243.2, 37.8],
+  [298.2, 50.9],
+  [355.2, 50.9],
+  [410.2, 37.8],
+  [471.5, 49.6],
+]
+panel = 20
+posts = true
+diagonals = "x"
+radius = { chord = 0.8, web = 0.5 }
+look = "rust"
+
+# each station [beyond the deck's end, across, height], west then east; the
+# viaduct's depth at the deck and at the ground
+[approach]
+ends = [
+  [[321.4, 0.0, 63.6]],
+  [
+    [594.9, 0.2, 53.0],
+    [619.0, 1.6, 52.5],
+    [641.6, 3.0, 52.0],
+    [665.0, 4.9, 51.6],
+    [687.4, 7.7, 51.1],
+    [709.6, 11.3, 50.7],
+    [731.4, 15.5, 50.2],
+    [755.1, 20.9, 49.8],
+    [780.1, 27.6, 49.3],
+    [806.1, 36.0, 48.8],
+  ],
+]
+look = "rust"
+depth = [5, 2]
+truss = { panel = 15, posts = true, diagonals = "v", radius = { chord = 0.5, web = 0.3 }, look = "rust" }
+piers = { every = 30, size = 2, look = "rust" }

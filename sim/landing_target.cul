@@ -1,0 +1,157 @@
+# The landing a skilled pilot aims at, set
+# in one place: the scripted bot flies it (pilots/bot.cul), the debrief
+# tells it (sim/debrief.cul), the landing tests grade by it
+# (tests/lib/landing.cul).
+#
+#   t = landing_target(ac, gust_spread_kt)
+#   flare_s(ac, path_deg)     the flare's time constant down a path
+#
+# `ac` is the aircraft's table; `gust_spread_kt` the gusts the pilot
+# expects at the arrival (kt over the mean wind: sim/wind.cul's
+# `gust_spread_kt`, 0 in steady air). The table's [pilot] says how its
+# landing is flown: the touchdown aimed at and the fastest a skilled one is,
+# over VS0, and whether the flare holds the aircraft off down to the stall
+# (the trainer: the normal landing of the Airplane Flying Handbook) or flies
+# it onto the runway with no float (the jet: its ground effect would float
+# it hundreds of metres). With gusts it is the handbook's
+# turbulent air approach and landing: the approach speed and the touchdown
+# speeds a half of the gusts higher, no float, and the nose wheel only not
+# first. The numbers are what the aircraft and the model give; nothing
+# here is a copy of them.
+
+import fdm from './fdm.cul'
+import units from './units.cul'
+
+# The wheels' "few inches" over the runway (m): where a held-off flare
+# aims its sink to vanish (the trainer's table), and in turbulent air as
+# far below it at the least, flown on, not floated
+let HOLD_OFF_M = 0.1
+# The nose wheel this far (m) off the runway when the mains touch
+let NOSE_UP_M = 0.15
+# The flare begins FLARE_S from the hold-off at the sink the wheels come
+# down at, at FLARE_REF_KT on a FLARE_REF_DEG path: some 15 ft up, where
+# the Airplane Flying Handbook begins the round out (10 to 20 ft). At
+# another approach speed or down another path (a PAPI's 2.95 to 3.2 deg)
+# the time is the one that begins it at the same height: begun higher on a
+# steeper path, it lands harder (the trainer at TEB 24's 3.2 deg in a 15 kt
+# crosswind, 123 fpm against 102 at 3).
+let FLARE_S = 2.8
+let FLARE_REF_KT = 60.0
+let FLARE_REF_DEG = 3.0
+# the slowest sink (m/s) the flare's beginning is reckoned from
+let FLARE_SINK_MIN = 0.3
+# the wheels' height (m) the flare cue is armed above: 100 ft, over where a
+# flare begins at any sink short of a dive's (FlareCue)
+let CUE_ARM_M = 100.0 * units.FT
+
+# What the landing aims at, as numbers:
+#   gusty             gusts are expected: the turbulent air technique, which
+#                     flies the aircraft onto the runway with no float
+#   vs0_kt            the stall at full flap: the table's approach speed is
+#                     `approach_per_vs0` times it (tests/sim/test_performance.cul
+#                     checks it against the model's minimum steady speed)
+#   approach_kt       the speed it flies the final at (KIAS)
+#   touch_kt          the speed it aims to touch down at: the table's
+#                     `touch_per_vs0` times VS0
+#   fast_kt           the fastest a touchdown may be and still be skilled:
+#                     its `fast_per_vs0` times VS0
+#   flare_aim_m       the wheels' height (m) the flare's sink is aimed to
+#                     vanish at (pilots/bot.cul `flare`): the table's
+#                     `flare_aim_m`, a few inches above the runway to hold
+#                     off, below it to fly on; in gusts HOLD_OFF_M below at
+#                     the most
+#   holds_off         whether it floats down to the stall and holds the nose
+#                     wheel off as it slows: the flare's aim above the runway
+#   nose_up_m         how far up the nose wheel is when the mains touch (m),
+#                     at least: `nose_up_deg` is the pitch that gives it
+#   stall_warning_deg the angle of attack the stall warning begins at with
+#                     full flap, the lowest of any flap setting (deg)
+#   alpha_max_deg     the highest the nose may take the angle of attack where
+#                     the bot holds a climb or sink rate at full flap: the
+#                     warning, less what a lull of half the gusts would add at
+#                     the touchdown speed (the lift over the angle of no lift
+#                     goes with the speed squared)
+fn landing_target(ac, gust_spread_kt) {
+  let half = 0.5 * gust_spread_kt
+  let vs0_kt = ac.pilot.approach_kt / ac.pilot.approach_per_vs0
+  let gusty = gust_spread_kt > 0.0
+  let nose_up_m = gusty ? 0.0 : NOSE_UP_M
+  let warning = ac.stall_warning_alpha * units.R2D
+  let zero_lift = -(ac.cl0 + ac.cl_flap) / ac.cl_a * units.R2D
+  let kept = (1.0 - half / vs0_kt) ** 2
+  let flare_aim_m = gusty
+    ? Math.min(ac.pilot.flare_aim_m, -HOLD_OFF_M)
+    : ac.pilot.flare_aim_m
+  {
+    gust_spread_kt: gust_spread_kt,
+    gusty: gusty,
+    vs0_kt: vs0_kt,
+    approach_kt: ac.pilot.approach_kt + half,
+    touch_kt: ac.pilot.touch_per_vs0 * vs0_kt + half,
+    fast_kt: ac.pilot.fast_per_vs0 * vs0_kt + half,
+    flare_aim_m: flare_aim_m,
+    holds_off: flare_aim_m > 0.0,
+    nose_up_m: nose_up_m,
+    nose_up_deg: ac.nose_up_deg(nose_up_m),
+    stall_warning_deg: warning,
+    alpha_max_deg: zero_lift + (warning - zero_lift) * kept,
+  }
+}
+
+# The flare's time constant (s; pilots/bot.cul) of the aircraft `ac` down a
+# path of `path_deg` (world/runways.cul's path_deg, or a style's): FLARE_S
+# at its table's approach speed down FLARE_REF_DEG, the time that begins
+# the flare at the same height down any other. The bot flares by it and
+# the guide's cue shows where (pilots/session.cul), both down the arrival's.
+fn flare_s(ac, path_deg) {
+  FLARE_S *
+    FLARE_REF_KT /
+    ac.pilot.approach_kt *
+    Math.tan(FLARE_REF_DEG * units.D2R) /
+    Math.tan(path_deg * units.D2R)
+}
+
+# The wheels' height (m) a flare of time constant `flare_s` (`flare_s`'s,
+# or a style's) begins at, coming down at `sink` m/s: FLARE_S from the
+# hold-off at that sink, as the bot begins it (pilots/bot.cul) and the
+# approach guide cues it. A sink slower than
+# FLARE_SINK_MIN counts as that, so a level float still has a height.
+fn flare_begins_m(flare_s, sink) {
+  HOLD_OFF_M + flare_s * Math.max(sink, FLARE_SINK_MIN)
+}
+
+# The guide's flare cue: on from the step a descent comes
+# down through where the flare begins (`flare_begins_m`, the bot's), until the
+# wheels touch or climb above CUE_ARM_M again (a go-around). It is armed only
+# above CUE_ARM_M, so a takeoff, a bounce and a float in the flare do not
+# bring it; and once on it stays as the flare slows the sink.
+#
+#   let cue = FlareCue(flare_s(ac, rwy.path_deg))
+#   cue.step(o)    after each step
+#   cue.on         whether it shows
+class FlareCue {
+  new(@flare_s) {
+    @armed = false
+    @on = false
+  }
+
+  step(o) {
+    let ground = fdm.supported(o)
+    if ground || o.wheel_h > CUE_ARM_M {
+      @armed = !ground
+      @on = false
+    } else if @armed &&
+        o.vs < 0.0 &&
+        o.wheel_h < flare_begins_m(@flare_s, -o.vs) {
+      @on = true
+    }
+  }
+}
+
+# Whether a touchdown with the nose wheel `nose_h` m above the ground when
+# the mains touch is mains first by `target`
+fn mains_first(target, nose_h) {
+  nose_h >= target.nose_up_m
+}
+
+export {HOLD_OFF_M, NOSE_UP_M, landing_target, flare_s, flare_begins_m, FlareCue, CUE_ARM_M, mains_first}

@@ -1,0 +1,492 @@
+# The devices read as actions: once a frame, `poll` reads a view through
+# each device's bindings (bindings.cul), and a pilot then asks by action
+# (bindings.ACTIONS), not by key: is it held, was it pressed (taken once),
+# where is its axis.
+#
+# The view is anything with Scene's input methods (culebra docs stdlib
+# Scene, "Input"): key, key_pressed, pad_available, pad_axis, pad,
+# pad_pressed, joy_count, joy_guid, joy_axis, joy, joy_hat. A Scene view is
+# one as it is; canvas.cul makes Canvas one, script.cul a script.
+#
+# The mouse is a stick of its own (mouse.cul), held here but not read into
+# the actions: only the hand pilot reads it, so no menu is moved by it. Its
+# file (devices/mouse.toml) gives only the way its wheel turns.
+#
+# The keyboard is always read, the gamepad when one is connected, and one
+# joystick: the device `joy` names by its place in the view's list, or by
+# default the first of a known model (a file in devices/ with its USB ids),
+# or the first of any when no gamepad is connected. The joystick list holds
+# the gamepads too, without saying which entry they are, so with a pad in
+# hand an unknown joystick is read only when asked for by `joy`. A
+# joystick's axis row past the axes the device has is not read (culebra
+# reads a missing axis as 0, a lever's half travel).
+#
+# A key is owned, from the frame it goes down until it comes up, by the
+# row naming the most of the modifiers held as it went down (the longest
+# match, as an OS or an editor takes a key): Shift+E is the full throttle,
+# not E's throttle up as well, and a modifier pressed or let go of while
+# the key is held changes nothing (S held, then Shift, still springs back).
+
+import bindings from './bindings.cul'
+import mousem from './mouse.cul'
+
+# How fast the flight's time may go against the player's:
+# 1 is the player's own
+let RATES = [1, 2, 4, 8]
+
+# The pad's left stick is also the menus' cross (their rows are fixed:
+# bindings.cul's MENU): pushed past MENU_STICK_ON of its travel it presses
+# the way it leans, and stays that way until it falls back under
+# MENU_STICK_OFF, so a flick is one step and a hand's tremor near the edge
+# is not many
+let MENU_STICK_ON = 0.6
+let MENU_STICK_OFF = 0.4
+
+# The rate `by` places along RATES from `rate` (one of them), held at the
+# ends
+fn rate_by(rate, by) {
+  let at = RATES.index_of(rate)
+  throw "no rate {rate}: one of {RATES}" if at < 0
+  RATES[Math.clamp(at + by, 0, RATES.size() - 1)]
+}
+
+# An axis row (devices/gamepad.toml), taken in once, its fields left out as
+# bindings.AXIS_FIELDS has them: shape(raw) is a raw value -1..1 past the
+# dead zone, curved and scaled (the most the stick gives: a thumb's whole
+# travel for part of the surface's), or 0..1 for a half axis; follow(v, dt) is the
+# value moved toward a shaped `v` by at most `max_rate` a second (none: at
+# once), so a thumb's flick reaches the surface as a hand's quick move
+class Axis {
+  new(row) {
+    let field = |f| bindings.field(row, f)
+    @axis = row.axis
+    @reverse = field('reverse')
+    @half = field('half')
+    @dz = to_float(field('dead_zone'))
+    @curve = to_float(field('curve'))
+    @scale = to_float(field('scale'))
+    let rate = field('max_rate')
+    @max_rate = rate == nil ? nil : to_float(rate)
+    @value = 0.0  # what the last follow gave
+  }
+
+  # The value toward the shaped `v`, `dt` (the player's seconds) after the
+  # last follow
+  follow(v, dt) {
+    @value = @max_rate == nil
+      ? v
+      : Math.clamp(v, @value - @max_rate * dt, @value + @max_rate * dt)
+    @value
+  }
+
+  # At rest from the next follow on (its device no longer read: unplugged,
+  # or another picked)
+  rest() {
+    @value = 0.0
+  }
+
+  # Where `was` (this axis's row before a reload) had followed to, taken on,
+  # so a row changed in flight goes on from where the surface stands
+  carry(was) {
+    @value = was.value
+  }
+
+  shape(raw) {
+    let x = @reverse ? -raw : raw
+    if @half {
+      let v = Math.clamp((x + 1.0) / 2.0, 0.0, 1.0)
+      return @scale * (Math.max(v - @dz, 0.0) / (1.0 - @dz)) ** @curve
+    }
+    let m = Math.abs(x)
+    m <= @dz
+      ? 0.0
+      : @scale * (x > 0.0 ? 1.0 : -1.0) * ((m - @dz) / (1.0 - @dz)) ** @curve
+  }
+}
+
+# A device's rows as (action, read) pairs, ready for each frame: a button,
+# an Axis, or a hat's bit with the key it is remembered by between polls.
+# With `axis_count` (a joystick's), the axis rows past its axes are left
+# out, and `dropped` says which.
+class Device {
+  new(@binds, *, @axis_count = nil) {
+    @buttons = self.pairs('buttons', |b| b)
+    let axes = self.pairs('axes', |r| Axis(r))
+    let fits = |(_, a)| @axis_count == nil || a.axis < @axis_count
+    @axes = axes.filter(fits)
+    @dropped = axes
+      .filter(|p| !fits(p))
+      .map(|(
+        action,
+        a,
+      )| "{self.name}: axes.{action}: axis {a.axis} past the device's {@axis_count} axes, passed over")
+    @hat = self.pairs('hat', |d| (bindings.HAT_BITS[d], "hat {d}"))
+  }
+
+  pairs(table, read) {
+    mut out = []
+    for action, ins in @binds.rows(table) {
+      for i in ins {
+        out.push((action, read(i)))
+      }
+    }
+    out
+  }
+
+  get name() {
+    @binds.device
+  }
+
+  # What was passed over in the file and in the axis rows
+  get warnings() {
+    @binds.warnings + @dropped
+  }
+
+  # Each of its axes on from where the same action's on the same axis stood
+  # in `was` (the device as read before a reload, nil when none): the
+  # surfaces held do not drop as a row changes in flight. Itself.
+  carry(was) {
+    return self if was == nil
+    for (action, a) in @axes {
+      let old = was.axes.find(|(b, o)| b == action && o.axis == a.axis)
+      a.carry(old[1]) if old != nil
+    }
+    self
+  }
+
+  # Its axes at rest, once it is no longer read
+  rest() {
+    for (_, a) in @axes {
+      a.rest()
+    }
+  }
+}
+
+class Input {
+  new(*, dir = nil, joy = nil) {
+    @dir = dir
+    @joy = joy
+    @mouse = mousem.MouseStick()
+    # the joysticks' warnings given, when picked, by GUID and text: each
+    # told once, not again after a reload (a changed file's new one is);
+    # two warnings of the same text on one joystick are told once
+    @told = Set()
+    @gamepad = nil    # the pad's Device (reload)
+    @models = {}      # joystick GUID -> its Device, made when first seen
+    @joy_guid = nil   # the joystick read at the last poll
+    @joy_index = nil  # and its place in the view's list
+    self.reload()
+    @on = Set()
+    @hits = Set()
+    @values = {}
+    @joy_was = Set()  # the joystick's buttons and hat keys held last poll
+    @present = []
+    # the device of the menus' rows touched last: 'keyboard' or 'gamepad' (a
+    # joystick has no menu rows, so touching one changes nothing)
+    @last = 'keyboard'
+    @pad_off = nil    # the pad's axes off rest at the last poll, nil with no pad
+    @menu_lean = nil  # the menu row the left stick holds, nil when it rests
+    # the flight's seconds to the player's (RATES), set by whoever runs the
+    # steps (ui/play.cul): the keys are held for the player's time, so the
+    # hands move by it whatever the rate (input/pilot.cul)
+    @rate = 1
+  }
+
+  # Read the devices again from their files (after the player changed one).
+  # The keyboard's and the pad's warnings start again: what is passed over
+  # now is told once; a joystick's are told once each, from when it is read.
+  # The joysticks seen are read again at once, to the axes each has, and the
+  # one read stays read: between two polls every device's Bindings are
+  # there (binds), as they were.
+  reload() {
+    @warnings = []  # what was passed over, not yet taken
+    @keyboard = self.device('keyboard')
+    # its axes on from where they stood (Device.carry)
+    @gamepad = self.device('gamepad').carry(@gamepad)
+    # the mouse's file holds its wheel's way alone (bindings.cul)
+    @mouse_binds = self.device('mouse').binds
+    let wheel = @mouse_binds.rows('axes').get('trim_rate', [])
+    @mouse.reverse_wheel(!wheel.empty() && bindings.field(wheel[0], 'reverse'))
+    @owners = {}  # a key held -> the actions it went down as
+    # per key, its rows as (key, action, modifiers)
+    @chords = @keyboard.buttons.map(|(action, input)| {
+      let (mods, key) = bindings.chord(input)
+      (key, action, mods)
+    }).group_by(|(key, _, _)| key)
+    let seen = @models
+    @models = {}
+    for guid, d in seen {
+      @models[guid] = self.joy_device(guid, d.axis_count).carry(d)
+    }
+    # the keyboard's keys read, modifiers too (to show those held)
+    @keys = []
+    for _, rows in @chords {
+      for (key, _, mods) in rows {
+        for k in mods + [key] {
+          @keys.push(k) unless @keys.contains(k)
+        }
+      }
+    }
+  }
+
+  # What was passed over in the player's files or a device's rows since the
+  # last take, consumed
+  take_warnings() {
+    return @warnings if @warnings.empty()
+    let out = @warnings
+    @warnings = []
+    out
+  }
+
+  # The devices read at the last poll: 'keyboard', 'gamepad' and the
+  # joystick's file ('ta320', 'joystick')
+  get devices() {
+    @present
+  }
+
+  # Once a frame, `dt` the player's seconds since the last (the axes' most
+  # travel a second, Axis.follow). A press not taken by the next poll is gone.
+  poll(view, dt) {
+    @on = Set()
+    @hits = Set()
+    @values = {}
+    @present = ['keyboard']
+    # a key going down (or first seen held) takes the rows whose modifiers
+    # are all held, of those the ones naming the most, until it comes up
+    let mods_on = bindings.MODIFIERS.filter(|m| view.key(m))
+    let fits = |(_, _, mods)| mods.all(|m| mods_on.contains(m))
+    for key, rows in @chords {
+      let (held, pressed) = (view.key(key), view.key_pressed(key))
+      @last = 'keyboard' if pressed
+      if pressed || held && !@owners.has(key) {
+        let fit = rows.filter(fits)
+        let most = fit.reduce(0, |n, (_, _, mods)| Math.max(n, mods.size()))
+        @owners[key] = fit
+          .filter(|(_, _, mods)| mods.size() == most)
+          .map(|(_, action, _)| action)
+      }
+      let owners = @owners.get(key, [])
+      for action in owners {
+        @on.add(action) if held
+        @hits.add(action) if pressed
+      }
+      @owners.remove(key) unless held
+    }
+    # the joystick first: where its axis is deflected, it wins over the pad's
+    let stick = self.joystick(view)
+    let guid = stick?[2]
+    # one no longer read comes back from rest, not from where it was left
+    @models.get(@joy_guid, nil)?.rest() if guid != @joy_guid
+    @joy_guid = guid
+    @joy_index = stick?[0]
+    if stick != nil {
+      let (i, dev, _) = stick
+      @present.push(dev.name)
+      let now = Set()
+      for (action, b) in dev.buttons {
+        continue unless view.joy(b, i)
+        now.add(b)
+        @on.add(action)
+        @hits.add(action) unless @joy_was.contains(b)
+      }
+      let bits = view.joy_hat(0, i)
+      for (action, (bit, k)) in dev.hat {
+        continue unless bits & bit != 0
+        now.add(k)
+        @on.add(action)
+        @hits.add(action) unless @joy_was.contains(k)
+      }
+      @joy_was = now
+      for (action, a) in dev.axes {
+        self.axis_in(action, a.follow(a.shape(view.joy_axis(a.axis, i)), dt))
+      }
+    } else {
+      @joy_was = Set()
+    }
+    if view.pad_available() {
+      @present.push('gamepad')
+      for (action, b) in @gamepad.buttons {
+        @on.add(action) if view.pad(b)
+        if view.pad_pressed(b) {
+          @hits.add(action)
+          @last = 'gamepad'
+        }
+      }
+      # a stick or a trigger touches the pad as it leaves rest, not while it
+      # stays off it (a stick drifting past its dead zone, a trigger read as
+      # 0 until first pulled), as a button does as it goes down
+      let off = []
+      for (action, a) in @gamepad.axes {
+        let v = a.shape(view.pad_axis(a.axis))
+        off.push(a.axis) if v != 0.0 && !off.contains(a.axis)
+        self.axis_in(action, a.follow(v, dt))
+      }
+      self.stick_menu(view)
+      let left_rest = @pad_off != nil && off.any(|x| !@pad_off.contains(x))
+      @last = 'gamepad' if left_rest
+      @pad_off = off
+    } else {
+      @gamepad.rest()
+      @menu_lean = nil
+      @pad_off = nil
+      @last = 'keyboard'
+    }
+  }
+
+  # The pad's left stick as the menus' cross: the row of the way it leans
+  # most, pressed as it passes MENU_STICK_ON, held until under MENU_STICK_OFF
+  stick_menu(view) {
+    let (x, y) = (view.pad_axis('lx'), view.pad_axis('ly'))
+    let lean = Math.max(Math.abs(x), Math.abs(y))
+    let row = cond {
+      lean > MENU_STICK_ON &&
+        Math.abs(y) >= Math.abs(x) => y < 0.0 ? 'menu_up' : 'menu_down',
+      lean > MENU_STICK_ON => x < 0.0 ? 'menu_left' : 'menu_right',
+      lean > MENU_STICK_OFF => @menu_lean,
+      _ => nil,
+    }
+    if row != nil {
+      @on.add(row)
+      @hits.add(row) if row != @menu_lean
+    }
+    @menu_lean = row
+  }
+
+  axis_in(action, v) {
+    let was = @values.get(action, 0.0)
+    @values[action] = v if was == 0.0
+  }
+
+  # (index, Device, GUID) of the joystick read, or nil (see the top)
+  joystick(view) {
+    let n = view.joy_count()
+    let pick = if @joy != nil {
+      @joy < n ? @joy : nil
+    } else {
+      let known = iota(n).find(|i| self.model(view, i).name != 'joystick')
+      known ?? (n > 0 && !view.pad_available() ? 0 : nil)
+    }
+    return nil if pick == nil
+    let guid = view.joy_guid(pick)
+    let dev = self.model(view, pick)
+    # its warnings once it is read, not while the list is searched
+    for w in dev.warnings {
+      let id = "{guid} {w}"
+      continue if @told.contains(id)
+      @told.add(id)
+      @warnings.push(w)
+    }
+    (pick, dev, guid)
+  }
+
+  # The Device the joystick at `i` reads, made when its model is first seen,
+  # to the axes it has
+  model(view, i) {
+    let guid = view.joy_guid(i)
+    @models[guid] ??= self.joy_device(guid, view.joy_axes(i))
+    @models[guid]
+  }
+
+  # The Bindings `b` (one of binds') changed by the player: saved to the
+  # player's folder and read again (reload), so the flight reads the new
+  # rows and the file is their one source. With no folder (a script's) the
+  # change stays in `b`, unread by the devices.
+  keep(b) {
+    return if @dir == nil
+    b.save(@dir)
+    self.reload()
+  }
+
+  # The Device of the joystick `guid`, its model's file with the player's
+  # changes, to its `axis_count` axes
+  joy_device(guid, axis_count) {
+    Device(bindings.Bindings.load(bindings.model(guid), dir: @dir), axis_count:)
+  }
+
+  # A device's file with the player's changes, its warnings told
+  device(name) {
+    let d = Device(bindings.Bindings.load(name, dir: @dir))
+    @warnings += d.warnings
+    d
+  }
+
+  held(action) {
+    @on.contains(action)
+  }
+
+  # A press of the action this frame, consumed
+  take(action) {
+    let hit = @hits.contains(action)
+    @hits.remove(action) if hit
+    hit
+  }
+
+  # The action neither pressed nor held this frame: its input is read
+  # another way now (beside)
+  drop(action) {
+    @hits.remove(action)
+    @on.remove(action)
+  }
+
+  # The flight's actions bound, on the keyboard or the pad, to an input one
+  # of `actions` is bound to as well (the autopilot list's: the pad's A, B,
+  # X and Y), for the reader of `actions` to drop while it reads them
+  beside(actions) {
+    mut out = Set()
+    for device in ['keyboard', 'gamepad'] {
+      let ins = actions.flat_map(|a| self.inputs(device, a)).to_set()
+      for a in bindings.ACTIONS {
+        continue if bindings.OVERLAID.contains(a) || actions.contains(a)
+        out.add(a) if self.inputs(device, a).any(|i| ins.contains(i))
+      }
+    }
+    out
+  }
+
+  # The action's axis (-1..1, or 0..1 for a half axis), nil when no device
+  # read binds it
+  axis(action) {
+    @values.get(action, nil)
+  }
+
+  # The mouse's stick (mouse.cul), polled by whoever flies the hands
+  get mouse() {
+    @mouse
+  }
+
+  # 'keyboard' or 'gamepad': the one of the two touched last (a key or a
+  # button pressed, a stick or a trigger leaving rest), the keyboard until
+  # then and while no pad is connected
+  get last() {
+    @last
+  }
+
+  # The bindings read for a kind of device (bindings.kind): 'keyboard',
+  # 'gamepad', 'mouse', or 'joystick' for the one read at the last poll
+  # (nil when none was), each its defaults with the player's changes
+  # (bindings.cul)
+  binds(kind) {
+    match kind {
+      'keyboard' => @keyboard.binds,
+      'gamepad' => @gamepad.binds,
+      'mouse' => @mouse_binds,
+      'joystick' => @models.get(@joy_guid, nil)?.binds,
+      _ => throw "no device kind {kind}: keyboard, gamepad, mouse or joystick",
+    }
+  }
+
+  # The view's index of the joystick read at the last poll, nil when none
+  # was (the assignment screen reads that device itself)
+  get joy_index() {
+    @joy_index
+  }
+
+  # The inputs that press `action` on 'keyboard' or 'gamepad', as its file
+  # names them ('space', 'shift+e', 'a')
+  inputs(device, action) {
+    let d = device == 'gamepad' ? @gamepad : @keyboard
+    d.buttons.filter(|(a, _)| a == action).map(|(_, input)| input)
+  }
+}
+
+export {Input, Device, Axis, rate_by}

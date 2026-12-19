@@ -1,0 +1,34 @@
+args = []
+culebra = "culebra 0.10.0 (vm+jit)"
+machine = "Linux x86_64"
+rewrites = []
+tool = "tools/surfaces.cul"
+
+[cache]
+
+[code]
+"sim/units.cul" = "c037b8bb72dccf856cfdb1312ec5be9391bb114447919188d420ed5645a63a96"
+"tools/lib/clip.cul" = "d5d35405e941e4ee2bf72e475b5e59238af7d9296ecefd5673469fbb37b18e47"
+"tools/lib/common.cul" = "52e42d4ec01957dc542163ada77695b72a232be2da80ba3b83b1cdb689dc05a9"
+"tools/lib/notes.cul" = "db7e2f6ef864e02eb6e0e8d8132d429e29c6f10bbb8b09025e7aa3ddb3df536e"
+"tools/lib/polygons.cul" = "c323aaf064784bd6935cf21d6f873a657510c98674d60c5b7974eab9acabe0ef"
+"tools/lib/tiled.cul" = "b4c3b2a75942d94ebee03e6ae26619edea725e6a0f46bb2d091539ead7148771"
+"tools/surfaces.cul" = "9ccae626070b05288575a117b0bb1ec7371f55b9d80df8704a4c09a29df673f8"
+"world/area.cul" = "5d3ba2302b66be2fc89c4c0f35e5d4d28c88d6393dccb1a57b33074a61fc5480"
+"world/data.cul" = "0cbac0a3dca85c0ca5eff59f22cecf49ef548ee243b0a0098f9ccaa1db676a25"
+"world/data_dir.cul" = "d1c5cd19bce7562a6b252ec842eb2ec005a5ab717530c18fb2f306ac09f217ca"
+"world/geo.cul" = "f22d2b51c8947752f4460526f7c6d150f302652f208f74d3e161b2bd2e38e365"
+"world/polygon.cul" = "5650f09c51a2e949cc3af9d41b418ab79fd3f72ad4691107ac6807f2d3f25129"
+"world/runways.cul" = "e812a2b68cf0483e3d4dcd375b8248a4a9576f5867f1d14f7a301de19d82c15a"
+"world/surfaces.cul" = "6d71bfb992faffc0a3b874f5919af02db7a842a7c730796f50c0e3a9706a9efb"
+"world/terrain.cul" = "eacd3d613f3846eaebf31ca0c47ba3f8e1dd89b44f7fcf5af3bca5a26861101a"
+
+[inputs]
+"world/data/rofa.toml" = "toml cff52f624cf3df4574b10ef7dd39f66e62bbec3012ffbbf9e6cc85085300730d"
+"world/data/runways.toml" = "toml 646a734dd304add4a530e66cca323d71f915235ba2bf51dab7a96b7344790ec0"
+"world/data/terrain.bin" = "4767a85f6e62e48d8d1031c08cab412e84476be2"
+"world/data/water.bin" = "a0cfffec4010461b4b823c4ffc6f9d604d254612"
+
+[outputs]
+"world/data/surfaces.bin" = "8eb04b68678b9326837d69f6d50f81e9bf8b94d9"
+"world/data/surfaces.meta.toml" = "toml 363b7ebb98f91a9d25b31dfcd6780d9dce3e5d661bf9b27cb344b60f4fca79d5"

@@ -1,0 +1,361 @@
+# The licence of each file that goes public, and of each file of an ny
+# package, and the NOTICE.md that says them with the
+# credits the data asks for.
+#
+#   culebra dev/licences.cul [--root DIR] [--write]
+#       check that every file dev/lib/public.cul calls public has one
+#       licence, and that NOTICE.md says what it should (--write writes it);
+#       print each problem, exit 1 if any
+#   culebra dev/licences.cul [--root DIR] --package NY
+#       the same of ny package NY's data/ (world/data/ as it was put there),
+#       and put LICENSE and that package's NOTICE.md beside it
+#
+# A file gets its licence from one of two places, never both:
+#
+# - What a tool bakes (an output of a ledger in tools/bakes/, git's or this
+#   checkout's): from the downloads it is made of, near or far (the tools it
+#   follows, tests/lib/ledgers.cul graph). If any is under the ODbL, a
+#   database is too, and an image of it (.png), drawn in our palette and
+#   patterns, is a work produced from it, all rights reserved; else all
+#   rights reserved. Which licence a download is under is the source tables'
+#   (a README.md table with a Downloads column: the downloads' paths in the
+#   cache, as prefixes, and the licence's id first in its Licence column).
+# - Any other file: the rows of the README.md tables that start with a
+#   Files column and have a Licence column: the files as patterns from the
+#   README's folder (* within a name, ** across folders), the licence's id
+#   first in the Licence column. Every row that matches a file says the
+#   same.
+#
+# A table with a Credit column gives NOTICE.md a credit from each row that
+# has one.
+
+import pub from 'lib/public.cul'
+import ledgers from '../tests/lib/ledgers.cul'
+import order from '../tests/lib/order.cul'
+
+# The licences a file or a download may be under, by id, as NOTICE.md
+# names them
+let LICENCES = {
+  'MIT': 'The MIT License, in `LICENSE`.',
+  'reserved': 'All rights reserved: our own art, sounds and data, and the pictures we drew of the data. Copy them only to run or share the game as it is.',
+  'ODbL-1.0': 'The Open Database License 1.0 (https://opendatacommons.org/licenses/odbl/1-0/): databases made from OpenStreetMap and Overture data, offered under it, with the credits below.',
+  'OFL-1.1': 'The SIL Open Font License 1.1, in `render/art/fonts/OFL.txt`.',
+  'public-domain': 'In the public domain: works of the US Government.',
+  'open': 'Given with no restriction on its use, with the credits below.',
+}
+
+let CELL_CODE = Regex.compile('`([^`]+)`')
+# a credit's words, when its cell quotes them and says more
+let QUOTED = Regex.compile('^"([^"]+)"')
+let NOTICE = 'NOTICE.md'
+# where a package's data/ is in the repository
+let WORLD_DATA = 'world/data/'
+
+# Of `paths` (under `root`), the ones git ignores, as a set
+fn ignored_of(root, paths) {
+  let r = Proc.run(
+    ['git', '-C', root, 'check-ignore', '--no-index', '--stdin', '-z'],
+    input: paths.map(|p| "{p}\x00").join(''),
+  )
+  throw "git check-ignore: {r.stderr}" unless r.code == 0 || r.code == 1
+  r.stdout.split("\x00").filter(|p| !p.empty()).to_set()
+}
+
+# Glob `pattern` as a regex over whole paths: * within a name, ** across
+# folders
+fn glob(pattern) {
+  mut out = '^'
+  mut i = 0
+  while i < pattern.size() {
+    let c = pattern.slice(i, i + 1)
+    if pattern.slice(i, i + 3) == '**/' {
+      out += '(.*/)?'
+      i += 3
+    } else if pattern.slice(i, i + 2) == '**' {
+      out += '.*'
+      i += 2
+    } else if c == '*' {
+      out += '[^/]*'
+      i += 1
+    } else {
+      out += Regex.escape(c)
+      i += 1
+    }
+  }
+  Regex.compile(out + '$')
+}
+
+fn cells(line) {
+  let parts = line.trim().split('|').map(|s| s.trim())
+  parts.slice(1, parts.size() - 1)
+}
+
+# The tables of the markdown `text`: each {head, rows} of its cells
+fn tables(text) {
+  let out = []
+  mut table = nil
+  for line in text.lines() {
+    if !line.trim().starts_with('|') {
+      table = nil
+    } else if table == nil {
+      table = {head: cells(line), rows: []}
+      out.push(table)
+    } else if !line.contains('---') || !table.rows.empty() {
+      let row = cells(line)
+      table.rows.push([
+        ...row,
+        ...repeat(Math.max(0, table.head.size() - row.size()), ''),
+      ])
+    }
+  }
+  out
+}
+
+fn codes(cell) {
+  CELL_CODE.find_all(cell).map(|m| m[1])
+}
+
+# What the README.md files of `readmes` ({path: text}) say: the file rows
+# ({where, pattern, re, licence}), the downloads ({prefix, licence}), the
+# credits ({where, text}), and the problems with them
+fn read_readmes(readmes) {
+  let rows = []
+  let downloads = []
+  let credits = []
+  let problems = []
+  for path in readmes.keys().sorted() {
+    let dir = FS.dirname(path)
+    let base = dir == '.' || dir == '' ? '' : "{dir}/"
+    for t in tables(readmes[path]) {
+      let column = |name| t.head.contains(name) ? t.head.index_of(name) : nil
+      let licence_at = column('Licence')
+      let credit_at = column('Credit')
+      let downloads_at = column('Downloads')
+      let files_table = t.head[0] == 'Files' && licence_at != nil
+      for row in t.rows {
+        let licence = licence_at == nil
+          ? nil
+          : codes(row[licence_at]).get(0, nil)
+        if (files_table || downloads_at != nil) && !LICENCES.has(licence) {
+          problems.push("{path}: the row of {row[0]} names no licence of dev/licences.cul's LICENCES")
+          continue
+        }
+        if files_table {
+          for p in codes(row[0]) {
+            rows.push({
+              where: path,
+              pattern: base + p,
+              re: glob(base + p),
+              licence,
+            })
+          }
+        }
+        if downloads_at != nil {
+          for p in codes(row[downloads_at]) {
+            downloads.push({prefix: p, licence})
+          }
+        }
+        if credit_at != nil && !row[credit_at].empty() {
+          let quoted = QUOTED.find(row[credit_at])
+          credits.push({
+            where: base,
+            text: quoted == nil ? row[credit_at] : quoted[1],
+          })
+        }
+      }
+    }
+  }
+  {rows, downloads, credits, problems}
+}
+
+# The ledgers of the bakes under `root`, git's and this checkout's, by tool
+fn read_ledgers(root) {
+  let out = {}
+  for dir in ["{root}/tools/bakes", "{root}/tools/bakes/here"] {
+    continue unless FS.is_dir(dir)
+    for f in FS.list_dir(dir).filter(|f| f.ends_with('.toml')).sorted() {
+      out[FS.stem(f)] = TOML.parse(FS.read("{dir}/{f}"))
+    }
+  }
+  out
+}
+
+# {path: licence} of what the bakes of `ls` made, given the downloads
+# (read_readmes), and the problems
+fn baked(ls, downloads) {
+  let problems = []
+  let licence_of = |p| {
+    let named = downloads.filter(|d| p.starts_with(d.prefix))
+    if named.empty() {
+      problems.push("{p}: no README.md source table names the download (its Downloads column)")
+      return nil
+    }
+    named.map(|d| d.licence).to_set()
+  }
+  let own = ls
+    .keys()
+    .map(|n| (
+      n,
+      ls[n]
+        .cache
+        .keys()
+        .flat_map(|p| (licence_of(p) ?? Set.new()).to_array())
+        .to_set(),
+    ))
+    .to_object()
+  let before = order.ancestors(ledgers.graph(ls).follow)
+  let odbl = {}
+  for n in ls.keys() {
+    let all = [n, ...before[n]]
+    let shared = all.any(|m| own[m].contains('ODbL-1.0'))
+    for p in ls[n].outputs.keys() {
+      odbl[p] = odbl.get(p, false) || shared
+    }
+  }
+  let out = odbl
+    .keys()
+    .map(|p| (p, odbl[p] && !p.ends_with('.png') ? 'ODbL-1.0' : 'reserved'))
+    .to_object()
+  {licences: out, problems: problems.to_set().to_array().sorted()}
+}
+
+# {path: licence} of `files` (in the repository's paths), and the problems
+fn licences(files, rows, made) {
+  let out = {}
+  let problems = []
+  for f in files {
+    let said = rows.filter(|r| r.re.test(f))
+    if made.has(f) {
+      if said.empty() {
+        out[f] = made[f]
+      } else {
+        problems.push("{f}: baked, so its ledger says its licence, but {said[0].where} says it too")
+      }
+    } else if said.empty() {
+      problems.push("{f}: no licence (a row of a README.md Files table, or a ledger's output)")
+    } else if said.map(|r| r.licence).to_set().size() > 1 {
+      problems.push("{f}: README.md rows say different licences: {said.map(|r| "{r.pattern} {r.licence}").join(', ')}")
+    } else {
+      out[f] = said[0].licence
+    }
+  }
+  {licences: out, problems}
+}
+
+# The text of a NOTICE.md of `got` ({path: licence}), the rows that gave
+# them, the credits, `shown` turning a path into the one the reader has
+fn notice(got, rows, made, credits, shown) {
+  let lines = [
+    '# Notice',
+    '',
+    'What each file is under, and the credits its data asks for.',
+    '`dev/licences.cul` writes this file from the README.md tables and the',
+    "bakes' ledgers.",
+    '',
+  ]
+  # a folder's files of one licence and one kind, all baked, as one line
+  let whole = got.keys().group_by(|p| {
+    let parts = p.split('.')
+    "{FS.dirname(p)}/*.{parts[parts.size() - 1]}"
+  })
+  let by_hand = got.keys().filter(|p| !made.has(p))
+  for id in LICENCES.keys() {
+    let by_rows = rows
+      .filter(|r| r.licence == id && by_hand.any(|p| r.re.test(p)))
+      .map(|r| r.pattern)
+    let by_bakes = whole.keys().flat_map(|k| {
+      let ps = whole[k]
+      let mine = ps.filter(|p| made.has(p) && got[p] == id)
+      mine.size() > 2 && mine.size() == ps.size() ? [k] : mine
+    })
+    let all = [
+      ...by_rows.to_set().to_array().sorted(),
+      ...by_bakes.to_set().to_array().sorted(),
+    ]
+    continue if all.empty()
+    lines.extend(["## `{id}`", '', LICENCES[id], ''])
+    lines.extend(all.map(|p| "- `{shown(p)}`"))
+    lines.push('')
+  }
+  lines.extend(['## Credits', ''])
+  lines.extend(credits.iter().map(|c| "- {c.text}").distinct().collect())
+  lines.push('')
+  lines.join("\n")
+}
+
+fn check(root, ls, files, scope, shown) {
+  let readmes = pub
+    .files(root)
+    .filter(|p| p == 'README.md' || p.ends_with('/README.md'))
+    .map(|p| (p, FS.read("{root}/{p}")))
+    .to_object()
+  let said = read_readmes(readmes)
+  let bakes = baked(ls, said.downloads)
+  let given = licences(files, said.rows, bakes.licences)
+  let credits = said.credits.filter(|c| c.where.starts_with(scope))
+  {
+    problems: [...said.problems, ...bakes.problems, ...given.problems],
+    text: notice(given.licences, said.rows, bakes.licences, credits, shown),
+  }
+}
+
+let args = Args.parse(
+  Sys.argv,
+  {
+    name: 'licences',
+    args: [
+      {
+        name: 'root',
+        type: 'String',
+        default: FS.dirname(FS.dirname(FS.realpath(Sys.script))),
+        doc: 'the repository',
+      },
+      {name: 'write', type: 'Bool', default: false, doc: 'write NOTICE.md'},
+      {
+        name: 'package',
+        type: 'String',
+        default: nil,
+        doc: "an ny package: check its data/ and put LICENSE and NOTICE.md beside it",
+      },
+    ],
+  },
+)
+let root = args.root
+let package = args.package
+
+mut problems = []
+if package == nil {
+  let files = [...pub.files(root), NOTICE].to_set().to_array().sorted()
+  let r = check(root, read_ledgers(root), files, '', |p| p)
+  problems = r.problems
+  let path = "{root}/{NOTICE}"
+  if args.write {
+    FS.write(path, r.text)
+  } else if !FS.exists(path) || FS.read(path) != r.text {
+    problems.push("{NOTICE}: not what dev/licences.cul writes; run it with --write")
+  }
+} else {
+  let data = "{package}/data"
+  let ls = read_ledgers(root)
+  let walked = FS
+    .walk(data)
+    .filter(|p| FS.is_file(p))
+    .map(|p| WORLD_DATA + p.strip_prefix("{data}/"))
+  # what git ignores and no bake makes is not the package's (a .DS_Store)
+  let outputs = ls.keys().flat_map(|n| ls[n].outputs.keys()).to_set()
+  let ignored = ignored_of(root, walked)
+  let r = check(
+    root,
+    ls,
+    walked.filter(|p| outputs.contains(p) || !ignored.contains(p)),
+    WORLD_DATA,
+    |p| p.starts_with(WORLD_DATA) ? "data/{p.strip_prefix(WORLD_DATA)}" : p,
+  )
+  problems = r.problems
+  if problems.empty() {
+    FS.write("{package}/{NOTICE}", r.text)
+    FS.write("{package}/LICENSE", FS.read("{root}/LICENSE"))
+  }
+}
+problems.for_each(|p| println(p))
+Sys.exit(problems.empty() ? 0 : 1)

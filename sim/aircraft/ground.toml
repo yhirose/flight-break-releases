@@ -1,0 +1,24 @@
+# How a tyre rolls and brakes on each kind of ground
+# (world/kinds.cul), as shares of what it does on
+# pavement: an aircraft's [tyres] `roll` and `brake` are on pavement, and
+# every table's tyres take these shares. Not an aircraft: Aircraft.load
+# reads it beside the tables.
+#
+# Grass and dirt is fitted to the C172S POH's notes for a dry grass runway,
+# which add 15% to the takeoff ground roll and 45% to the landing ground roll
+# (tests/sim/test_ground_kind.cul): the rolling resistance, higher on grass,
+# is what lengthens a takeoff; the braking, which grass holds less well,
+# a landing. On the trainer's tyres they come to a rolling coefficient of
+# 0.05 and a braking one of 0.13 over it (0.18 in all), against pavement's
+# 0.02 and 0.35.
+#
+# Water and the obstacles end the flight at the first touch (sim/judge.cul):
+# a kind with no table here is grass to the tyres until then.
+
+[paved]
+roll = 1.0
+brake = 1.0
+
+[open]
+roll = 2.5
+brake = 0.37

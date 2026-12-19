@@ -1,0 +1,933 @@
+# The terrain of the whole area on screen: each 2 km tile of world/area.cul is
+# the mesh of world/data/terrain/<tile>.bin that its distance from the eye
+# calls for (a node every 100, 200 or 400 m; render/ground.cul's TIERS, chosen
+# by render/detail.cul's rule), wearing its own ground image near and its part
+# of a level of the ground afar beyond (world/area.cul's far_place: the farther,
+# the coarser). The sun is baked into the vertices' colours (the standard
+# look). The walls in a tile's mesh (a pier's edge, a sea wall, a
+# dam: world/cut.cul walled) hang from its patch's mesh in one of their own,
+# the pavement's concrete under the same sun.
+#
+# Far off, the tiles go on screen in patches (render/patches.cul): the tiles
+# of a patch that all reach its level of the ground afar are one mesh, each
+# tile's mesh at its own detail, joined, wearing its square of the node of
+# the level its nearest tile calls for. So what is held and drawn is a mesh a
+# patch near and far, a few hundred, not one a tile of the area: every mesh
+# held costs its buffers' pages whatever its size (dev/lib/memory.cul), and
+# every node drawn a draw call.
+#
+# A patch is made when it is called for, and goes on screen in place of what
+# it replaces once it is made (render/patches.cul's settle): its mesh from
+# the tiles' files, and the image its level calls for, so it does not come on
+# coarser than what it replaces. What is not on screen or called for is let
+# go. A start or a warp makes everything at once; after that, a frame spends
+# its share of render/budget.cul's time on, in turn, the images that make the
+# ground on screen finer (coarsest on screen first), the patches called for
+# (a patch begun runs to its end, then the next of render/patches.cul's
+# missing: the holes, then the rest, each nearest first), and the images
+# that only make a patch coarser: a ground image is some 4 ms to read,
+# decode and upload (Mac), so it is brought up one step at a time (fetch).
+# The patches that wear a node of the ground afar share its image, and an image
+# goes with the last that wears it, so what is held follows the eye, not the
+# size of the area. The top level, one small image of the whole area, is held
+# from the start.
+#
+# A tile near the eye (render/ground.cul's NEAR_UNTIL) is a patch of its own
+# made apart: its ground without the roads and the street trees, and over it
+# the same mesh again for each layer of render/road_field.cul's LAYERS its
+# distance images give it, cut out of them where the roads and the crowns
+# lie: the sidewalks, the streams and crowns, the carriageways, in the
+# order the ground image paints them, each in front of the last by a unit
+# (render/depth.cul's road_layer). Those images are
+# its own, held by the patch made so, not by its spot. Over them lie its
+# roads' lane markings (render/road_marks.cul), and on them stand its street
+# trees (render/standing_trees.cul), each made on its mesh some half a
+# millisecond of work a step (their Builders) once the tile is on screen,
+# joining it when all is made; the paint's images the same for every tile
+# and the bridges' decks (`paint`). The trees standing give way to the
+# crowns' layer by distance (Scene's distance_fade, standing_trees.FADE):
+# near, the trees; farther, the crowns painted under them. A mesh of them
+# is drawn as its distance from the eye calls for (show_trees).
+#
+#   let land = Terrain(view, light, root)    # light: render/daytime.cul's, a time's
+#   (held: a render/patches.cul Held its patches keep what they no longer draw in)
+#   land.choose(eye, fwd)    # every frame, the eye in the world
+#   land.make(until)    # then, until a deadline (render/budget.cul)
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import depth from './depth.cul'
+import art from './ground_art.cul'
+import detail from './detail.cul'
+import fields from './road_field.cul'
+import ground from './ground.cul'
+import landmarks from './landmarks.cul'
+import patches from './patches.cul'
+import pngw from './png.cul'
+import ripples from './ripples.cul'
+import pavement from './pavement.cul'
+import poly from '../world/polygon.cul'
+import road_marks from './road_marks.cul'
+import road_paint from './road_paint.cul'
+import space from './space.cul'
+import shadow from './shadow.cul'
+import standing_trees from './standing_trees.cul'
+import street_trees from './street_trees.cul'
+
+let TOP = area.FAR_LEVELS
+
+class Terrain {
+  # `root` the node its meshes hang from (a node, or the view itself);
+  # `held`, what its patches keep what they no longer draw in (nil: let go
+  # at once)
+  new(@view, @light, root, *, held = nil) {
+    # the images worn, by name: {tex, users}; the top level's for good
+    @images = {}
+    # the images being brought up (fetch), by name: {bytes, img}
+    @coming = {}
+    let top = area.far_name(TOP, 0, 0)
+    while !self.fetch(top) {
+    }
+    self.hold(top)
+    @walls = wall_material(view)
+    @ripples = ripples_texture(view)
+    # the lane markings' materials, by line (road_marks.LINES), which the
+    # bridges' decks wear too (render/buildings.cul); the roads they read, a
+    # tile's when it comes near; the bridges' plans (decks_near), made at the
+    # start rather than in a frame
+    @paint = road_paint.materials(view, GROUND_ANISOTROPY)
+    @roads = data.Tiled('roads.bin')
+    # the street trees, a tile's read when it comes near, and their
+    # materials
+    @trees = data.Tiled('trees.bin')
+    @tree_mats = tree_materials(view)
+    # the near tiles on screen still making their lane markings or trees,
+    # the first first: [{work (a Builder), made (finish's), trees (whether
+    # work is the trees'), meshes (the trees' left to put, once made), put
+    # (those put, hidden till all are)}]
+    @making = []
+    # the made on screen with trees standing (show_trees judges theirs)
+    @treed = []
+    @decks = landmarks.deck_rings().map(|r| {ring: r, box: poly.extent(r)})
+    let finest = ground.runway_tiles()
+    @tiles = area.TILES.map(|k| {
+      let (x0, y0) = area.tile_origin(k)
+      {k, x0, y0, finest: finest.contains(k)}
+    })
+    # by tile: the distance of the eye to it and the tier it should show (an
+    # index of ground.TIERS; -1 not yet chosen)
+    @dist = repeat(@tiles.size(), 0.0)
+    @wanted = repeat(@tiles.size(), -1)
+    # a patch reaches the level of the ground afar its tiles wear, and is
+    # made as its tiles' meshes
+    let tiles = @tiles
+    @quad = patches.Patches(
+      area.TILES,
+      reach: |t| Math.min(ground.TIERS[t].far, patches.TOP),
+      key: |is, ts| iota(is.size())
+        .map(|n| mesh_of(tiles[is[n]], ts[n]))
+        .join(',') +
+        ground.near_mark(ts),
+      held:,
+      size: |m| m.bytes,
+    )
+    # what each patch draws with, by its id: the node its meshes hang from,
+    # made here in a fixed order (Scene draws two nodes at the same distance
+    # in the order they stand in the scene, so where two patches' skirts
+    # meet, the picture does not depend on which changed last; it holds no
+    # mesh itself, so it costs no buffers), its material, its image at each
+    # level from its own up (by name under world/data/; 0 only for a tile),
+    # the level of the image it wears (nil: none) and the one it calls for
+    @spots = {}
+    for p in @quad.all {
+      let (ox, oy, oz) = space.scene(p.cx, p.cy, 0.0)
+      @spots[p.id] = {
+        p,
+        anchor: root.add_node().move(ox, oy, oz),
+        mat: imaged_material(view),
+        names: range(TOP + 1)
+          .map(|f| f < p.g ? nil : image_name(p, f))
+          .collect(),
+        mut level: nil,
+        mut call: 0,
+        # a tile's near materials (near_mats), made when it first comes near
+        mut near: nil,
+      }
+    }
+    @warped = true
+    # the patch being made: {p, key, tiers (by tile of p, what key is made
+    # of), spot, at (its tiles read), joiner or one
+    # (its tile's mesh, a patch of one), colours (by tile read), level (of the
+    # image it holds up for itself; nil not yet)}
+    @job = nil
+  }
+
+  # how wrong the screen is where the terrain most wants making
+  # (render/budget.cul's rank): a HOLE while some of the ground drawn has
+  # nothing on screen yet, else FINER
+  wrong() {
+    @quad.rank()
+  }
+
+  # forget where the eye came from: the next choose() chooses afresh, and
+  # make() makes all it calls for at once; what is kept is let go, and what
+  # is on screen now as it leaves (render/patches.cul's warp)
+  warp() {
+    @warped = true
+    @quad.warp()
+  }
+
+  # Choose each tile's detail for the eye at world `eye` (x, y, z), and the
+  # level of the ground afar each patch drawn calls for.
+  choose(eye, _fwd) {
+    self.show_trees(eye)
+    detail.choose_each(ground.TIERS, @tiles, eye, @wanted, @dist, @warped)
+    # its nearest tile's (a finer level is the coarser's picture, shrunk by
+    # the GPU)
+    for p in @quad.choose(@wanted, @dist) {
+      @spots[p.id].call = p.tiles.map(|i| ground.TIERS[@wanted[i]].far).min()
+    }
+  }
+
+  # Make what choose() called for until the clock reaches `until`
+  # (Time.monotonic seconds; Math.inf: all of it): load ground images, make
+  # patches, and put what is whole on screen.
+  make(until) {
+    let until = @warped ? Math.inf : until
+    @warped = false
+    self.load(until, finer: true)
+    self.make_patches(until)
+    let swap = @quad.settle()
+    for m in swap.hide {
+      m.node.hide()
+    }
+    for m in swap.show {
+      m.node.show()
+    }
+    for m in swap.drop {
+      self.drop_made(m)
+    }
+    if !swap.hide.empty() || !swap.show.empty() || !swap.drop.empty() {
+      self.find_treed()
+    }
+    self.load(until, finer: false)
+  }
+
+  # Load the images the patches on screen call for until the clock reaches
+  # `until`: where the ground is coarsest on screen first, and then, unless
+  # `finer`, what only makes patches coarser, the nearest first.
+  load(until, *, finer) {
+    # the images called for that are not up, by name: {name, f, d, blur,
+    # spots}, the level, the distance of the nearest patch that calls for it,
+    # and the most any of them is too coarse
+    let missing = {}
+    for p in @quad.drawn {
+      let spot = @spots[p.id]
+      # a tile shown near wears its own images, not its spot's
+      if ground.near(p.shown) {
+        self.let_go(spot)
+        # what it keeps wears the spot's image it has let go: made again
+        # if it is wanted again, rather than on screen with none
+        @quad.forget(p)
+        continue
+      }
+      continue if p.shown == nil || spot.level == spot.call
+      self.ask(spot, missing)
+    }
+    # what was begun and nothing calls for now (a patch on screen, the patch
+    # being made) is let go
+    let job = @job != nil && @job.holds == nil ? self.wants(@job) : []
+    for name in @coming.keys() {
+      @coming.remove(name) unless missing.has(name) || job.contains(name)
+    }
+    while !missing.empty() && Time.monotonic() < until {
+      let next = self.pick(missing, finer)
+      break if next == nil
+      continue unless self.fetch(next.name)
+      missing.remove(next.name)
+      for spot in next.spots {
+        self.wear(spot, next.f)
+        self.ask(spot, missing)
+      }
+    }
+  }
+
+  # The image of `missing` (load's) to bring up next: one begun, else where
+  # the ground on screen is coarsest, then (unless `finer`) the nearest; nil
+  # when `finer` and none is too coarse.
+  pick(missing, finer) {
+    let begun = missing
+      .values()
+      .find(|c| @coming.has(c.name) && (!finer || c.blur > 0.0))
+    return begun if begun != nil
+    let worst = missing.values().max_by(|c| c.blur)
+    return worst if worst.blur > 0.0
+    finer ? nil : detail.nearest(missing.values(), |_| true)
+  }
+
+  # Make the patches called for, a step at a time, until the clock reaches
+  # `until`: the one begun to its end, then the next missing
+  # (render/patches.cul's missing: holes first, each nearest first).
+  # The near tiles' lane markings and trees (lay()) take a step whenever the terrain
+  # makes, however many patches are wanted, and the time the patches leave.
+  make_patches(until) {
+    self.lay()
+    while Time.monotonic() < until {
+      if @job == nil {
+        let missing = @quad.missing()
+        if missing.empty() {
+          while Time.monotonic() < until && self.lay() {
+          }
+          break
+        }
+        @job = self.begin(missing[0])
+      }
+      let j = @job
+      if !@quad.wants(j.p, j.key) {
+        # the eye has moved on: the patch wants other meshes now, or none
+        j.holds?.for_each(|n| self.release(n))
+        @job = nil
+      } else if j.at < j.p.tiles.size() {
+        self.read(j)
+      } else if j.holds == nil {
+        # the images it calls for, up before it comes on screen, so it does
+        # not come on coarser than what it replaces
+        let names = self.wants(j)
+        continue unless names.all(|n| self.fetch(n))
+        j.level = j.spot.call
+        names.for_each(|n| self.hold(n))
+        j.holds = names
+      } else {
+        let made = self.finish(j)
+        @quad.put(j.p, j.key, made)
+        if j.marks != nil {
+          # the markings first: Scene draws a tile's surfaces that let what
+          # is behind them through in the order they joined its node, and
+          # the trees' shadows darken the markings under them
+          @making.push({
+            work: j.marks,
+            made,
+            trees: false,
+            mut meshes: nil,
+            put: [],
+          })
+          @making.push({
+            work: j.trees,
+            made,
+            trees: true,
+            mut meshes: nil,
+            put: [],
+          })
+        }
+        j.holds.for_each(|n| self.release(n))
+        @job = nil
+      }
+    }
+  }
+
+  # Patch `p` to be made as its tiles call for, a step at a time, so a frame
+  # goes over its budget by one step at most: a tile a call to read() (a
+  # tile's file is some 0.5 ms to unzip and take its mesh from; a patch of 8
+  # tiles a side would hold up a frame), then the image it calls for
+  # (`level`, fetch()'s steps when it is not up), then finish(). `m`: what
+  # render/patches.cul's missing() asks for.
+  begin(m) {
+    let p = m.p
+    {
+      p,
+      key: m.key,
+      tiers: m.tiers,
+      spot: @spots[p.id],
+      mut at: 0,
+      joiner: p.g == 0 ? nil : ground.Joiner(p.x0, p.y0, p.size),
+      mut one: nil,
+      colours: [],
+      mut level: nil,
+      # the images it holds up for itself once they are up (wants)
+      mut holds: nil,
+      # a tile near the eye's images (render/ground.cul's near_images)
+      near: ground.near(m.key) ? ground.near_images(p.k) : nil,
+      # its lane markings (road_marks.Builder) and its street trees
+      # (standing_trees.Builder) once its mesh is read
+      mut marks: nil,
+      mut trees: nil,
+    }
+  }
+
+  # The images patch job `j` is made with: its spot's at the level it calls
+  # for, or a tile near the eye's own.
+  wants(j) {
+    j.near?.names ?? [j.spot.names[j.spot.call]]
+  }
+
+  # the next tile of patch job `j`: its mesh, moved into the patch's; a
+  # tile near the eye's lane markings begun on it
+  read(j) {
+    let i = j.p.tiles[j.at]
+    let t = @tiles[i]
+    let m = data.terrain_mesh(t.k)[mesh_of(t, j.tiers[j.at])]
+    if j.joiner == nil {
+      j.one = m
+    } else {
+      j.joiner.add(m, t.x0, t.y0)
+    }
+    j.colours.push(ground.colours(m.normals, @light))
+    j.at += 1
+    if j.near != nil {
+      # its mesh filed once for both
+      let g = road_marks.Ground(m)
+      let tint = ground.tint(@light)
+      j.marks = road_marks.Builder(
+        t.k,
+        g,
+        data.road_reader(@roads, t.k),
+        self.decks_near(t),
+        tint,
+      )
+      j.trees = standing_trees.Builder(
+        t.k,
+        g,
+        street_trees.reader(@trees, t.k),
+        @light,
+        tint,
+      )
+    }
+  }
+
+  # The plans of the bridges built as landmarks that reach tile `t`, whose
+  # decks draw their own lane markings (render/landmarks.cul's plans, where
+  # the ground's images paint no road: tools/lib/decks.cul): [{ring, box}],
+  # each box (x0, x1, y0, y1).
+  decks_near(t) {
+    let (x0, x1, y0, y1) = (t.x0, t.x0 + area.TILE, t.y0, t.y0 + area.TILE)
+    @decks.filter(|d| d.box[0] <= x1 &&
+      d.box[1] >= x0 &&
+      d.box[2] <= y1 &&
+      d.box[3] >= y0)
+  }
+
+  # The mesh of patch job `j`, hidden under its node, and its spot wearing
+  # the image the job holds (if its call has moved since, ask() takes it
+  # there over frames): {node, spot, tris, r}.
+  finish(j) {
+    let made = j.joiner?.done() ?? {...j.one, r: ground.radius(j.one.positions)}
+    let is_near = j.near != nil
+    let mats = is_near ? self.near_mats(j.spot, j.near) : nil
+    let node = j.spot.anchor.add_mesh().material(mats?.ground ?? j.spot.mat)
+    let colours = j.colours.join('')
+    node.load(made.positions, made.indices, uvs: made.uvs, colours: colours)
+    # a near tile's roads and crowns: its mesh again, cut out of each layer's
+    # image, children shown, hidden and let go with it
+    for m in mats?.layers ?? [] {
+      node
+        .add_mesh()
+        .material(m)
+        .load(made.positions, made.indices, uvs: made.uvs, colours: colours)
+    }
+    # its walls, a child: shown, hidden and let go with it
+    let w = made.walls
+    mut walls = 0
+    if w.vertices > 0 {
+      let indices = String.pack('u16', range(w.vertices).collect())
+      let wall_colours = ground.colours(w.normals, @light)
+      node
+        .add_mesh()
+        .material(@walls)
+        .load(w.positions, indices, colours: wall_colours)
+      walls = mesh_bytes(w.positions, indices, nil, wall_colours)
+    }
+    node.hide()
+    let layers = mats?.layers?.size() ?? 0
+    self.wear(j.spot, j.level) unless is_near
+    j.holds.for_each(|n| self.hold(n)) if is_near
+    # (the images a near tile holds are its own; the spot's, shared with the
+    # patches about it, are not counted)
+    let own = is_near ? j.holds.map(|n| @images[n].bytes).sum() : 0
+    {
+      # what its patch is made as (render/patches.cul's key)
+      key: j.key,
+      # what it holds on the GPU, about: render/patches.cul's Held weighs it
+      mut bytes: mesh_bytes(made.positions, made.indices, made.uvs, colours) *
+        (1 + layers) +
+        walls +
+        own,
+      node,
+      spot: j.spot,
+      mut tris: (made.index_count * (1 + layers) + w.vertices) / 3,
+      # its street trees' meshes, once made (put_tree)
+      trees: [],
+      r: made.r,
+      holds: is_near ? j.holds : [],
+      # let go (drop_made): its lane markings and trees, if still being
+      # made, are not
+      mut gone: false,
+    }
+  }
+
+  # Do the next step of the work of the first near tile still making its
+  # lane markings or trees and not kept off screen (render/patches.cul's
+  # Held): its Builder's, or once that is done, putting a mesh of what it
+  # made on its node (shown, hidden and let go with it), its lane markings'
+  # all at once. Whether any tile was making them.
+  lay() {
+    while !@making.empty() && @making[0].made.gone {
+      @making.remove_at(0)
+    }
+    # (what its patch keeps, off screen, waits till it is on screen again,
+    # and what it has let go and not yet dropped is not made more of)
+    let at = @making
+      .iter()
+      .position(|w| !w.made.gone && @quad.in_use(w.made.spot.p, w.made.key))
+    return false if at == nil
+    let e = @making[at]
+    if e.meshes == nil {
+      return true unless e.work.step()
+      if !e.trees {
+        self.put_marks(e.made, e.work)
+        @making.remove_at(at)
+        return true
+      }
+      let made = e.work.chunks()
+      e.meshes = made.solids.map(|c| (true, c)) +
+        made.shadows.map(|c| (false, c))
+    }
+    if e.meshes.empty() {
+      @making.remove_at(at)
+      self.trees_stood(e.made, e.put)
+    } else {
+      let (solid, c) = e.meshes.remove_at(0)
+      e.put.push(self.put_tree(e.made, solid, c))
+    }
+    true
+  }
+
+  # The lane markings `marks` made (road_marks.Builder) on the node of
+  # `made` (finish's), counted in its triangles and bytes
+  put_marks(made, marks) {
+    for line, chunks in marks.chunks() {
+      for c in chunks {
+        made
+          .node
+          .add_mesh()
+          .material(@paint[line])
+          .load(c.positions, c.indices, uvs: c.uvs, colours: c.colours)
+        made.tris += c.indices.size() / 6
+        made.bytes += mesh_bytes(c.positions, c.indices, c.uvs, c.colours)
+      }
+    }
+    @quad.resized(made.spot.p, made.key)
+  }
+
+  # Mesh `c` of the street trees made on the tile of `made` (finish's;
+  # standing_trees.Builder's chunks, `solid` whether of its crowns and trunks
+  # or of their shadows) on its node, at the place its vertices are about,
+  # hidden till all of them are put (trees_stood).
+  put_tree(made, solid, c) {
+    let mats = solid ? @tree_mats.solid : @tree_mats.shadow
+    let node = made.node.add_mesh()
+    node.material(mats.band)
+    node.load(c.positions, c.indices, colours: c.colours)
+    node.move(c.cx, 0.0, -c.cy)
+    node.hide()
+    made.bytes += mesh_bytes(c.positions, c.indices, nil, c.colours)
+    @quad.resized(made.spot.p, made.key)
+    let p = made.spot.p
+    {
+      node,
+      mats,
+      box: c.box,
+      # the tile's centre, which the box is about
+      cx: p.cx,
+      cy: p.cy,
+      # the sphere Scene culls it by
+      sphere: {
+        x: p.cx + c.cx,
+        y: p.cy + c.cy,
+        z: 0.0,
+        r: node.bound_radius(),
+        tris: c.triangles,
+      },
+      mut state: 'off',
+    }
+  }
+
+  # The street trees `put` (put_tree's) of the tile of `made`, all of them:
+  # shown in their dithered material, what it draws of them at any distance,
+  # till show_trees judges them, and the tile's crowns' layer giving way to
+  # them by distance; till then, it shows the crowns at every distance.
+  trees_stood(made, put) {
+    for t in put {
+      t.state = 'band'
+      t.node.show()
+    }
+    made.trees.extend(put)
+    made.spot.near.layers[CROWNS_LAYER].distance_fade(TREES.whole, TREES.gone)
+    self.find_treed()
+  }
+
+  # the made on screen with trees standing
+  find_treed() {
+    @treed = @quad.shown().map(|(_, m)| m).filter(|m| !m.trees.empty())
+  }
+
+  # Each tree mesh on screen drawn as its distance from the eye at world
+  # `eye` (x, y, z) calls for (detail.band of the trees' fade): this side of
+  # their band in their material without the dither, within it with, past it
+  # not at all.
+  show_trees((ex, ey, ez)) {
+    for m in @treed {
+      for t in m.trees {
+        let (near, far) = detail.box_reach(t.box, ex - t.cx, ey - t.cy, ez)
+        let state = detail.band((TREES.gone, TREES.whole), near, far)
+        continue if state == t.state
+        t.state = state
+        if state == 'off' {
+          t.node.hide()
+        } else {
+          t.node.material(state == 'plain' ? t.mats.plain : t.mats.band)
+          t.node.show()
+        }
+      }
+    }
+  }
+
+  # The materials of the tile of `spot` near the eye, wearing `near` (its
+  # images, render/ground.cul's near_images, up): {ground, layers}, the layers
+  # of fields.LAYERS whose image the tile has, in their order. Made when the
+  # tile first comes near and kept for it: one made near at a time wears them.
+  near_mats(spot, near) {
+    spot.near ??= {
+      ground: near_ground_material(@view, @ripples),
+      layers: fields
+        .LAYERS
+        .enumerate()
+        .map(|(n, l)| road_material(@view, n, l))
+        .collect(),
+    }
+    let m = spot.near
+    m.ground.texture(@images[near.ground].tex)
+    # its trees not standing yet (trees_stood)
+    m.layers[CROWNS_LAYER].distance_fade(0.0, 0.0)
+    let layers = []
+    for n, l in fields.LAYERS.enumerate() {
+      let name = near.roads.get(l.tag, nil)
+      m.layers[n].texture(name == nil ? nil : @images[name].tex)
+      layers.push(m.layers[n]) if name != nil
+    }
+    {ground: m.ground, layers}
+  }
+
+  # made `m` let go: the images a tile near the eye held for itself, and
+  # its materials' hold on them
+  drop_made(m) {
+    m.gone = true
+    m.node.remove()
+    if !m.holds.empty() {
+      m.holds.for_each(|n| self.release(n))
+      let mats = m.spot.near
+      ([mats.ground] + mats.layers).for_each(|mat| mat.texture(nil))
+    }
+    self.let_go(m.spot) if m.spot.p.made.empty()
+  }
+
+  # Patch `spot` on its way to the level it calls for: in the finest
+  # image held between that and the one it wears (one held costs nothing to
+  # wear), and if that is not the one, `missing` (load's) calling for the
+  # next level finer than it wears, or the coarser one it calls for. A step
+  # at a time coarse to fine, so a patch far from its call soon wears the
+  # nodes it shares with its neighbours.
+  ask(spot, missing) {
+    let p = spot.p
+    let f = spot.call
+    let held = range(
+      f,
+      Math.max(spot.level, f + 1),
+    ).find(|g| @images.has(spot.names[g]))
+    self.wear(spot, held) if held != nil
+    return if spot.level == f
+    let step = spot.level > f ? spot.level - 1 : f
+    let name = spot.names[step]
+    if !missing.has(name) {
+      missing[name] = {name, f: step, mut d: p.d, mut blur: 0.0, spots: []}
+    }
+    let call = missing[name]
+    call.spots.push(spot)
+    call.d = Math.min(call.d, p.d)
+    # how coarse the patch is on screen: its pixels' size over its distance
+    if spot.level > f {
+      call.blur = Math.max(
+        call.blur,
+        ground.pixel_m(spot.level) / Math.max(p.d, 1.0),
+      )
+    }
+  }
+
+  # Patch `spot` in its image of level `f` (0: a tile's own); the one it wore
+  # is let go.
+  wear(spot, f) {
+    return if spot.level == f
+    let tex = self.hold(spot.names[f])
+    self.let_go(spot)
+    let p = spot.p
+    if f == 0 {
+      spot.mat.texture(tex).uv(1.0, 1.0, 0.0, 0.0)
+    } else {
+      let (us, vs, uo, vo) = ground.patch_uv(p.g, p.k, f)
+      spot.mat.texture(tex).uv(us, vs, uo, vo)
+    }
+    spot.level = f
+  }
+
+  # patch `spot` wearing no image: its material lets go of the texture too,
+  # or the image would stay up for a patch no longer drawn
+  let_go(spot) {
+    return if spot.level == nil
+    self.release(spot.names[spot.level])
+    spot.mat.texture(nil)
+    spot.level = nil
+  }
+
+  # One step of bringing ground image `name` up (Coming), the steps done
+  # kept in @coming. True once it is up, held by nothing yet if it was just
+  # made.
+  fetch(name) {
+    return true if @images.has(name)
+    let c = @coming.get_or_put(name, || Coming(name))
+    let tex = c.step(|img| fields.is_image(name)
+      ? road_texture(@view, img)
+      : ground_texture(@view, img))
+    return false if tex == nil
+    # (a ground image's levels of mipmaps a third more)
+    @images[name] = {
+      tex,
+      mut users: 0,
+      bytes: fields.is_image(name) ? c.size : c.size * 4 / 3,
+    }
+    @coming.remove(name)
+    true
+  }
+
+  # Image `name`, up (fetch), with one more user.
+  hold(name) {
+    throw "ground image {name} is held before it is up" unless @images.has(name)
+    let held = @images[name]
+    held.users += 1
+    held.tex
+  }
+
+  # One user of image `name` fewer; it goes with the last.
+  release(name) {
+    let held = @images[name]
+    held.users -= 1
+    @images.remove(name) if held.users == 0
+  }
+
+  # What Scene may draw: each patch on screen, and each mesh of its trees
+  # drawn (show_trees), as {x, y, z (world), r (the sphere Scene culls it
+  # by), tris}
+  shown() {
+    @quad
+      .shown()
+      .flat_map(|(
+        p,
+        m,
+      )| [{x: p.cx, y: p.cy, z: 0.0, r: m.r, tris: m.tris}] +
+        m.trees.filter(|t| t.state != 'off').map(|t| t.sphere))
+  }
+}
+
+# the mesh (an index of the tile's) tile `t` shows at tier `tier`: a tile
+# under a runway keeps its finest
+fn mesh_of(t, tier) {
+  t.finest ? 0 : ground.TIERS[tier].mesh
+}
+
+# the name of patch `p`'s image at level `f` (0: a tile's own), under
+# world/data/
+fn image_name(p, f) {
+  f == 0 ? "ground/{p.k:04}.png" : area.far_place(p.k, f).name
+}
+
+# The material ground is drawn with, the area's and beyond it alike: the
+# picture as it is (the sun is in the vertices' colours), in the haze.
+fn ground_material(view) {
+  view.add_material().unlit().fog(true).casts_shadow(false)
+}
+
+# The material of the ground wearing one of its images, a tile's own, afar
+# or beyond the area (render/far.cul): the ground's, its water (the images'
+# alpha, tools/ground.cul's mark_water) mirroring the sky by the angle it is
+# seen at.
+fn imaged_material(view) {
+  ground_material(view).reflect_sky(strength: ripples.FINE.mirror, masked: true)
+}
+
+# The fine ripples and the land's grain (render/ripples.cul) as the detail
+# texture of the ground near the eye: each level the water's step down, none
+# or up (ripples.cul's bytes_of), read as a ground image is, so up close a
+# ripple is a curve through its pixels' corners and afar the levels melt
+# into their mean, none.
+fn ripples_texture(view) {
+  let side = ripples.PX
+  let img = Scene.Image.new(side, side)
+  for p, level in ripples.levels().enumerate() {
+    let (r, g, b) = ripples.bytes_of(level)
+    img.pixel(p % side, p / side, r, g, b)
+  }
+  view.texture(img, true, true).filter('point_majority')
+}
+
+# The material of a tile's ground near the eye: imaged_material's, with the
+# fine ripples `tex` (ripples_texture) repeated over the tile's 2 km, a whole
+# number of times so they run on across its edges, as strong as the art says
+# on the water its near image marks (its alpha, tools/ground.cul's mark_water)
+# and on the land.
+fn near_ground_material(view, tex) {
+  let fine = ripples.FINE
+  let n = area.TILE / fine.tile
+  imaged_material(view).detail(
+    tex,
+    n,
+    n,
+    strength: fine.water,
+    masked: true,
+    outside: fine.land,
+  )
+}
+
+# The material the terrain's walls are drawn with: the ground's, in the
+# pavement's concrete (render/pavement.cul) for the picture
+fn wall_material(view) {
+  let (r, g, b) = pavement.CONCRETE
+  ground_material(view).rgb(r, g, b)
+}
+
+# The bytes of ground image `name` under world/data/. Every ground image
+# carries the mark of its water in its alpha (tools/ground.cul's mark_water,
+# tools/ground_far.cul), a palette's in a tRNS chunk: a palette without one
+# is of a bake before the mark, whose opaque land would take the ripples and
+# mirror the sky all over.
+fn ground_bytes(name) {
+  throw "world/data/{name} is not made: run just ground" unless data.has(name)
+  let bytes = data.load(name)
+  let kinds = pngw.kinds(bytes)
+  if kinds.contains('PLTE') && !kinds.contains('tRNS') {
+    throw "world/data/{name} has no mark of its water: run just ground"
+  }
+  bytes
+}
+
+# The bytes of a mesh's buffers as Scene's mesh.load takes them (nil: none)
+fn mesh_bytes(positions, indices, uvs, colours) {
+  positions.size() +
+    indices.size() +
+    (uvs?.size() ?? 0) +
+    (colours?.size() ?? 0)
+}
+
+# Ground image `name` (world/data/) on its way up, the terrain's and the
+# ground's beyond the area (render/far.cul) alike, a step a call of step():
+# read, decoded, then handed to the GPU (some 1, 2 and 1 ms, Mac; the three
+# at once would hold a frame up past its budget, render/budget.cul).
+class Coming {
+  new(@name) {
+    @bytes = nil
+    @img = nil
+    # the decoded image's bytes, once decoded
+    @size = 0
+  }
+
+  get size() {
+    @size
+  }
+
+  # The next step; the texture `texture(img)` makes of the decoded image once
+  # the last is done, else nil.
+  step(texture) {
+    if @img == nil && @bytes == nil {
+      @bytes = ground_bytes(@name)
+      return nil
+    }
+    if @img == nil {
+      @img = Scene.Image.from_png(@bytes)
+      @bytes = nil
+      return nil
+    }
+    let tex = texture(@img)
+    @size = to_long(@img.width() * @img.height()) * 4
+    @img = nil
+    tex
+  }
+}
+
+# A ground image (world/data/), decoded, as the terrain samples it, a tile's
+# own and the far ones alike: up close, each pixel on screen the colour of
+# the image's pixels that hold most of the weight about it, so a region's
+# outline is a curve through their corners, not their square edges;
+# from afar the GPU's mean levels, which the far
+# images' blocks are (tools/ground_far.cul), their edges blended by the share
+# of the pixel each side covers so a shore does not blink as the eye moves.
+# Seen low, a pixel's footprint on the ground is far longer along the
+# line of sight than across it: read once, at the level its length picks, a
+# pier or a breakwater a few pixels of the image wide melts with the water
+# round it into a smeared, striped slab. Read GROUND_ANISOTROPY times
+# along it, at the level its width picks, it keeps its shape, as the walls do
+# (render/art/facades.toml's anisotropy). The images are made in each
+# checkout (just ground), not kept in git.
+let GROUND_ANISOTROPY = 8
+
+fn ground_texture(view, img) {
+  view
+    .texture(img, true, false)
+    .filter('point_majority')
+    .wrap('clamp')
+    .anisotropy(GROUND_ANISOTROPY)
+}
+
+# A distance image (render/road_field.cul) as the roads near the eye are cut
+# out of it: read between its pixels, so an edge is a straight line between
+# them, and only near, so with no smaller levels.
+fn road_texture(view, img) {
+  view.texture(img, false, false).filter('bilinear').wrap('clamp')
+}
+
+# The material of layer `l`, the `n`th of render/road_field.cul's LAYERS:
+# the ground's, cut out as `l` says, in front of it by
+# render/depth.cul's road_layer.
+fn road_material(view, n, l) {
+  let (slope, units) = depth.road_layer(n)
+  let mat = ground_material(view)
+    .depth_bias(slope, units)
+    .cutout(fields.cut(0.0))
+  return mat if l.role == nil
+  let (r, g, b) = art.colour(l.role)
+  mat.rgb(r, g, b)
+}
+
+# the crowns' layer, an index of fields.LAYERS
+let CROWNS_LAYER = fields.LAYERS.map(|l| l.tag).index_of(fields.CROWNS)
+
+# The metres from the eye the street trees standing on a near tile are
+# whole to and gone at (standing_trees.FADE of the distance it draws its
+# roads and crowns to); the crowns painted under them the other way.
+let TREES = {
+  whole: standing_trees.FADE[0] * ground.NEAR_UNTIL,
+  gone: standing_trees.FADE[1] * ground.NEAR_UNTIL,
+}
+
+# The materials of the street trees standing (standing_trees.Builder's): of
+# their crowns and trunks, the ground's with their colours and the sun in
+# their vertices, and of their shadows, multiplying the ground and the roads
+# under them (render/shadow.cul's); each `band` fading away with distance
+# (TREES), and `plain` not, for where all of a mesh is whole (show_trees).
+fn tree_materials(view) {
+  let fade = |m| m.distance_fade(TREES.gone, TREES.whole)
+  let solid = || ground_material(view)
+  let shadows = || shadow.material(view, nil, depth.TREE_SHADOWS)
+  {
+    solid: {plain: solid(), band: fade(solid())},
+    shadow: {plain: shadows(), band: fade(shadows())},
+  }
+}
+
+export {Terrain, Coming, ground_material, imaged_material, ground_texture}

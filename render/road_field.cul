@@ -1,0 +1,525 @@
+# The images of the distance to the edges of a tile's roads, streams and
+# street trees' crowns, that draw those near the eye: a
+# tile's roads cut out of its terrain mesh where the distance, read between
+# the pixels, crosses an edge, so an edge is a line on screen however near,
+# not the ground image's pixels. Each pixel holds the distance from its
+# centre to the nearest edge of what was put in (metres, negative inside),
+# and alpha() is what an image carries of it: half at an edge, ground.toml's
+# [roads] reach outside and inside clamped to none and all.
+# cut(0) is the alpha a layer keeps from, the Material's cutout, at the
+# edge of what its image holds. An edge is so one thing's straight distance
+# from its middle line, which the GPU reads straight between two pixels,
+# where the meeting of two things' distances (one cut out of another, or
+# two colours side by side in one image) is read bent. LAYERS is the one
+# account of
+# what is drawn over the ground, in what order and colour, and road_fields
+# of what each image holds and what is painted over what in it:
+# render/terrain.cul cuts a tile near the eye's layers by them, and
+# tools/ground.cul makes a tile's images by them and paints its own image by
+# the same layers read at each pixel's centre (colour_at), so the ground
+# afar and near agree by how they are made. Draws nothing: tools/ground.cul
+# bakes the images and render/terrain.cul cuts with them; tests read it.
+#
+# What an image of `res` metres a pixel cannot draw is decided once, before
+# it is drawn, here: a thing narrower than a pixel's diagonal (least_width)
+# is put in that wide (least_radius), and a gap narrower than that between
+# two things side by side is filled (Field's join). Either, left as it is,
+# would hold a pixel's centre at some places along it and none at others,
+# and be drawn as a broken line, a dash a few pixels apart: the ground seen
+# between two carriageways of a highway, a stream lost between pixels.
+
+import area from '../world/area.cul'
+import art from './ground_art.cul'
+
+let ROADS = art.ART.roads
+let REACH = ROADS.reach
+
+# The places a road's sidewalks are made for (world/data.cul roads()'s
+# place: NLCD classes), each with its [roads.sidewalk] in ground.toml.
+let PLACES = ROADS.sidewalk.keys().map(|p| to_long(p)).sorted()
+
+# The metres of sidewalk each side of a road with one, by its place (an
+# index), as ground.toml's [roads.sidewalk] makes it; nil for a place it
+# makes none for.
+let SIDEWALK_AT = range(PLACES[-1] + 1)
+  .map(|p| ROADS.sidewalk.get(to_string(p), nil))
+  .collect()
+
+# The metres of sidewalk each side of a road with one through `place`.
+fn sidewalk_at(place) {
+  let s = place < SIDEWALK_AT.size() ? SIDEWALK_AT[place] : nil
+  throw "no sidewalk made for place {place}" if s == nil
+  s
+}
+
+# The metres of sidewalk each side of road `r` (world/data.cul roads(): its
+# sidewalk and place), 0 for a road with none.
+fn sidewalk_of(r) {
+  r.sidewalk ? sidewalk_at(r.place) : 0.0
+}
+
+# The half width of road `r` (world/data.cul roads()) as the images draw it:
+# its carriageway's and, where it has them, its sidewalks'.
+fn outer_half(r) {
+  r.width / 2.0 + sidewalk_of(r)
+}
+
+# The half width a road `width` metres wide is painted with in a tile's
+# images, and put in its distance images (tools/ground.cul): at least half a
+# pixel's diagonal (least_radius).
+fn painted_half(width) {
+  least_radius(width / 2.0, area.TILE / to_float(area.GROUND_PX))
+}
+
+# --- the images -------------------------------------------------------------------
+
+# A tile's distance images: the sidewalks' (the bands of the roads with a
+# sidewalk, to their outer edge), the others' (the streams, each in its
+# colour), the street trees' crowns' (each in its colour; a tile near the eye
+# gives them way to its trees standing by distance, render/standing_trees.cul)
+# and the carriageways' (every road's, each in its colour); a tile has those
+# of them anything is near. Under world/data/, beside the near ground images
+# that lie under them.
+let (SIDEWALKS, OTHERS, CROWNS, CARRIAGEWAYS) = ('s', 'o', 't', 'c')
+let TAGS = [SIDEWALKS, OTHERS, CROWNS, CARRIAGEWAYS]
+
+let DIR = 'ground_roads'
+let NEAR_DIR = 'ground_near'
+
+# the name of tile k's distance image `tag`, under world/data/
+fn image_name(k, tag) {
+  "{DIR}/{k:04}{tag}.png"
+}
+
+# the name of tile k's ground without its roads, streams and crowns
+fn near_name(k) {
+  "{NEAR_DIR}/{k:04}.png"
+}
+
+# whether `name` (under world/data/) is a distance image
+fn is_image(name) {
+  name.starts_with("{DIR}/")
+}
+
+# --- the layers -------------------------------------------------------------------
+
+# What is drawn over the ground without its roads, streams and crowns, in
+# order: each layer is what its distance image `tag` holds, inside its
+# edge, in the colour of the art's role `role`, or (nil) its image's own:
+# the sidewalks, then the streams, then the crowns, then the carriageways
+# over all (a street's over its sidewalks' band).
+let LAYERS = [
+  {tag: SIDEWALKS, role: 'sidewalk'},
+  {tag: OTHERS, role: nil},
+  {tag: CROWNS, role: nil},
+  {tag: CARRIAGEWAYS, role: nil},
+]
+
+# How the images paint road `r`'s carriageway (road_fields): 'bare' a road
+# on the ground with no sidewalk, 'street' one with a sidewalk, 'deck' a
+# bridge's road; nil for a tunnel, not painted. PAINTED is their order, the
+# last over the rest: a street's carriageway runs over
+# the bare road it meets, and a bridge over the roads under it, their
+# sidewalks and crowns. What a road's lane markings are drawn under
+# (render/road_marks.cul).
+let PAINTED = ['bare', 'street', 'deck']
+fn painted_as(r) {
+  return 'deck' if r.bridge
+  return nil if r.tunnel
+  r.sidewalk ? 'street' : 'bare'
+}
+
+# How far up PAINTED road `r` is painted (nil: not painted)
+fn painted_rank(r) {
+  let as = painted_as(r)
+  as == nil ? nil : PAINTED.index_of(as)
+}
+
+# Whether a layer keeps a point whose image's alpha there is `a` (0..255):
+# as the Material's cutout does, which drops what is under its threshold.
+fn kept(a) {
+  to_float(a) / 255.0 >= cut(0.0)
+}
+
+# The colour (r, g, b) LAYERS give a point, nil where none keeps it:
+# `alpha(tag)` the alpha of its distance image `tag` there (nil: the tile has
+# none), `own(tag)` that image's own colour there.
+fn colour_at(alpha, own) {
+  for n in 1..=LAYERS.size() {
+    let l = LAYERS[LAYERS.size() - n]
+    let a = alpha(l.tag)
+    continue if a == nil || !kept(a)
+    return l.role == nil ? own(l.tag) : art.colour(l.role)
+  }
+  nil
+}
+
+# --- the distances ----------------------------------------------------------------
+
+# The cutout (0..1) that keeps what lies `d` metres or less from the edge.
+fn cut(d) {
+  0.5 - d / (2.0 * REACH)
+}
+
+# The alpha (0..255) of a pixel `d` metres from the nearest edge.
+fn alpha(d) {
+  to_long(Math.round(255.0 * Math.clamp(cut(d), 0.0, 1.0)))
+}
+
+# The distance an alpha `a` (0..255) holds, as near as its steps tell.
+fn distance(a) {
+  (0.5 - to_float(a) / 255.0) * 2.0 * REACH
+}
+
+# The radius (or half width) a thing of radius `r` is put in with, in an
+# image of `res` metres a pixel: at least half a pixel's diagonal, so the
+# centre of some pixel always lies inside it and it is never lost between
+# four of them (the ground image paints a crown's pixel under its trunk at
+# least, and a stream a pixel wide).
+fn least_radius(r, res) {
+  Math.max(r, res * Math.sqrt(0.5) + 0.05)
+}
+
+# The least width an image of `res` metres a pixel draws, of a thing or of a
+# gap between two: a pixel's diagonal (and least_radius's margin), the width
+# a band holds some pixel's centre at every place along it at any angle. A
+# gap any narrower is filled (Field's join), as a thing is widened: what a
+# morphological closing by a disc of half this fills between two bands
+# (OpenCV's MORPH_CLOSE; a map's least separation of two features, closer
+# than which they are drawn merged), here between things side by side only.
+fn least_width(res) {
+  2.0 * least_radius(0.0, res)
+}
+
+# The columns or rows of an image `size` pixels a side whose centres lie
+# within [lo, hi] along an axis whose pixel 0 begins at `start` and runs
+# `step` metres a pixel (negative: down).
+fn span(size, lo, hi, start, step) {
+  let (
+    a,
+    b,
+  ) = step > 0.0
+    ? ((lo - start) / step - 0.5, (hi - start) / step - 0.5)
+    : ((hi - start) / step - 0.5, (lo - start) / step - 0.5)
+  (
+    Math.max(0, to_long(Math.ceil(a))),
+    Math.min(size - 1, to_long(Math.floor(b))),
+  )
+}
+
+# Each pixel of an image `size` pixels a side, its top-left corner (x0,
+# y_top) in the plane and `res` metres a pixel, row 0 north, whose centre
+# lies within `reach` metres outside the band `half` metres to each side of
+# the segment from (ax, ay) to (bx, by), round at its ends: `visit(i, d, vx,
+# vy)`, i = row * size + col, d the distance from the centre to the band's
+# edge, (vx, vy) from the nearest point of the segment to the centre (the
+# side of the band the centre is on; a visit that needs only d takes two).
+# The distance images and the ground image's roads both go through here.
+fn band_pixels(size, x0, y_top, res, ax, ay, bx, by, half, reach, visit) {
+  let g = half + reach
+  let (c0, c1) = span(size, Math.min(ax, bx) - g, Math.max(ax, bx) + g, x0, res)
+  let (
+    r0,
+    r1,
+  ) = span(size, Math.min(ay, by) - g, Math.max(ay, by) + g, y_top, -res)
+  let (ux, uy) = (bx - ax, by - ay)
+  let len2 = ux * ux + uy * uy
+  for row in r0..=r1 {
+    let y = y_top - (to_float(row) + 0.5) * res
+    for col in c0..=c1 {
+      let x = x0 + (to_float(col) + 0.5) * res
+      let t = len2 > 0.0
+        ? Math.clamp(((x - ax) * ux + (y - ay) * uy) / len2, 0.0, 1.0)
+        : 0.0
+      let (dx, dy) = (x - ax - t * ux, y - ay - t * uy)
+      visit(row * size + col, Math.sqrt(dx * dx + dy * dy) - half, dx, dy)
+    }
+  }
+}
+
+# The distances of an image `size` pixels a side whose top-left corner is
+# (x0, y_top) in the plane, `res` metres a pixel, row 0 north as the ground
+# images: every pixel starts REACH from anything, and each thing put in
+# lowers the pixels it comes within REACH of to their distance from its edge
+# and tags them, so a pixel's tag is the thing whose edge is nearest.
+#
+# Each line put in is a thing of its own (a polyline's segments are one
+# thing: its corners are drawn as they are); the discs are one thing
+# together. A pixel outside every thing, between two whose edges lie on
+# opposite sides of it (more than a right angle apart, as seen from it) and
+# less than least_width(res) apart through it, is in a gap the image cannot
+# draw, and reads inside (at): the two carriageways of a highway are one
+# band, the acute corner where two roads meet is filled as far in as it is
+# that narrow. Two pieces of one road end to end are never joined (their
+# edges lie on the same side of a pixel beside them), nor two roads crossing
+# at a right angle.
+class Field {
+  new(@size, @x0, @y_top, @res) {
+    @dist = repeat(size * size, REACH)
+    @tags = repeat(size * size, -1)
+    @gap = least_width(res)
+    @things = 0
+    # What the gaps are read from, from the first line put in (nil: nothing
+    # to join): at each pixel, the thing whose edge is nearest (`owner`, -1
+    # none), the nearest edge of any other (`other`), and the vectors to the
+    # pixel's centre from the nearest points of the two (v, w).
+    @owner = nil
+  }
+
+  # Polyline `pts` (x, y pairs in the plane), a band `half` metres to each
+  # side, round at its ends and joints, tagged `tag`: a thing of its own.
+  line(pts, half, tag) {
+    let id = self.thing()
+    for i in 0..pts.size() / 2 - 1 {
+      self.band(
+        pts[2 * i],
+        pts[2 * i + 1],
+        pts[2 * i + 2],
+        pts[2 * i + 3],
+        half,
+        tag,
+        id,
+      )
+    }
+  }
+
+  # A disc of radius `r` about (x, y), tagged `tag`: no thing, joined to
+  # nothing (a crown is what it is, never joined to the next); the gaps of
+  # the lines put in before it are settled first, so none is read across it.
+  disc(x, y, r, tag) {
+    self.settle()
+    let visit = |i, d| self.lower(i, d, tag)
+    band_pixels(@size, @x0, @y_top, @res, x, y, x, y, r, REACH, visit)
+  }
+
+  # a new thing's number, the first making what the gaps are read from
+  thing() {
+    if @owner == nil {
+      let n = @size * @size
+      @owner = repeat(n, -1)
+      @other = repeat(n, REACH)
+      @vx = repeat(n, 0.0)
+      @vy = repeat(n, 0.0)
+      @wx = repeat(n, 0.0)
+      @wy = repeat(n, 0.0)
+    }
+    @things += 1
+    @things - 1
+  }
+
+  band(ax, ay, bx, by, half, tag, id) {
+    let visit = @owner == nil
+      ? |i, d| self.lower(i, d, tag)
+      : (|i, d, vx, vy| self.lower_apart(i, d, tag, id, vx, vy))
+    band_pixels(@size, @x0, @y_top, @res, ax, ay, bx, by, half, REACH, visit)
+  }
+
+  lower(i, d, tag) {
+    if d < @dist[i] {
+      @dist[i] = d
+      @tags[i] = tag
+    }
+  }
+
+  # lower, keeping what the gaps are read from: the nearest edge of a thing
+  # other than the nearest
+  lower_apart(i, d, tag, id, vx, vy) {
+    if id == @owner[i] {
+      return if d >= @dist[i]
+    } else if d < @dist[i] {
+      @other[i] = @dist[i]
+      @wx[i] = @vx[i]
+      @wy[i] = @vy[i]
+      @owner[i] = id
+    } else {
+      if d < @other[i] {
+        @other[i] = d
+        @wx[i] = vx
+        @wy[i] = vy
+      }
+      return
+    }
+    @dist[i] = d
+    @tags[i] = tag
+    @vx[i] = vx
+    @vy[i] = vy
+  }
+
+  # What the gaps joined, taken into the distances: a field painted over
+  # another, cut back or covered, and a field put over or under another,
+  # holds no things from then on (nor the arrays they are read from).
+  settle() {
+    return if @owner == nil
+    @dist = range(@size * @size).map(|i| self.at(i)).collect()
+    @owner = nil
+    @other = nil
+    @vx = nil
+    @vy = nil
+    @wx = nil
+    @wy = nil
+  }
+
+  # What lies under the pixels where `over[i]` is gone: they are REACH from
+  # everything put in so far, their tags kept (the water painted over the
+  # roads, the roads' colours read up to it).
+  cover(over) {
+    self.settle()
+    for i in 0..@size * @size {
+      @dist[i] = REACH if over[i]
+    }
+  }
+
+  # What field `top` holds, put in over what this one holds, as the ground
+  # image paints a later thing over an earlier: inside `top` its distance
+  # and tag, outside it this field's own, cut back to where `top` begins, so
+  # that the edge between the two is `top`'s.
+  over(top) {
+    self.settle()
+    top.settle()
+    for i in 0..@size * @size {
+      let tag = top.tag(i)
+      continue if tag < 0
+      let d = top.at(i)
+      let own = Math.max(@dist[i], -d)
+      if d <= own {
+        @dist[i] = d
+        @tags[i] = tag
+      } else {
+        @dist[i] = own
+      }
+    }
+  }
+
+  # What this field holds, cut back to outside what field `top` holds: a
+  # stream under the sidewalks painted over it, which another image draws.
+  under(top) {
+    self.settle()
+    top.settle()
+    for i in 0..@size * @size {
+      @dist[i] = Math.max(@dist[i], -top.at(i))
+    }
+  }
+
+  # pixel i's distance; a pixel in a gap (above: the two things' distances
+  # from it, d + o, under least_width, where hg_sdf's chamfered union of the
+  # two, fOpUnionChamfer, is inside) reads inside by half what the gap is
+  # short of least_width, in its nearer thing's tag: (d + o - least_width) /
+  # 2. A wider gap reads its own distance, its edges where they are.
+  at(i) {
+    let d = @dist[i]
+    return d if @owner == nil || d <= 0.0
+    let o = @other[i]
+    return d if d + o >= @gap || @vx[i] * @wx[i] + @vy[i] * @wy[i] >= 0.0
+    (d + o - @gap) / 2.0
+  }
+
+  tag(i) {
+    @tags[i]
+  }
+
+  # whether anything put in comes within REACH of a pixel
+  empty() {
+    !@dist.any(|d| d < REACH)
+  }
+}
+
+# --- a tile's fields --------------------------------------------------------------
+
+# A tile's distance fields, of images `size` pixels a
+# side whose top-left corner is (x0, y_top), `res` metres a pixel, from
+# `parts`: `sidewalks` [(pts, half)] the bands of the roads with a sidewalk,
+# to their outer edge; `streams` [(pts, half, tag)]; `crowns` [(x, y, r,
+# tag)]; `wet` the water by pixel; `roads` {way: [(pts, half, tag)]} the
+# carriageways each way of PAINTED paints. The sidewalks' field holds the
+# bands; the others' the streams, cut back to outside the sidewalks (their
+# layer, under it, shows over them), the water over them;
+# the crowns' the crowns, the water over them; the carriageways' the
+# carriageways of each way in
+# PAINTED's order, each over the last, over all of those and the water: a
+# road of the data is on land, where the water's outline may run over it (a
+# causeway, a road on fill along a shore), and so are its sidewalks, which
+# the water does not cover either.
+fn road_fields(size, x0, y_top, res, parts) {
+  let field = || Field(size, x0, y_top, res)
+  let walks = field()
+  for (pts, half) in parts.sidewalks {
+    walks.line(pts, half, 0)
+  }
+  let others = field()
+  if !parts.streams.empty() {
+    let under = field()
+    for (pts, half, tag) in parts.streams {
+      under.line(pts, half, tag)
+    }
+    others.over(under)
+    others.under(walks)
+  }
+  others.cover(parts.wet)
+  let crowns = field()
+  for (x, y, r, tag) in parts.crowns {
+    crowns.disc(x, y, r, tag)
+  }
+  # (an empty field has nothing to cover)
+  crowns.cover(parts.wet) unless parts.crowns.empty()
+  mut ways = nil
+  for way in PAINTED {
+    let lines = parts.roads.get(way, [])
+    continue if lines.empty()
+    let f = field()
+    for (pts, half, tag) in lines {
+      f.line(pts, half, tag)
+    }
+    if ways == nil {
+      ways = f
+    } else {
+      ways.over(f)
+    }
+  }
+  RoadFields([
+    (SIDEWALKS, walks),
+    (OTHERS, others),
+    (CROWNS, crowns),
+    (CARRIAGEWAYS, ways ?? field()),
+  ])
+}
+
+# A tile's distance fields by their image's tag (TAGS), each nil when
+# nothing of it is near the tile (no image of it is made, as a tile near the
+# eye draws no layer of it).
+class RoadFields {
+  # `fields` [(tag, Field)]
+  new(fields) {
+    @fields = {}
+    for (t, f) in fields {
+      @fields[t] = f if !f.empty()
+    }
+  }
+
+  # The colour (r, g, b) LAYERS give pixel i, read at its centre as the
+  # images' 8-bit alpha holds it (colour_at), nil where none keeps it: an
+  # image's own colour `tag_colour` of its tag there.
+  colour(i, tag_colour) {
+    let fs = @fields
+    colour_at(|t| {
+      let f = fs.get(t, nil)
+      f == nil ? nil : alpha(f.at(i))
+    }, |t| tag_colour(fs[t].tag(i)))
+  }
+
+  # The field of image `tag` (TAGS), or nil.
+  of(tag) {
+    @fields.get(tag, nil)
+  }
+
+  # {tag: make(tag, field)} of the fields the tile has
+  map_images(make) {
+    let out = {}
+    for t in TAGS {
+      let f = self.of(t)
+      out[t] = make(t, f) if f != nil
+    }
+    out
+  }
+}
+
+export {REACH, PLACES, sidewalk_at, sidewalk_of, outer_half, painted_half, PAINTED, painted_as, painted_rank, SIDEWALKS, OTHERS, CROWNS, CARRIAGEWAYS, TAGS, DIR, NEAR_DIR, LAYERS, image_name, near_name, is_image, kept, colour_at, cut, alpha, distance, least_radius, least_width, band_pixels, Field, road_fields, RoadFields}

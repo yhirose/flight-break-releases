@@ -1,0 +1,122 @@
+# A shadow on the ground in the sun: where
+# the sun's rays from a point meet the ground, and the material a shadow is
+# drawn in. The aircraft's (render/aircraft.cul, render/own_ship.cul) and the
+# near cumulus' (render/cloud_shadow.cul, render/clouds.cul) are both laid
+# so: corners cast along the sun onto the ground, a texture whose alpha is
+# how much of the sun is kept off, the ground multiplied by what it keeps in
+# shade (facade.Light.shadowed).
+# Makes values only: `material` sets up a material of the view it is given.
+#
+#   shadow.falls(light)                     # whether the sun casts any
+#   shadow.cast(w, h, light, ground)        # where a ray meets the ground
+#   shadow.ground_plane(at, light, ground, reach)
+#   shadow.cast_plane(w, plane, light)      # where it meets that plane
+#   shadow.plane_normal(plane)              # which way that plane faces
+#   shadow.texture(view, image)             # a shadow's texture
+#   shadow.material(view, tex, bias)        # the multiply it is drawn in
+
+import units from '../sim/units.cul'
+
+# no shadow with the sun lower than this (degrees): it would lie kilometres
+# off, stretched to a line
+let SUN_MIN = 8.0
+# a shadow's texture read slantwise as the ground seen low is, up to this
+# many reads along a pixel's long footprint (Scene's tex.anisotropy)
+let ANISOTROPY = 8
+# how far above the ground a shadow lies (m): its node is placed by its own
+# move, which can round apart from the ground's vertices by more than a
+# depth bias makes up (Scene's mat.depth_bias); the bias
+# (render/scenery.cul's on_ground_bias) takes it in front of the runways
+let LIFT_M = 0.03
+
+# Whether the sun of `light` (facade.Light) casts shadows: it is up, and
+# higher than SUN_MIN.
+fn falls(light) {
+  !light.lamps && light.z >= Math.sin(SUN_MIN * units.D2R)
+}
+
+# How high the point `t` down the sun's ray from `w` is over the ground
+# (light: facade.Light, ground: height(x, y))
+fn over_ground((wx, wy, wz), t, light, ground) {
+  wz - light.z * t - ground.height(wx - light.x * t, wy - light.y * t)
+}
+
+# Where the sun's ray down from `w` meets the ground, lifted LIFT_M: the
+# ray's length where its height over the ground is nil, by the secant method
+# from the guess that the ground lies at height `h` (a steep slope under a
+# low sun is far from it)
+fn cast(w, h, light, ground) {
+  let (wx, wy, wz) = w
+  mut t0 = (wz - h) / light.z
+  mut f0 = over_ground(w, t0, light, ground)
+  mut (t1, f1) = (t0, f0)
+  if Math.abs(f0) >= 1.0e-4 {
+    t1 = t0 + f0 / light.z
+    f1 = over_ground(w, t1, light, ground)
+    for _ in 0..8 {
+      break if Math.abs(f1) < 1.0e-4 || f1 == f0
+      let t2 = t1 - f1 * (t1 - t0) / (f1 - f0)
+      (t0, f0) = (t1, f1)
+      t1 = t2
+      f1 = over_ground(w, t1, light, ground)
+    }
+  }
+  # the ground's height there is what the ray's height over it leaves
+  (wx - light.x * t1, wy - light.y * t1, wz - light.z * t1 - f1 + LIFT_M)
+}
+
+# The plane of the ground at `at` (its height lifted as cast's are): `at`
+# and the ground's slope there (dz/dx, dz/dy) across `reach` metres either
+# side (the shadow's own size: a metre for the aircraft's), or nil where the
+# sun's ray meets it too nearly along it (a slope turned from the sun as
+# steeply as the sun is high), to be cast onto the ground instead
+fn ground_plane(at, light, ground, reach = 1.0) {
+  let (ax, ay, _) = at
+  let gx = (ground.height(ax + reach, ay) - ground.height(ax - reach, ay)) /
+    (2.0 * reach)
+  let gy = (ground.height(ax, ay + reach) - ground.height(ax, ay - reach)) /
+    (2.0 * reach)
+  return nil if light.z - gx * light.x - gy * light.y < 0.1
+  (at, gx, gy)
+}
+
+# Where the sun's ray down from `w` meets the plane ground_plane() gave
+fn cast_plane((wx, wy, wz), ((ax, ay, az), gx, gy), light) {
+  let t = (wz - az - gx * (wx - ax) - gy * (wy - ay)) /
+    (light.z - gx * light.x - gy * light.y)
+  (wx - light.x * t, wy - light.y * t, wz - light.z * t)
+}
+
+# The unit normal (x, y, z; up) of the plane ground_plane() gave
+fn plane_normal((_, gx, gy)) {
+  let nz = 1.0 / Math.sqrt(1.0 + gx * gx + gy * gy)
+  (-gx * nz, -gy * nz, nz)
+}
+
+# A shadow's texture on `view` of the image `image` (a Scene image: white,
+# its alpha the share of the sun kept off), mipmapped, read trilinearly and
+# slantwise.
+fn texture(view, image) {
+  view.texture(image, true, false).filter('trilinear').anisotropy(ANISOTROPY)
+}
+
+# The material of a shadow of the texture `tex` (texture's) on `view`: it
+# multiplies what is behind it by its colour (facade.Light.shadowed for the
+# ground under it: the material's, or each vertex's) as far as the texture
+# covers it, in front of the ground by the depth bias `bias` ((slope,
+# units): render/scenery.cul's on_ground_bias), writing no depth, seen from
+# either side or, `both` false, from the side its faces turn to; the haze
+# takes it to white with the ground under it.
+fn material(view, tex, (slope, steps), both = true) {
+  view
+    .add_material()
+    .texture(tex)
+    .blend('multiply')
+    .unlit()
+    .double_sided(both)
+    .depth_write(false)
+    .depth_bias(slope, steps)
+    .casts_shadow(false)
+}
+
+export {SUN_MIN, LIFT_M, falls, cast, ground_plane, cast_plane, plane_normal, texture, material}

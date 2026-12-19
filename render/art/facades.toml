@@ -1,0 +1,444 @@
+# What a building's walls and roof look like. render/facade.cul reads it. A
+# facade style is an 8 x 8 tile for one bay by one floor (4 m x 4 m), one
+# letter a pixel (or the name of a style whose rows it shares); each letter is
+# a role naming a colour by its index in palette.toml. The colours are art:
+# change them here, the code stays.
+
+[tile]
+px = 8
+metres = 4.0
+# how many reads a wall's or a roof's texture (the day's and the roof's tile;
+# a lit wall's is lights.toml's) spreads along a pixel's footprint where it is
+# longer one way than the other (Scene's anisotropy): a wall seen slantwise is
+# shrunk along its length far more than up its height, and read once at the
+# level its length picks, its windows melt into slanted bands. Read along it,
+# at the level its height picks (Scene never reads finer, and keeps one read's
+# level for a wall seen nearly square on), the floors keep their rows. More
+# costs a slanted pixel more reads.
+anisotropy = 8
+# A wall's day texture is `dots` tiles a side (render/facade.cul's
+# day_levels), so its levels coarser than a tile (a tile two pixels or less
+# a side) can go on drawing its windows as dots a pixel apart, each dot
+# standing for the windows of the tiles under it: true to scale, a window is
+# under a pixel from about a kilometre off and the walls melt into one colour.
+# A style's `afar`, two rows of two of its role
+# letters, is the cell those levels repeat; one without draws its levels
+# shrunk, as the roof does (a house's: a dot on a low wall afar, a pixel high,
+# blinks as the view moves).
+dots = 8
+# how far each colour of the cell goes toward the style's far colour (its
+# most common, the wall's from afar): a whole window colour a pixel apart
+# blinks as the view moves, half of it reads as windows and keeps still
+# (it blinks), and the wall keeps the colour it has nearer and
+# in the far outlines
+dots_mix = 0.5
+# the far outlines' walls wear their dots from this high (render/city.cul's
+# dotted): a lower wall afar is a pixel or two high, its dots unseen, and
+# each style's dots there are a mesh of a tile's own
+far_dots_m = 30.0
+
+# --- the styles ----------------------------------------------------------------
+
+# a glass tower: thin mullions, a spandrel band a floor
+[style.glass]
+rows = [
+  'fgggfggg',
+  'fgggfggg',
+  'fgggfggg',
+  'fgggfggg',
+  'fgggfggg',
+  'fgggfggg',
+  'ffffffff',
+  'fgggfggg',
+]
+roles = {f = 6, g = 15, d = 8}
+# afar its windows a darker glass, not its frame's grey: a grey dot on the
+# blue reads as a pink grid
+afar = ['gg', 'gd']
+# glass reflects the sky on every side: a face of it away from the sun keeps
+# this share of what the other walls lose, so a far glass tower stays a light
+# sky blue
+sky_keep = 0.5
+# the colours a building of this style may be tinted toward (glass is
+# blue, green, silver or dark; stone warm, grey or dark)
+tints = [[226, 240, 255], [214, 250, 236], [255, 255, 255], [178, 188, 210]]
+
+# a stone office block: punched windows, a cornice line
+[style.office]
+rows = [
+  'wwwwwwww',
+  'wggwwggw',
+  'wggwwggw',
+  'wggwwggw',
+  'wggwwggw',
+  'wwwwwwww',
+  'llllllll',
+  'wwwwwwww',
+]
+roles = {w = 6, g = 7, l = 19}
+afar = ['gw', 'ww']
+tints = [[255, 244, 222], [240, 240, 240], [255, 255, 255], [200, 200, 208]]
+
+# a brick walk-up: tall windows under light lintels
+[style.brick]
+rows = [
+  'bbbbbbbb',
+  'bllbbllb',
+  'bggbbggb',
+  'bggbbggb',
+  'bggbbggb',
+  'bbbbbbbb',
+  'bbbbbbbb',
+  'bbbbbbbb',
+]
+roles = {b = 23, l = 27, g = 7}
+afar = ['gb', 'bb']
+# the darkest family is kept light: it multiplies an already dark wall, and a
+# brick wall keeps 0.8 or more of its brightness (tests/render/test_facade.cul)
+tints = [[255, 240, 232], [244, 236, 236], [255, 255, 255], [232, 226, 226]]
+
+# the same walk-up in the city's other bricks, a rose and a light orange, so
+# that a street of them is not one red (soft, as the pastel ground is; not the
+# sand of the landmarks' masonry, which stands out of the city)
+[style.rosebrick]
+rows = 'brick'
+roles = {b = 21, l = 27, g = 7}
+afar = ['gb', 'bb']
+tints = [[255, 240, 232], [244, 236, 236], [255, 255, 255], [232, 226, 226]]
+
+[style.orangebrick]
+rows = 'brick'
+roles = {b = 25, l = 27, g = 7}
+afar = ['gb', 'bb']
+tints = [[255, 244, 228], [244, 238, 234], [255, 255, 255], [234, 228, 224]]
+
+# a post-war block: ribbon windows between concrete bands
+[style.ribbon]
+rows = [
+  'wwwwwwww',
+  'wwwwwwww',
+  'gggggggg',
+  'gggggggg',
+  'gggggggg',
+  'ffffffff',
+  'wwwwwwww',
+  'wwwwwwww',
+]
+roles = {w = 19, g = 8, f = 5}
+afar = ['gg', 'ww']
+tints = [[255, 244, 222], [240, 240, 240], [255, 255, 255], [200, 200, 208]]
+
+# a house (`[house]` below): painted clapboard, a window a bay
+[style.house]
+rows = [
+  'ssssssss',
+  'ssggssss',
+  'ssggssss',
+  'llggllll',
+  'ssggssss',
+  'ssssssss',
+  'ssssssss',
+  'llllllll',
+]
+roles = {s = 27, l = 6, g = 7}
+# white, cream, pale blue, pale yellow, sage and grey paint
+tints = [
+  [255, 255, 255],
+  [255, 246, 226],
+  [232, 238, 250],
+  [255, 244, 206],
+  [234, 244, 228],
+  [226, 226, 230],
+]
+
+# a house's pitched roof: asphalt shingles in courses along the ridge (not a
+# wall: render/city.cul lays it on the slopes, a tile 4 m along the ridge and
+# 4 m down the slope)
+[style.shingle]
+rows = [
+  'ssscssss',
+  'ssscssss',
+  'ssssssss',
+  'cccccccc',
+  'sssssssc',
+  'sssssssc',
+  'ssssssss',
+  'cccccccc',
+]
+roles = {s = 3, c = 1}
+# slate, brown, red brown and green grey
+tints = [[255, 255, 255], [236, 210, 192], [246, 200, 190], [214, 228, 218]]
+
+# --- the airports' own (`[airport]` below) ----------------------------------------
+
+# a terminal: a white fascia over glass from floor to floor. Its lines run
+# along the wall only: a mullion, a line up it about a pixel wide afar,
+# blinks as the eye moves past, as the ribbon's
+# bands do not
+[style.terminal]
+rows = [
+  'wwwwwwww',
+  'wwwwwwww',
+  'gggggggg',
+  'gggggggg',
+  'gggggggg',
+  'gggggggg',
+  'gggggggg',
+  'wwwwwwww',
+]
+roles = {w = 27, g = 12}
+afar = ['gg', 'ww']
+# white, silver, a cool and a warm grey
+tints = [[255, 255, 255], [236, 242, 252], [228, 232, 236], [250, 246, 238]]
+# its roof, a white membrane, plain (no tile)
+roof = 27
+
+# a hangar, a cargo shed, a workshop: profiled metal cladding laid along
+# the wall, a joint every 2 m, no windows (lines along the wall only, as the
+# terminal's)
+[style.hangar]
+rows = [
+  'mmmmmmmm',
+  'mmmmmmmm',
+  'mmmmmmmm',
+  'llllllll',
+  'mmmmmmmm',
+  'mmmmmmmm',
+  'mmmmmmmm',
+  'llllllll',
+]
+roles = {m = 14, l = 6}
+# white, pale blue, cream and grey green paint
+tints = [[255, 255, 255], [232, 240, 255], [255, 248, 232], [228, 236, 230]]
+# its roof, light grey metal sheet, plain (no tile)
+roof = 13
+
+# --- the landmarks' own (render/landmarks.cul; the city takes none of them) ---
+
+# limestone, buff brick and terra cotta: the old towers' punched windows in a
+# sand wall, so that from afar they stand out of the grey offices and the blue
+# glass. A landmark names its stone by the tint: 0 limestone, greyed (the Empire
+# State Building), 1 buff (the San Remo), 2 terra cotta, golden (111 West 57th
+# Street), 3 the same in shade.
+[style.masonry]
+rows = 'office'
+roles = {w = 20, g = 7, l = 19}
+afar = ['gw', 'ww']
+tints = [[228, 232, 250], [255, 255, 255], [255, 246, 230], [214, 208, 200]]
+
+# white brick, white concrete and cream terra cotta: the same windows in a white
+# wall, a grey band a floor. Tint 0 white (the Chrysler Building), 1 cool (432
+# Park Avenue), 2 cream (the Woolworth Building), 3 the same in shade.
+[style.whitewall]
+rows = 'office'
+roles = {w = 27, g = 7, l = 6}
+afar = ['gw', 'ww']
+tints = [[255, 255, 255], [244, 244, 248], [255, 248, 236], [232, 232, 236]]
+
+# granite and limestone in courses of 2 m of blocks 2 m long, the vertical
+# joints staggered from course to course: the stone towers and walls of the
+# landmarks. A joint is a pixel (0.5 m), wider than a real
+# one, so it is a light grey only a little darker than the stone: close up
+# the blocks show, and a wall farther off does not read as floors or bands
+# of windows. The bed joints are on odd rows, so that where
+# render/facade.cul shrinks the tile by two a block's stone row comes first
+# and wins the tie: the half size keeps the blocks' staggered joints, not
+# bands of joint. Tint 0 the grey of a granite cleaned, 1 the tan of the
+# Brooklyn Bridge's granite and limestone. Each block is one of `stones`
+# (render/facade.cul's stone_colours): most the stone's own grey, so the wall
+# from afar keeps its colour, some the buff of a limestone and some a
+# weathered white, so that past where its joints show the wall is still
+# mottled stone and not a board of one colour.
+[style.ashlar]
+rows = [
+  'sjsssjss',
+  'jjjjjjjj',
+  'sssjsssj',
+  'sssjsssj',
+  'sssjsssj',
+  'jjjjjjjj',
+  'sjsssjss',
+  'sjsssjss',
+]
+roles = {s = 13, j = 14, l = 19, w = 27}
+stones = 'ssssllw'
+tints = [[244, 236, 231], [255, 235, 209]]
+
+# --- the roof ----------------------------------------------------------------------
+
+# concrete, one colour: what stands on a roof stands there as shapes
+# ([rooftop]); 16 x 16 pixels for 8 m
+[roof]
+px = 16
+metres = 8.0
+ground = 19
+# a city roof's faint shading: its colour times 1 +- `vary` at most, from
+# values on a grid of `vary_m` metres read between them (render/facade.cul's
+# roof_shades)
+vary = 0.05
+vary_m = 60.0
+
+# --- what stands on a flat roof ------------------------------------------------------
+
+# A city building's flat roof, close up (render/city.cul's rooftop): its
+# parapet, the walls carried `parapet_m` over the roof inside them in the
+# walls' colour; on it its stair and lift bulkheads, and on one of the old
+# middle-rise buildings a water tank on its stand. How many, how large and
+# where come from the building's hash. An airport's plain roof has none.
+# The bulkheads and the tanks fade out with distance, all there within
+# `fade[1]` metres, gone past `fade[0]`, before they are thinner than a
+# pixel and blink; the parapet fades so too, across `parapet_fade`, nearer,
+# as its inside is a line a pixel or two high from a few hundred metres that
+# blinks. Past it the roof stays its parapet's height down: along its far
+# edge what stands behind it shows through the same pixel or two, most often
+# the street, near the roof's colour, where the parapet was a line of its
+# walls' colour.
+[rooftop]
+parapet_m = 1.0
+fade = [900.0, 600.0]
+parapet_fade = [300.0, 150.0]
+# no place on the roof nearer its edge than this, metres
+margin_m = 1.0
+# bulkheads: on a building of `floors` and more on `area` m2 and more, one
+# more past each of `more` m2; half their length and width, metres (from,
+# to); their height, and a lift's from `lift_floors`
+[rooftop.bulkhead]
+floors = 3
+area = 100.0
+more = [1500.0, 4000.0]
+half_length = [1.5, 3.0]
+half_width = [1.2, 2.2]
+high = 3.0
+lift_high = 4.2
+lift_floors = 6
+# water tanks: on `share` of the buildings built from `years` of `floors`
+# (MapPLUTO's year built and its height's floors), a timber tub of `sides`
+# staves, `radius` and `high` metres (from, to), under a cone `cone` high,
+# on a steel stand `stand` high; colours by palette index
+[rooftop.tank]
+years = [1880, 1945]
+floors = [6, 20]
+share = 0.6
+sides = 8
+radius = [2.0, 2.8]
+high = [3.5, 4.5]
+cone = 1.2
+stand = 3.0
+colour = 22
+stand_colour = 1
+
+# --- houses ------------------------------------------------------------------------
+
+# A house is a building of MapPLUTO's detached one and two family classes
+# (the suburbs' outlines are given them by tools/overture.toml) no taller
+# than `max_m`: it is built in the house style under a gable roof of
+# `pitch_deg` whose ridge runs along its longest edge, rising at most
+# `max_rise_m` over the eaves. Its height is the
+# ridge's. The classes: A0 Cape Cod, A1 two storeys detached, A2 one storey,
+# A3 large suburban, A6 summer cottage, A8 bungalow colony, B2 two family
+# frame. Not the city's town houses and attached rows (A4, A5, B1 brick, B3
+# converted), which stand in brick under flat roofs.
+[house]
+classes = ['A0', 'A1', 'A2', 'A3', 'A6', 'A8', 'B2']
+max_m = 15.0
+pitch_deg = 30.0
+max_rise_m = 4.0
+
+# A low building of the city not a house, a shop, a factory or a garage stands
+# in brick: in one of these styles, each taking its share of them, drawn by
+# the building's own number (render/facade.cul's style_of)
+[brick]
+shares = [
+  {style = 'brick', share = 0.5},
+  {style = 'rosebrick', share = 0.25},
+  {style = 'orangebrick', share = 0.25},
+]
+
+# --- what does not stand on the ground --------------------------------------------
+
+# Buildings off the ground, by the City's feature code (Overture's roofs and
+# carports are given the canopies' by tools/overture.toml): a canopy (a gas
+# station's, a roof over a walk, a carport) is a slab `slab_m` thick at its
+# roof with no walls under it; a skybridge is its top floor alone, if it has
+# more than one.
+[raised]
+canopy = [1001]
+skybridge = [2110]
+slab_m = 0.6
+
+# --- the airports' buildings ------------------------------------------------------
+
+# A building on the grounds of an airport built (world/airport_grounds.cul) is
+# built in the airport's styles. The data says no more of them than that they
+# serve an airport (MapPLUTO's T1 lots are every building of JFK and LGA, the
+# terminals and the hangars alike; Overture leaves most of EWR's and TEB's
+# unclassed), so the terminals, the garages and the others an airport has a
+# few of are named here by their number (the City's BIN; Overture's,
+# buildings_out.bin's, at EWR, which a new Overture release may change:
+# tests/render/test_facade.cul finds each on its grounds). One named takes its
+# style wherever it stands.
+[airport]
+# the style of a building on the grounds that no number names and that is no
+# house, when its land use is one of `own_uses`: unknown (0), industrial (6),
+# transport (7). The others (offices, hotels, garages, ...) keep the city's
+# styles.
+grounds = 'hangar'
+own_uses = [0, 6, 7]
+
+[airport.named]
+terminal = [
+  # JFK: Terminals 1, 4, 5, 6, 7 and 8, Terminal 8's satellite, the TWA
+  # Flight Center
+  4542257, 4542179, 4542276, 4621120, 4542272, 4542290, 4542158, 4596981,
+  # LGA: Terminal C; Terminal B's hall, its concourses and its west wing
+  4439232, 4620588, 4795026, 4795027, 4439236,
+  # EWR: Terminals A, B and C, the old Terminal A; the control tower's
+  # shaft and cab
+  2878676736, 3309713453, 3432076386, 2962433274, 3129172616, 2300397016,
+]
+# the garages the data gives no land use of a garage
+ribbon = [
+  # JFK: the garages of the Central Terminal Area
+  4542297, 4798021, 4542243, 4798020, 4542337, 4798019,
+  # LGA: Terminal B's and Terminal C's
+  4621134, 4621135,
+  # EWR: the Marriott, concrete bands
+  3544956256,
+]
+glass = [
+  # JFK: the TWA Hotel's wings
+  4621049,
+]
+# LGA: the Marine Air Terminal (Terminal A), 1940, in stone
+office = [4453833]
+
+# --- the light on the walls ---------------------------------------------------
+
+[light]
+# How the shade is baked; the sun it is baked from, and the colours of its
+# light and the sky's, are the time of day's (render/art/daytime.toml).
+#
+# the share of its light a face in shade keeps (about
+# 3/10 of the light, the rest of the range being the 0.685 floor of a wall,
+# as the stylised grade `middle` has it)
+shade_floor = 0.685
+# a face of a 200 m box (one colour a face, from afar) keeps this share of the
+# colour a wall in full light would have
+flat_box = 0.9
+
+# --- a wall's gradient ------------------------------------------------------------
+
+[gradient]
+# over its first `foot_m` metres a wall goes from a cool contact shade (foot)
+# through mid to the full light (top) at the roof
+foot_m = 12.0
+foot = [186, 190, 212]
+mid = [234, 234, 240]
+top = [255, 255, 255]
+
+# --- a building's own tint -------------------------------------------------------
+
+[tint]
+# the brightness and the hue each building varies by, as shares of full
+bright_jitter = 0.06
+hue_jitter = 0.06

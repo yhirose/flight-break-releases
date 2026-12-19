@@ -1,0 +1,4 @@
+source = "made of render/art/landmarks/, on buildings.bin, buildings_out.bin and heights.bin"
+landmarks = 58
+pieces = 20140
+area = "f42bee69a16d"

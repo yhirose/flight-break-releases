@@ -1,0 +1,666 @@
+# The names and addresses the start's map finds: data/gazetteer.bin, made by
+# tools/gazetteer.cul from the game's own landmarks and airports, GNIS's
+# names, TIGER's area and point landmarks, and TIGER's address ranges. Nothing
+# is asked of the network. Makes values only.
+#
+#   let g = Gazetteer(data.load('gazetteer.bin'))   # read once, when needed
+#   g.search('350 fifth avenue', (x, y))
+#       # [{label, x, y, kind}], best first: a "lat,lon", then addresses,
+#       # then names, each the nearest (x, y) first (the map's cursor); a
+#       # name's label in the language it was found by (the Statue of
+#       # Liberty's Japanese, typed in Japanese)
+#   let more = named([{label, x, y, kind}])   # names the file does not hold
+#   g.search(query, (x, y), extra: more)      # found with its own, as the
+#                                             # game's (a scenery package's)
+#   g.chars()                      # every character a label has, and
+#                                  # the hiragana typed for its katakana
+#   key('West 62nd Street')        # 'w 62nd st': how names are compared
+#   pack({names, languages, counties, streets, blocks})   # the file's bytes
+#
+# A name has its label (English, its sources') and, where the tables of
+# tools/names/ give one, a label in each other language; any of them finds it,
+# whatever the language the game is in. Names and the query are put in one
+# form (`words`), the same for every language: the text cut into words at
+# Unicode's word boundaries (UAX #29), its case, its full-width forms and its
+# accents folded, hiragana as katakana (and katakana's "v" as its "b"), a word
+# its letters and digits alone (an apostrophe, a full stop joined: "Macy's",
+# "St."), a run of a script written without spaces (world/writing.cul: Han,
+# kana) one word, and the words USPS Publication 28 shortens (Street, Avenue,
+# West, ...) and the ordinals (Fifth) shortened as TIGER spells them, so "350
+# Fifth Avenue" finds TIGER's "5th Ave". Every word of the query must be a
+# word of what it finds, the last one perhaps unfinished, a run of a script
+# without spaces anywhere in one of its runs, as such a script has no words to
+# start at (`matches`): a name's in any order ("liberty statue", the Japanese
+# for "goddess" alone); an address's house number first, then its street's
+# words in order. Words after an address's street put the blocks whose town,
+# county (a borough) or ZIP code they name first, a state's code and the
+# country passed over, so an address as a map app copies it ("350 5th Ave, New
+# York, NY 10118") finds it. An address is placed along the range of the
+# street's block that holds its number, on the side of its parity (TIGER's
+# address ranges, the way the Census Bureau's own geocoder reads them), and
+# named after a landmark within ADDRESS_NEAR_M of it. The game's landmarks and
+# airports come before the other names that match as well.
+#
+# The file (little-endian; every table a column of one type, unpacked at
+# once; a list of text, its lines joined by "\n" after a u32 byte count):
+#   u32 n_names; u8 kind[n]; f32 xy[2n]; the labels; their keys
+#   u32 n_languages; their codes; for each, the names' labels in it ('' for
+#     none) and their keys
+#   u32 n_counties; the labels; their keys
+#   u32 n_streets; the labels; their keys
+#   u32 n_blocks; u32 street[n], zip[n] (0 none), town[n] (a name's index,
+#     NONE none), county[n], first_edge[n + 1]
+#   u32 n_edges; i32 range[4n] (left from, left to, right from, right to;
+#     NONE_HOUSE for a side with none); u32 first_point[n + 1]
+#   u32 n_points; f32 xy[2n]
+# A block is a street in one ZIP code; its edges are TIGER's, in order.
+# House numbers are numbers; Queens' "37-15" is 37 * 1000 + 15
+# (house_number).
+
+import area from './area.cul'
+import geo from './geo.cul'
+import writing from './writing.cul'
+
+# the kinds of a name; the first GAME_KINDS are the game's own
+let GAME_KINDS = 2
+let KINDS = [
+  'landmark',
+  'airport',
+  'town',
+  'park',
+  'summit',
+  'water',
+  'island',
+  'other',
+]
+let NONE = 0xffffffff
+let NONE_HOUSE = -1
+let ADDRESS_NEAR_M = 100.0
+# the most candidates a search gives
+let LIMIT = 8
+# the words after an address's street that name no town, county or ZIP code
+# here: the states' codes and the country, as a map app copies an address
+let BEYOND = ['ny', 'nj', 'ct', 'usa', 'us']
+
+# USPS Publication 28, appendix C (street suffixes) and B (directionals),
+# the words of them the area's names use; and words TIGER shortens in its
+# landmarks' names
+let SHORT = {
+  avenue: 'ave',
+  av: 'ave',
+  avn: 'ave',
+  street: 'st',
+  str: 'st',
+  road: 'rd',
+  boulevard: 'blvd',
+  drive: 'dr',
+  place: 'pl',
+  lane: 'ln',
+  court: 'ct',
+  terrace: 'ter',
+  parkway: 'pkwy',
+  highway: 'hwy',
+  expressway: 'expy',
+  turnpike: 'tpke',
+  square: 'sq',
+  plaza: 'plz',
+  circle: 'cir',
+  crescent: 'cres',
+  alley: 'aly',
+  bridge: 'brg',
+  north: 'n',
+  south: 's',
+  east: 'e',
+  west: 'w',
+  northeast: 'ne',
+  northwest: 'nw',
+  southeast: 'se',
+  southwest: 'sw',
+  mount: 'mt',
+  mountain: 'mtn',
+  fort: 'ft',
+  saint: 'st',
+  national: 'natl',
+  monument: 'mnmt',
+  memorial: 'meml',
+  center: 'ctr',
+  centre: 'ctr',
+  international: 'intl',
+  airport: 'arpt',
+  arprt: 'arpt',
+  island: 'is',
+  first: '1st',
+  second: '2nd',
+  third: '3rd',
+  fourth: '4th',
+  fifth: '5th',
+  sixth: '6th',
+  seventh: '7th',
+  eighth: '8th',
+  ninth: '9th',
+  tenth: '10th',
+  eleventh: '11th',
+  twelfth: '12th',
+  thirteenth: '13th',
+  fourteenth: '14th',
+  fifteenth: '15th',
+  sixteenth: '16th',
+  seventeenth: '17th',
+  eighteenth: '18th',
+  nineteenth: '19th',
+  twentieth: '20th',
+}
+
+# hiragana, and how far its katakana is from it
+let HIRAGANA = 0x3041..=0x3096
+let TO_KATAKANA = 0x60
+
+# katakana's "v" (vu and vu with a small vowel) and the "b" Japanese writes
+# the same names with: one sound, spelled either way by translators
+let VU = [
+  ["\u30f4\u30a1", "\u30d0"],
+  ["\u30f4\u30a3", "\u30d3"],
+  ["\u30f4\u30a7", "\u30d9"],
+  ["\u30f4\u30a9", "\u30dc"],
+  ["\u30f4", "\u30d6"],
+]
+
+# `text` with its full-width forms and case folded, its accents taken off
+# (the marks a Latin, Greek or Cyrillic letter is written with), hiragana
+# as katakana and katakana's "v" as its "b": what names and queries are
+# compared in
+fn fold(text) {
+  let cps = text
+    .normalize('NFKC')
+    .lower()
+    .normalize('NFKD')
+    .code_points()
+    .filter(|c| !(0x300..=0x36F).contains(c))
+    .map(|c| HIRAGANA.contains(c) ? c + TO_KATAKANA : c)
+    .collect()
+  VU.reduce(
+    String.from_code_points(cps).normalize('NFC'),
+    |s, (v, b)| s.replace(v, b),
+  )
+}
+
+let all_unspaced = |s| s.code_points().all(writing.unspaced)
+# a house number's digits: TIGER's, ASCII (a digit of another script is a
+# word like any other)
+let DIGITS = Regex.compile('^[0-9]+$')
+let digits = |s| DIGITS.test(s)
+
+# The words of `text` in the form names are compared in (fold's): cut at
+# Unicode's word boundaries, a word its letters and digits alone, a run of a
+# script without spaces one word (across its own marks: the middle dot between
+# the katakana of "Yorktown" and "Heights"), a hyphen between digits kept
+# (Queens' house numbers), each other word shortened as SHORT says
+fn words(text) {
+  let segs = fold(text).words().map(|(t, w)| (t.to_string(), w)).collect()
+  let out = []
+  # whether out's last word is a run of a script without spaces, going on
+  mut open = false
+  for i, (t, is_word) in segs.enumerate() {
+    if !is_word {
+      open = open && all_unspaced(t)
+      continue
+    }
+    let w = t.iter().filter(|c| c.is_alnum()).join('')
+    continue if w == ''
+    let end = out.size() - 1
+    let unspaced = all_unspaced(w)
+    cond {
+      unspaced && open => {
+        out[end] += w
+      },
+      unspaced => {
+        out.push(w)
+      },
+      i > 0 &&
+        segs[i - 1][0] == '-' &&
+        digits(t) &&
+        end >= 0 &&
+        digits(out[end]) => {
+        out[end] += "-{w}"
+      },
+      _ => {
+        out.push(SHORT.get(w, w))
+      },
+    }
+    open = unspaced
+  }
+  out
+}
+
+fn key(text) {
+  words(text).join(' ')
+}
+
+# A house number as the file keeps it ("350" 350, "37-15" 37015), or nil
+fn house_number(text) {
+  let parts = text.split('-')
+  return nil if parts.size() > 2 || parts.any(|p| !digits(p))
+  parts.size() == 1
+    ? to_long(parts[0])
+    : to_long(parts[0]) * 1000 + to_long(parts[1])
+}
+
+# Query word `q` against word `w`: the same, or, the query's last, its
+# beginning (typed so far); `run` (a run of a script without spaces, as
+# runs_of says of the query once) anywhere in it
+fn word_is(q, w, last, run = false) {
+  cond {
+    run => w.contains(q),
+    last => w.starts_with(q),
+    _ => w == q,
+  }
+}
+
+# Which of the query's `words` are runs of a script without spaces
+fn runs_of(words) {
+  words.map(all_unspaced)
+}
+
+# Whether every word of `query` is a word of `found` (each its own, in any
+# order), the last perhaps unfinished. Run on every name at each key, so
+# it makes nothing: the words taken are bits of `used` (a name has fewer
+# than 63)
+fn matches(query, found, runs = runs_of(query)) {
+  let (nq, nf) = (query.size(), found.size())
+  mut used = 0
+  # by index, not enumerate(): this runs on every name at each key
+  for i in 0..nq {
+    let q = query[i]
+    let last = i == nq - 1
+    # a run of a script without spaces has no word of its own to take: a
+    # run that holds it may hold the next too (two pieces of one name
+    # typed apart)
+    let shared = runs[i]
+    mut hit = -1
+    for k in 0..nf {
+      if (shared || used >> k & 1 == 0) && word_is(q, found[k], last, shared) {
+        hit = k
+        break
+      }
+    }
+    return false if hit < 0
+    used |= 1 << hit unless shared
+  }
+  true
+}
+
+fn dist(ax, ay, bx, by) {
+  Math.sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay))
+}
+
+class Gazetteer {
+  new(@bytes) {
+    @at = 0
+    let nn = self.u32(1)[0]
+    @kinds = String.unpack('u8', @bytes, at: @at, count: nn)
+    @at += nn
+    @name_xy = self.f32(2 * nn)
+    @labels = self.lines()
+    @name_words = self.lines().map(|k| k.split(' '))
+    # the names' labels and words in each language: their sources' first,
+    # then the tables' ('' and [] where a name has none in one)
+    @label_sets = [@labels]
+    @word_sets = [@name_words]
+    # every character of the labels, made when first asked (chars)
+    @all_chars = nil
+    let nl = self.u32(1)[0]
+    self.lines()  # their codes
+    for _ in 0..nl {
+      @label_sets.push(self.lines())
+      @word_sets.push(self.lines().map(|k| k == '' ? [] : k.split(' ')))
+    }
+    let nc = self.u32(1)[0]
+    @county_labels = self.lines()
+    @county_words = self.lines().map(|k| k.split(' '))
+    let ns = self.u32(1)[0]
+    @street_labels = self.lines()
+    @street_words = self.lines().map(|k| k.split(' '))
+    let nb = self.u32(1)[0]
+    @block_street = self.u32(nb)
+    @block_zip = self.u32(nb)
+    @block_town = self.u32(nb)
+    @block_county = self.u32(nb)
+    @block_edge = self.u32(nb + 1)
+    let ne = self.u32(1)[0]
+    @ranges = String.unpack('i32', @bytes, at: @at, count: 4 * ne)
+    @at += 16 * ne
+    @edge_point = self.u32(ne + 1)
+    let np = self.u32(1)[0]
+    @points_at = @at
+    throw "gazetteer: {np} points, the file {@bytes.size()} bytes" if @points_at +
+      8 * np !=
+      @bytes.size() ||
+      nc == 0
+    # the blocks of each street, and the streets by their first word
+    @blocks_of = range(ns).map(|_| []).collect()
+    for b in 0..nb {
+      @blocks_of[@block_street[b]].push(b)
+    }
+    @by_first = {}
+    for s in 0..ns {
+      @by_first.get_or_put(@street_words[s][0], []).push(s)
+    }
+    @landmarks = range(nn).filter(|i| KINDS[@kinds[i]] == 'landmark').collect()
+  }
+
+  # --- reading the file, from @at on ---
+
+  u32(count) {
+    let v = String.unpack('u32', @bytes, at: @at, count:)
+    @at += 4 * count
+    v
+  }
+
+  f32(count) {
+    let v = String.unpack('f32', @bytes, at: @at, count:)
+    @at += 4 * count
+    v
+  }
+
+  lines() {
+    let n = self.u32(1)[0]
+    let v = @bytes.slice(@at, @at + n).split("\n").map(|s| s.to_string())
+    @at += n
+    v
+  }
+
+  # --- the search ---
+
+  # The candidates for `query`, best first, at most `limit`; among equals,
+  # the nearest `near` (plane metres) first. `extra` (named's) are names
+  # the file does not hold, found with its own as the game's are.
+  search(query, near = (0.0, 0.0), limit = LIMIT, *, extra = []) {
+    let q = words(query)
+    let found = [...self.at_latlon(query), ...self.addresses(q, near, limit)]
+    # the names, only to fill what is left: they are the dearer search
+    return found.slice(0, limit) if found.size() >= limit
+    [...found, ...self.names(q, near, limit - found.size(), extra)]
+  }
+
+  # "lat,lon" within the area: itself
+  at_latlon(query) {
+    let ll = geo.parse_latlon(query)
+    return [] if ll == nil
+    let (x, y) = geo.to_xy(ll[0], ll[1])
+    return [] unless area.contains(x, y)
+    [{label: "{ll[0]:.5f}, {ll[1]:.5f}", x, y, kind: 'point'}]
+  }
+
+  # Names the query's words are words of, in any language: those it is the
+  # whole of (every word finished) first, then the game's own, each the
+  # nearest first, labelled in the language they were found by (of a name
+  # found in two, the one it is the whole of, else its sources'); of a
+  # landmark's names at one place (its other names), the best; `extra`
+  # (named's) after the file's, as the game's own
+  names(q, (nx, ny), limit, extra = []) {
+    return [] if q.empty()
+    let runs = runs_of(q)
+    # 0 when `w` is the whole of the query, 1 when the query is part of it,
+    # nil when not
+    let fit = fn (w) {
+      return nil if w.empty() || !matches(q, w, runs)
+      w.size() == q.size() && q.all(|word| w.contains(word)) ? 0 : 1
+    }
+    let n = @labels.size()
+    let hits = []
+    for i in 0..n {
+      mut best = nil
+      for set in 0..@word_sets.size() {
+        let whole = fit(@word_sets[set][i])
+        best = (whole, set) if whole != nil && (best == nil || whole < best[0])
+      }
+      continue if best == nil
+      let (x, y) = (@name_xy[2 * i], @name_xy[2 * i + 1])
+      let game = @kinds[i] < GAME_KINDS ? 0 : 1
+      hits.push((best[0], game, dist(x, y, nx, ny), i, best[1]))
+    }
+    for j, e in extra.enumerate() {
+      let whole = fit(e.words)
+      hits.push((whole, 0, dist(e.x, e.y, nx, ny), n + j, 0)) if whole != nil
+    }
+    let out = []
+    for (_, _, _, i, set) in hits.sorted() {
+      let found = if i < n {
+        {
+          label: @label_sets[set][i],
+          x: @name_xy[2 * i],
+          y: @name_xy[2 * i + 1],
+          kind: KINDS[@kinds[i]],
+        }
+      } else {
+        let e = extra[i - n]
+        {label: e.label, x: e.x, y: e.y, kind: e.kind}
+      }
+      continue if out.any(|o| o.x == found.x && o.y == found.y)
+      out.push(found)
+      break if out.size() == limit
+    }
+    out
+  }
+
+  # Every character the names' labels have, in every language, and the
+  # hiragana a query may type for their katakana (fold's), each once: what
+  # a screen loads its type with to draw the line and the candidates
+  chars() {
+    @all_chars ??= label_chars(@label_sets)
+    @all_chars
+  }
+
+  # A house number, then a street's words: each block of the street whose
+  # range holds the number; those whose town, county or ZIP code the words
+  # after the street name first (a state's code and the country, as a map
+  # app copies an address, passed over), then the whole street typed, each
+  # the nearest first
+  addresses(q, (nx, ny), limit) {
+    return [] if q.size() < 2
+    let num = house_number(q[0])
+    return [] if num == nil
+    let rest = q.slice(1, q.size())
+    let hits = []
+    for f in @by_first.keys() {
+      continue unless word_is(rest[0], f, rest.size() == 1)
+      for s in @by_first[f] {
+        let after = self.street_rest(rest, @street_words[s])
+        continue if after == nil
+        let extra = after.filter(|w| !BEYOND.contains(w))
+        let whole = rest.size() >= @street_words[s].size() ? 0 : 1
+        for b in @blocks_of[s] {
+          let at = self.place(b, num)
+          continue if at == nil
+          let missed = self.missed(extra, b)
+          hits.push((missed, whole, dist(at[0], at[1], nx, ny), b, at))
+        }
+      }
+    }
+    hits.sorted_by(|(
+      m,
+      w,
+      d,
+      b,
+      _,
+    )| (m, w, d, b)).slice(0, limit).map(fn ((_, _, _, b, (x, y))) {
+      {label: self.address_label(q[0], b, x, y), x, y, kind: 'address'}
+    })
+  }
+
+  # How many of `extra` are not words of block `b`'s town, county or ZIP
+  # code (the last perhaps unfinished)
+  missed(extra, b) {
+    let place = self.place_words(b)
+    let n = extra.size()
+    extra.enumerate().filter(fn ((i, w)) {
+      !place.any(|p| word_is(w, p, i == n - 1))
+    }).count()
+  }
+
+  # "350 5th Ave (Empire State Building), Manhattan, New York 10118", the
+  # landmark there named first, so a short line cuts the ZIP code; without
+  # one, the town: "350 5th Ave, Park Slope, Brooklyn 11215"
+  address_label(number, b, x, y) {
+    let near = self.landmark_near(x, y)
+    let place = cond {
+      near != nil => " ({near})",
+      @block_town[b] != NONE => ", {@labels[@block_town[b]]}",
+      _ => '',
+    }
+    let zip = @block_zip[b] == 0 ? '' : " {@block_zip[b]:05d}"
+    "{number} {@street_labels[@block_street[b]]}{place}, {@county_labels[@block_county[b]]}{zip}"
+  }
+
+  # The words of block `b`'s town, county and ZIP code
+  place_words(b) {
+    let town = @block_town[b] == NONE ? [] : @name_words[@block_town[b]]
+    let zip = @block_zip[b] == 0 ? [] : ["{@block_zip[b]:05d}"]
+    [...town, ...@county_words[@block_county[b]], ...zip]
+  }
+
+  # The query's words after the house number against a street's: nil if
+  # they are not its words in order (the last perhaps unfinished, or the
+  # street's left out where the query stops), else the words after them
+  street_rest(rest, street) {
+    let n = Math.min(rest.size(), street.size())
+    for i in 0..n {
+      return nil unless word_is(rest[i], street[i], i == rest.size() - 1)
+    }
+    rest.slice(n, rest.size())
+  }
+
+  # Where number `num` is along block `b`: on the edge whose range on a side
+  # holds it with that side's parity, as far along as the number is through
+  # the range; nil if none does
+  place(b, num) {
+    for e in @block_edge[b]..@block_edge[b + 1] {
+      for side in 0..2 {
+        let (
+          lo,
+          hi,
+        ) = (@ranges[4 * e + 2 * side], @ranges[4 * e + 2 * side + 1])
+        continue if lo == NONE_HOUSE || hi == NONE_HOUSE
+        continue unless num % 2 == lo % 2
+        continue unless num >= Math.min(lo, hi) && num <= Math.max(lo, hi)
+        let t = hi == lo ? 0.5 : to_float(num - lo) / to_float(hi - lo)
+        return self.along(e, t)
+      }
+    }
+    nil
+  }
+
+  # The point fraction `t` of the way along edge `e`'s line
+  along(e, t) {
+    let (p0, p1) = (@edge_point[e], @edge_point[e + 1])
+    let n = p1 - p0
+    let xy = String.unpack('f32', @bytes, at: @points_at + 8 * p0, count: 2 * n)
+    let seg = |i| dist(xy[2 * i - 2], xy[2 * i - 1], xy[2 * i], xy[2 * i + 1])
+    mut left = t * range(1, n).map(seg).sum()
+    for i in 1..n {
+      let d = seg(i)
+      if left <= d || i == n - 1 {
+        let u = d > 0.0 ? Math.clamp(left / d, 0.0, 1.0) : 0.0
+        return (
+          xy[2 * i - 2] + (xy[2 * i] - xy[2 * i - 2]) * u,
+          xy[2 * i - 1] + (xy[2 * i + 1] - xy[2 * i - 1]) * u,
+        )
+      }
+      left -= d
+    }
+    (xy[0], xy[1])
+  }
+
+  # The label of the nearest landmark within ADDRESS_NEAR_M of (x, y), or nil
+  landmark_near(x, y) {
+    let near = @landmarks
+      .map(|i| (dist(@name_xy[2 * i], @name_xy[2 * i + 1], x, y), i))
+      .filter(|(d, _)| d <= ADDRESS_NEAR_M)
+    near.empty() ? nil : @labels[near.min()[1]]
+  }
+}
+
+# Names `list` ([{label, x, y, kind}]) as search's `extra` takes them: each
+# with its label's words (`words`)
+fn named(list) {
+  list.map(|e| {...e, words: words(e.label)})
+}
+
+# Every character `label_sets`' labels have, and the hiragana a query may
+# type for their katakana (fold's), each once, in code point order
+fn label_chars(label_sets) {
+  let cs = Set()
+  for labels in label_sets {
+    for l in labels {
+      for c in l.code_points() {
+        cs.add(c)
+        cs.add(c - TO_KATAKANA) if HIRAGANA.contains(c - TO_KATAKANA)
+      }
+    }
+  }
+  String.from_code_points(cs.to_array().sorted())
+}
+
+# --- the file, written -----------------------------------------------------
+
+# a list of text: its lines joined after their byte count
+fn text_lines(xs) {
+  let s = xs.join("\n")
+  String.pack('u32', [s.size()]) + s
+}
+
+# labels, then their keys
+fn labelled(labels) {
+  text_lines(labels) + text_lines(labels.map(key))
+}
+
+# The file's bytes (the layout above) of `t`: {names: [{label, kind, x, y,
+# other: {code: label}}], languages: [code] (the other languages a name
+# may have a label in), counties: [label], streets: [label], blocks:
+# [{street (its index), zip (0 none), town (a name's index, or NONE),
+# county (its index), edges: [{range: [lf, lt, rf, rt], pts: [x, y, ...]}]}]}
+fn pack(t) {
+  let ns = t.names
+  let first_edge = [0]
+  let ranges = []
+  let first_point = [0]
+  let xy = []
+  for b in t.blocks {
+    for e in b.edges {
+      ranges.extend(e.range)
+      xy.extend(e.pts)
+      first_point.push(xy.size() / 2)
+    }
+    first_edge.push(first_point.size() - 1)
+  }
+  let others = t.languages.map(|code| labelled(ns.map(|n| n.other.get(
+    code,
+    '',
+  ))))
+  [
+    String.pack('u32', [ns.size()]),
+    String.pack('u8', ns.map(|n| KINDS.index_of(n.kind))),
+    String.pack('f32', ns.flat_map(|n| [n.x, n.y])),
+    labelled(ns.map(|n| n.label)),
+    String.pack('u32', [t.languages.size()]),
+    text_lines(t.languages),
+    ...others,
+    String.pack('u32', [t.counties.size()]),
+    labelled(t.counties),
+    String.pack('u32', [t.streets.size()]),
+    labelled(t.streets),
+    String.pack('u32', [t.blocks.size()]),
+    String.pack('u32', t.blocks.map(|b| b.street)),
+    String.pack('u32', t.blocks.map(|b| b.zip)),
+    String.pack('u32', t.blocks.map(|b| b.town)),
+    String.pack('u32', t.blocks.map(|b| b.county)),
+    String.pack('u32', first_edge),
+    String.pack('u32', [first_point.size() - 1]),
+    String.pack('i32', ranges),
+    String.pack('u32', first_point),
+    String.pack('u32', [xy.size() / 2]),
+    String.pack('f32', xy),
+  ].join('')
+}
+
+export {KINDS, NONE, NONE_HOUSE, ADDRESS_NEAR_M, LIMIT, SHORT, words, key, house_number, matches, Gazetteer, named, label_chars, pack}

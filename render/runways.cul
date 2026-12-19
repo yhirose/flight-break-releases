@@ -1,0 +1,271 @@
+# The runways with their markings (the shapes are world/markings.cul's). The
+# grass round them is the ground image's (tools/land.cul mows an airport's
+# land).
+#
+# What a far marking looks like depends on where the eye is (it is grown to
+# a pixel and faded, world/markings.cul widen), so a runway's grid is made
+# again when the eye has moved by more than REBUILD of its distance to the
+# runway: every few seconds far out, every few frames over the threshold. A
+# grid takes milliseconds, more than its share of a frame (its triangles
+# are the colours it shows, no more far off than near: world/markings.cul Grid),
+# so it is made over as many frames as it needs, in its share of
+# render/budget.cul's time a frame; the old grid stays on screen until the
+# new one is whole. It is handed over in one
+# call per mesh (mesh.load), its vertices about the runway's middle so
+# culling works.
+#
+# The grids lie on the terrain, at the field's elevation the terrain is
+# flattened to (tools/heights.cul keeps it no higher under them), and are
+# drawn in front of it by a depth bias rather than a hole cut in it, in
+# render/depth.cul's order: the taxiways and aprons (render/pavement.cul) in
+# front of the ground, the runway's pavement more, the longer of two
+# crossing runways the most, so its markings run through the crossing as on
+# the airport.
+
+import markings from '../world/markings.cul'
+import budget from './budget.cul'
+import depth from './depth.cul'
+import space from './space.cul'
+import fr from './frame.cul'
+
+# the eye moves this share of its distance before a grid is made again
+let REBUILD = 0.01
+# strips made between two looks at the clock
+let STRIPS = 8
+# a mesh holds at most 65535 vertices: whole triangles, 3 each; the
+# vertices are not shared (each cell has its own colour), so the indices
+# are 0, 1, 2, ... once for all meshes
+let MESH_TRIS = 65535 / 3
+let INDICES = String.pack('u16', range(3 * MESH_TRIS).collect())
+# (r, g, b) of the asphalt and the paint
+let ASPHALT = (122, 125, 138)
+let PAINT = (246, 242, 233)
+
+fn mix((r0, g0, b0), (r1, g1, b1), t) {
+  let m = |a, b| to_long(Math.round(a + (b - a) * t))
+  (m(r0, r1), m(g0, g1), m(b0, b1))
+}
+
+# A material in front of the terrain by the depth bias (slope, units)
+# (render/depth.cul's), its colour `(r, g, b)` (what the vertices' colours
+# are multiplied by)
+fn biased_by(view, (slope, units), (r, g, b)) {
+  view.add_material().unlit().depth_bias(slope, units).rgb(r, g, b)
+}
+
+class Runways {
+  # `light` the time's (render/daytime.cul): the grids have no shade of
+  # their own, and take the light flat ground has; `root` the node their
+  # meshes hang from (a node, or the view itself)
+  new(@view, light, @root) {
+    let all = markings.all()
+    let tint = light.flat()
+    # an airport's runways by length: the shortest 0, the longest the most
+    # (render/depth.cul's runway)
+    let rank = |r| all
+      .filter(|o| o.a.airport == r.a.airport)
+      .sorted_by(|o| o.len)
+      .index_of(r)
+    # the most rank a runway has
+    @most = all.map(rank).reduce(0, Math.max)
+    @runways = all.map(fn (r) {
+      let (cx, cy) = r.to_world(r.len / 2.0, 0.0)
+      {
+        runway: r,
+        marks: r.marks(),
+        centre: space.scene(cx, cy, r.z),
+        mat: biased_by(view, depth.runway(rank(r)), tint),
+        # the eye the grid on screen (or being made) is for, its nodes and
+        # triangles
+        mut eye: nil,
+        mut nodes: [],
+        mut tris: 0,
+      }
+    })
+    # the grid being made: {g, grid, k, buf, add}
+    @job = nil
+    # the eye choose() was last given
+    @eye = nil
+  }
+
+  # forget where the eye came from: every grid is made again for the next eye,
+  # and one begun for the last is let go
+  warp() {
+    for g in @runways {
+      g.eye = nil
+    }
+    @job = nil
+  }
+
+  # The eye at world (x, y, z) the grids are to be made for.
+  choose(eye, _fwd) {
+    @eye = eye
+  }
+
+  # how wrong the screen is where the grids most want making
+  # (render/budget.cul's rank): a HOLE while a runway has no grid on screen
+  # yet; making a grid again as the eye moves only makes it finer (the old
+  # one stays until the new one is whole)
+  wrong() {
+    @runways.any(|g| g.nodes.empty()) ? budget.HOLE : budget.FINER
+  }
+
+  # Make the grids the eye choose() was given has moved away from until the
+  # clock reaches `until` (Time.monotonic seconds; Math.inf: until every one
+  # is made).
+  make(until) {
+    # nothing to make for before the first choose()
+    return if @eye == nil
+    while Time.monotonic() < until {
+      if @job == nil {
+        @job = self.plan(@eye)
+        return if @job == nil
+        continue
+      }
+      let j = @job
+      if j.grid == nil {
+        self.cut(j)
+        continue
+      }
+      j.grid.emit(j.k, j.k + STRIPS, j.add)
+      j.k += STRIPS
+      # packed a slice at a time: the arrays stay small, and the grid is
+      # bytes ready to hand over when it is whole
+      let b = j.buf
+      b.pos_parts.push(String.pack('f32', b.pos))
+      b.col_parts.push(b.col.join(''))
+      b.pos = []
+      b.col = []
+      if j.k >= j.grid.size {
+        self.show(j)
+        @job = nil
+      }
+    }
+  }
+
+  # (slope, units) of the depth bias of what lies on a runway (the
+  # airports' lights, an aircraft's shadow): render/depth.cul's on_runways
+  # of the runway drawn most in front
+  get on_top_bias() {
+    depth.on_runways(@most)
+  }
+
+  # the triangles and nodes of the grids on screen
+  get triangles() {
+    @runways.map(|g| g.tris).sum()
+  }
+
+  get nodes() {
+    @runways.map(|g| g.nodes.size()).sum()
+  }
+
+  # The grid to make next, for the runway the eye has moved furthest from
+  # (as a share of REBUILD of its distance), or nil when none has moved
+  # enough.
+  plan((x, y, z)) {
+    mut (pick, most) = (nil, 1.0)
+    for g in @runways {
+      let r = g.runway
+      let (u, v) = r.frame(x, y)
+      let h = z - r.z
+      mut share = Math.inf
+      if g.eye != nil {
+        # from the eye to the nearest point of the runway
+        let du = Math.max(-u, u - r.len, 0.0)
+        let dv = Math.max(Math.abs(v) - r.width / 2.0, 0.0)
+        let hh = Math.max(h, markings.MIN_EYE)
+        let dist = Math.sqrt(du * du + dv * dv + hh * hh)
+        let (pu, pv, ph) = g.eye
+        let moved = Math.sqrt((u - pu) ** 2 + (v - pv) ** 2 + (h - ph) ** 2)
+        share = moved / (REBUILD * dist)
+      }
+      if share > most {
+        pick = (g, u, v, h)
+        most = share
+      }
+    }
+    return nil if pick == nil
+    let (g, u, v, h) = pick
+    g.eye = (u, v, h)
+    let r = g.runway
+    # the runway's triangles: the slice being made (corners, colour bytes)
+    # and the slices made, packed
+    let buf = {mut pos: [], mut col: [], pos_parts: [], col_parts: []}
+    # The runway's frame is affine: about its middle (u = mid, v = 0, the
+    # node's place), a corner (u, v) is the world (ux du + uy v, uy du - ux v)
+    # with du = u - mid, the Scene (x, 0, -y) of that. The grid's triangles
+    # are clockwise in (u, v) and the frame mirrors, so they face up as they
+    # come (tests/world/test_markings.cul). The colour changes only when the
+    # paint does (a cell's triangles come together): its three corners'
+    # colour bytes are made then and handed on whole.
+    let (mid, ux, uy) = (r.len / 2.0, r.a.ux, r.a.uy)
+    let paint_of = {mut last: nil, mut bytes: ''}
+    let corner = |cu, cv| {
+      let du = cu - mid
+      buf.pos.push(ux * du + uy * cv)
+      buf.pos.push(0.0)
+      buf.pos.push(ux * cv - uy * du)
+    }
+    let add = |u0, v0, u1, v1, u2, v2, paint| {
+      if paint != paint_of.last {
+        let (cr, cg, cb) = mix(ASPHALT, PAINT, paint)
+        paint_of.bytes = String.pack(
+          'u8',
+          [cr, cg, cb, 255, cr, cg, cb, 255, cr, cg, cb, 255],
+        )
+        paint_of.last = paint
+      }
+      corner(u0, v0)
+      corner(u1, v1)
+      corner(u2, v2)
+      buf.col.push(paint_of.bytes)
+    }
+    {
+      g,
+      mut wide: markings.widen(g.marks, u, v, h, fr.FOCAL, half: r.width / 2.0),
+      mut grid: nil,
+      mut k: 0,
+      buf,
+      add,
+    }
+  }
+
+  # The grid of job `j` cut out of its widened marks, which it then lets go:
+  # a step of its own (up to some 2 ms, Linux) after the one that chose the
+  # runway and widened its marks (up to some 1 ms), as one step the two went
+  # past the 2 ms a step may take a tenth of the time (dev/look.cul's
+  # PAST_MS)
+  cut(j) {
+    let r = j.g.runway
+    j.grid = markings.Grid(j.wide, r.width, r.len)
+    j.wide = nil
+  }
+
+  # Put a made grid on screen in place of the runway's old one.
+  show(j) {
+    let g = j.g
+    for n in g.nodes {
+      @view.remove(n)
+    }
+    let (ox, oy, oz) = g.centre
+    g.nodes = []
+    g.tris = 0
+    let pos = j.buf.pos_parts.join('')
+    let col = j.buf.col_parts.join('')
+    # 36 bytes of corners and 12 of colours a triangle
+    let n = pos.size() / 36
+    for t in range(n, step: MESH_TRIS) {
+      let k = Math.min(MESH_TRIS, n - t)
+      let m = @root.add_mesh().material(g.mat).move(ox, oy, oz)
+      m.load(
+        pos.slice(36 * t, 36 * (t + k)),
+        INDICES.slice(0, 6 * k),
+        colours: col.slice(12 * t, 12 * (t + k)),
+      )
+      g.nodes.push(m)
+    }
+    g.tris += n
+  }
+}
+
+export {biased_by, Runways}

@@ -1,0 +1,31 @@
+# One moving part of the aircraft (render/aircraft.cul's Group) kept in a
+# mesh passed in (a Scene mesh node's load and load_colours): its positions
+# and indices go up only when its shape changed (a flap, a leg of the gear
+# moving), its colours alone otherwise.
+#
+#   let part = PartMesh(group, node.add_mesh())
+#   part.send(s, light, night)   # at state `s`, lit by `light` (and at a
+#                                # time with lamps `night`, aircraft.Night)
+
+class PartMesh {
+  new(@group, @mesh) {
+    # the positions the mesh holds
+    @held = nil
+  }
+
+  send(s, light, night = nil) {
+    let points = @group.positions(s)
+    # no faces, no mesh to colour (a model all of whose faces move has an
+    # empty rigid body)
+    return if points.empty()
+    let colours = @group.colours(s, light, night)
+    if points == @held {
+      @mesh.load_colours(colours)
+    } else {
+      @held = points
+      @mesh.load(points, @group.indices, colours: colours)
+    }
+  }
+}
+
+export {PartMesh}

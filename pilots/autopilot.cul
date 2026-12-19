@@ -1,0 +1,925 @@
+# The autopilot: HDG, NAV, APR, ALT, VS and FLC, flown through the inner
+# loops (attitude.cul) that the bot and the keyboard's assist share.
+#
+#   Autopilot(ac, destination: to, ils: i)
+#                          `to` the destination's final (destination_of's:
+#                          pilots/join.cul's Final, down its runway end's
+#                          ILS where it has one); nil for a flight with none.
+#                          `i` its runway end's ILS (ils_of; world/ils.cul),
+#                          nil for none
+#   ap.hdg(o, c)           HDG: hold the heading the nose is on now
+#   ap.nav(o, c)           NAV: fly to the destination's final and down it
+#                          (refused with none: 'no_destination')
+#   ap.apr(o, c)           APR: arm the ILS's localizer and glide slope
+#                          (refused with no destination or no ILS:
+#                          'apr_no_destination', 'apr_no_ils')
+#   ap.alt(o, c)           ALT: hold the altitude it is at now
+#   ap.vs(o, c)            VS: hold the climb rate it has now
+#   ap.flc(o, c)           FLC: hold the airspeed it has now with the nose
+#                          (each refused on the ground or the water: 'ground')
+#   ap.spd(o, c)           9: [ and ] move the target speed (FLC's, or
+#                          the autothrottle's, which it engages again at
+#                          the speed there is if the pilot took it off)
+#   ap.throttled()         the pilot moved the throttle: the autothrottle
+#                          lets go, the autopilot flies on
+#   ap.autothrottle        whether the autothrottle flies
+#   ap.set_heading(deg)    the heading wanted (HDG turns to it)
+#   ap.set_altitude(m)     the altitude wanted (ALT climbs or descends to it,
+#                          VS and FLC level off at it)
+#   ap.adjust(steps)       the [ / ] keys: the value of `selected` (the
+#                          lane last pressed) moved by `steps` of its own
+#                          (1 deg, 100 ft, 100 fpm, 1 kt; stepped)
+#   ap.toggle(o, c)        the gamepad's A: HDG and ALT engaged, or let go
+#   ap.listed              the gamepad's list's modes (ui/ap_list.cul),
+#   ap.value_of(mode, o)   the value it starts each from,
+#   ap.enter(mode, v, o, c)  and the mode it chose engaged at that value
+#   ap.check_stick(e, a)   the pilot's stick (-1..1): a big push lets go
+#   ap.trimmed()           the pilot moved the trim: it lets go
+#   ap.cut()               the disconnect key
+#   ap.take_told()         what the player is to be told since the last
+#                          call: why it let go, or 'ground'; nil for nothing
+#   ap.take_alarm()        whether it let go since the last call: the
+#                          disconnect tone is owed
+#   ap.fly(o, c)           called once per step, as every pilot is
+#
+# Two lanes: left-right (HDG, NAV, APR's LOC) and
+# up-down (ALT, VS, FLC, APR's GS). With only one selected, the other holds
+# what the aircraft was doing when it was engaged: the bank (ROL) or the
+# pitch (PIT).
+#
+# NAV draws a route on the ground from where it is engaged (again: drawn
+# again) into the destination's final as the bot joins it (pilots/join.cul):
+# direct to the final's entry, rounding a point further out first from
+# beside the final (as much further aside as LOC's gate at the widest
+# radius the wind can give its turns: its turn there brings it in no nearer
+# than LOC captures from, where LOC can still turn it onto the course),
+# then down the final's course (an ILS's localizer
+# course, where the runway end has one) to its aim point; engaged on the
+# final already, down its course from there. It flies each leg's ground
+# track along it as the bot follows a line (attitude.line_track), turning
+# the track as HDG turns the heading: so a wind drifting it off, it comes
+# back. It turns onto the next leg the turn's lead short of a leg's end
+# (join.turn_due), reckoned along the leg, so a leg's end passed wide is
+# passed all the same; past the last leg's end it flies on along its
+# extension, as Garmin's approach loaded and flown direct to its entry.
+#
+# [ and ] move a lane's value (`lane`, the lane of the mode key last
+# pressed): `selected` is the mode that holds it, its lane's mode if that
+# has a value, else the other lane's, else none. So VS or FLC levelling off
+# hands it to ALT, and NAV, which has no value, pressed while it moved HDG's
+# hands it to the vertical mode's (none while that holds the pitch). 9
+# gives them the target speed (lane 'speed'): FLC's while it flies, else
+# the autothrottle's ('SPD').
+#
+# An aircraft whose table has an autothrottle (the jet's, as the SF50's)
+# flies one with the autopilot: engaged with it at the airspeed there is
+# (`at`), the one target speed FLC holds too, and let go with it. Out of
+# FLC it holds the target speed with the throttle, within the engine's
+# continuous limit (MCT, the lever's top it may stay at), as FLC turns the
+# path: the airspeed's error closed at AT_TAU, no faster than AT_ACCEL,
+# the lever moved by a PI on the airspeed's rate's error, whose integrator
+# holds the lever the speed holds at (so a new target is the rate's to
+# fly, and nothing winds up past it). In FLC, whose nose holds the speed,
+# it sets MCT climbing toward the altitude set and idle sinking toward it,
+# its integrator resting, so FLC levelling off hands ALT the lever that
+# held the speed before, not MCT or idle. The pilot moving the throttle
+# (ap.throttled) lets the autothrottle alone go, told ('autothrottle')
+# with the disconnect tone; 9 engages it again. Without one, the speed is
+# the pilot's, and the throttle is never written here.
+#
+# APR arms the localizer (`loc_armed`) and the glide slope (`gs_armed`),
+# each lane flying on in its mode until its beam is captured (`lateral`
+# then 'LOC', `vertical` 'GS', as Garmin's names them). The localizer is flown as NAV flies its line, its
+# course and the metres off it read by the receiver (`rx`), so its damping
+# is NAV's at any distance from the runway; it is captured where that law
+# asks no more turn toward the course line than the track already makes
+# (LOC_CAPTURE_DEG), flown in and within LOC_GATE lookaheads of the line:
+# from an intercept of 30 deg, where the law asks 30, so the bank asked
+# does not step; at once where the track does not close on the line. No needle at its stop holds it off: its width near the
+# runway is less than where the law turns, and captured late it would pass
+# the line. The glide slope is flown, once the localizer is, as ALT
+# captures an altitude, at the climb rate that keeps on the path at the
+# ground speed (Ils.path_vs) and CAPTURE_GAIN of the height off it; it is
+# captured as VS levels off at the altitude set (converge), relative to the
+# path's own rate: met from below flying level where the path has come
+# down to it with nothing asked of the climb rate, and from above only
+# sinking faster than the path. A lateral key leaves both (the glide slope
+# needs the localizer, as Garmin's); a vertical key leaves the glide slope
+# flown, but keeps it armed. A beam flown and lost (past the glide slope's
+# apex, past the localizer's antenna) gives its lane back to ROL or PIT.
+#
+# One altitude is set (`altitude`): ALT holds it, and VS and FLC level off
+# at it when they come to it (ALT then holds it), VS only if it lies the way
+# it climbs or sinks. Engaging sets it to the altitude there is. All three
+# ask the climb-rate loop (ClimbRate) for a rate, VS and FLC within what
+# ALT's own capture asks once it is near, so the change to ALT is no step:
+# ALT takes over as soon as its capture asks less than they do. FLC turns
+# the path by the energy its airspeed is off by (FLC_TAU), and climbs or
+# sinks only toward the altitude set: with too little power to climb toward
+# it, it holds level (and the speed falls, as a real autopilot's does).
+#
+# It lets go, with `alert` naming why, when the stall warning begins
+# ('stall'), when the wheels or the hull touch down ('touchdown': it does
+# not fly on the ground), when the pilot pushes the stick past the
+# breakout ('stick'), when the pilot moves the trim ('trim', as a manual
+# electric trim lets a real autopilot go) and on the disconnect key
+# ('cut'). Letting go leaves the controls where they are, and owes the
+# disconnect tone whatever the reason: a real autopilot sounds it when the
+# pilot cuts it too. Nothing else owes it: a refusal, a Coffee Break or a
+# restart (which have it off without letting go). The mode keys engage it
+# again from any state.
+# While engaged it trims (Attitude.trim_out, at the auto trim's rate) the
+# elevator it holds away, so when it lets go and the stick is centred the
+# nose stays about where it was.
+
+import fdm from '../sim/fdm.cul'
+import envm from '../sim/env.cul'
+import trim from '../sim/trim.cul'
+import geo from '../world/geo.cul'
+import units from '../sim/units.cul'
+import att from './attitude.cul'
+import ilsm from '../world/ils.cul'
+import join from './join.cul'
+
+let D2R = units.D2R
+let G = units.G
+let KT = units.KT
+
+# What [ and ] move a mode's value by, a step (Shift: ten)
+let HEADING_STEP = 1.0                # deg
+let ALTITUDE_STEP = 100.0 * units.FT  # m
+let VS_STEP = 100.0 / units.FPM       # m/s
+let SPEED_STEP = 1.0                  # kt
+# The climb rates VS holds, either way (Garmin's go to 3000 fpm down)
+let VS_MOST = 3000.0 / units.FPM  # m/s
+# FLC: the airspeed's error closed at this time constant (s), at no more
+# than FLC_ACCEL (m/s^2, about a knot a second: a target set 25 kt slower
+# all at once zoomed the trainer to 20 deg of pitch without), the
+# airspeed's rate it reads smoothed over FLC_RATE_TAU (s), and its slowest
+# target speed this times the stall at the flaps set
+let FLC_TAU = 8.0
+let FLC_ACCEL = 0.5
+let FLC_RATE_TAU = 1.0
+let FLC_STALL_MARGIN = 1.3
+# The autothrottle: the airspeed's error closed at this time constant (s),
+# at no more than AT_ACCEL (m/s^2), and the PI's gains from the airspeed's
+# rate's error (m/s^2) to the lever
+let AT_TAU = 6.0
+let AT_ACCEL = 0.5
+let AT_KP = 0.15
+let AT_KI = 0.05
+
+# A heading error turns the nose at this share of itself per second, up
+# to the standard rate
+let TURN_GAIN = 0.2      # 1/s
+let TURN_RATE_MAX = 3.0  # deg/s: a standard rate turn, by definition
+# An altitude error asks for this share of itself in climb rate per
+# second, up to the aircraft's climb rate; VS and FLC hand over to ALT at
+# the latest this close to the altitude set (m)
+let CAPTURE_GAIN = 0.1  # 1/s
+let CAPTURED_M = 3.0
+# APR's localizer is captured where its law asks no more than this (deg)
+# further toward the line than the track goes, within LOC_GATE lookaheads
+# of it
+let LOC_CAPTURE_DEG = 1.0
+let LOC_GATE = 2.0
+
+# a stick pushed this far (of full) from centre is the pilot's hand
+let BREAKOUT = 0.3
+
+# A stick (-1..1 each axis) past the breakout: the pilot's hand, on the
+# controls or on a trim's stick
+fn past_breakout(a, b) {
+  Math.abs(a) > BREAKOUT || Math.abs(b) > BREAKOUT
+}
+
+# The modes with a value [ and ] move
+let VALUED = ['HDG', 'ALT', 'VS', 'FLC']
+# The gamepad's list (ui/ap_list.cul), in its order: the modes, the target
+# speed ('SPD', 9's) on an aircraft with an autothrottle alone
+let LISTED = ['HDG', 'ALT', 'VS', 'FLC', 'SPD', 'NAV', 'APR']
+
+# `v` to the nearest line of a grid of `step`
+fn nearest(v, step) {
+  Math.round(v / step) * step
+}
+
+# `v` moved `steps` of `step` on a grid of them: off it, the first step
+# goes to the next line of the grid the way it moves (as a Garmin's
+# altitude preselect turned from 1813 ft goes to 1900 ft, then 2000 ft)
+fn on_grid(v, steps, step) {
+  let n = v / step
+  let near = Math.round(n)
+  return v + steps * step if steps == 0 || Math.abs(n - near) < 1e-6
+  let line = steps > 0 ? Math.ceil(n) : Math.floor(n)
+  (line + steps - (steps > 0 ? 1 : -1)) * step
+}
+
+# The airspeed there is at `o` (KIAS), to a whole knot: what FLC and 9
+# take, and the list starts them from
+fn whole_kt(o) {
+  to_float(Math.round(o.ias / KT))
+}
+
+# A climb rate (m/s) as VS holds it: to a whole step, within VS_MOST
+fn climb_step(vs) {
+  Math.clamp(to_float(Math.round(vs / VS_STEP)) * VS_STEP, -VS_MOST, VS_MOST)
+}
+
+let AP_STATE = [
+  'engaged',
+  'alert',
+  'lateral',
+  'route',
+  'leg',
+  'vertical',
+  'heading',
+  'altitude',
+  'bank_hold',
+  'pitch_hold',
+  'climb',
+  'speed',
+  'lane',
+  'loc_armed',
+  'gs_armed',
+  'at',
+  'told',
+  'alarm',
+]
+let AP_LOOPS = ['att', 'vs_loop', 'speed_rate', 'at_lever']
+# (rx's readings are sensed afresh each step before anything reads them)
+let AP_CONFIG = ['ac', 'destination', 'ils', 'rx', 'has_at']
+
+# The destination's final NAV flies into, of the runway end `end`
+# (world/runways.cul's RunwayEnd): join.cul's Final down its ILS's
+# localizer course where it has one (ils_of), else its centre line; nil
+# for nil
+fn destination_of(end) {
+  end == nil ? nil : join.of(end, ils_of(end))
+}
+
+# The ILS (world/ils.cul's Ils) of the runway end `end` (named as
+# runways.ENDS keys it, 'JFK 22L'); nil for nil or an end with none
+fn ils_of(end) {
+  end == nil ? nil : ilsm.BY_END.get(end.ident, nil)
+}
+
+class Autopilot {
+  new(ac, *, destination = nil, ils = nil) {
+    @ac = ac
+    @destination = destination
+    @ils = ils
+    @rx = ilsm.Receiver(ils)
+    @att = att.Attitude(ac)
+    @vs_loop = att.ClimbRate(@att)
+    @speed_rate = att.AirspeedRate(FLC_RATE_TAU)
+    # the autothrottle's, on an aircraft whose table has one
+    @has_at = ac.pilot.autothrottle ?? false
+    @at_lever = att.PI(AT_KP, AT_KI, 0.0, 1.0)
+    @engaged = false
+    @alert = nil       # why it last let go: a reason of let_go
+    @lateral = nil     # 'HDG', 'NAV', 'LOC' or 'ROL'
+    @route = nil       # NAV's route: the points (x, y) its legs join
+    @leg = 0           # the leg flown, from route[leg] to route[leg + 1]
+    @vertical = nil    # 'ALT', 'VS', 'FLC', 'GS' or 'PIT'
+    @heading = 0.0     # deg
+    @altitude = 0.0    # m
+    @bank_hold = 0.0   # deg
+    @pitch_hold = 0.0  # deg
+    @climb = 0.0       # m/s, VS's
+    @speed = 0.0       # KIAS, FLC's and the autothrottle's
+    # the lane whose value [ / ] move: 'lateral', 'vertical' or nil
+    @lane = nil
+    @loc_armed = false  # APR waits for the localizer
+    @gs_armed = false   # and for the glide slope
+    @at = false         # the autothrottle flies
+    @told = nil         # take_told's
+    @alarm = false      # take_alarm's
+  }
+
+  save() {
+    mut v = {}
+    for k in AP_STATE {
+      v[k] = self[k]
+    }
+    for k in AP_LOOPS {
+      v[k] = self[k].save()
+    }
+    v
+  }
+
+  restore(v) {
+    for k in AP_STATE {
+      self[k] = v[k]
+    }
+    for k in AP_LOOPS {
+      self[k].restore(v[k])
+    }
+  }
+
+  # --- the keys -----------------------------------------------------------
+  hdg(o, c) {
+    return unless self.engage(o, c)
+    self.leave_approach(o)
+    @lateral = 'HDG'
+    @heading = o.heading
+    @lane = 'lateral'
+  }
+
+  nav(o, c) {
+    if @destination == nil {
+      @told = 'no_destination'
+      return nil
+    }
+    return unless self.engage(o, c)
+    self.leave_approach(o)
+    let to = @destination
+    # on the final, down its course from the entry; else from here, by
+    # the legs NAV's turns ask at the widest they come to in this wind,
+    # LOC's gate further aside. The route is made afresh here and only
+    # read after, so a saved one is shared.
+    let radius = self.widest(o)
+    @route = to.route(o, radius, clear: LOC_GATE * radius)
+    @leg = 0
+    @lateral = 'NAV'
+  }
+
+  # APR: the beams not yet captured armed, each lane flying on in its mode
+  # until its own is (`fly`); a localizer with no glide slope arms the
+  # localizer only. [ and ] are left as they were.
+  apr(o, c) {
+    if @ils == nil {
+      @told = @destination == nil ? 'apr_no_destination' : 'apr_no_ils'
+      return nil
+    }
+    return unless self.engage(o, c)
+    @loc_armed = @lateral != 'LOC'
+    @gs_armed = @ils.has_gs && @vertical != 'GS'
+  }
+
+  # The localizer left (another lateral mode chosen, or its beam lost):
+  # APR's arms go, and the glide slope flown, which needs the localizer,
+  # holds the pitch. So the glide slope is armed or flown only while the
+  # localizer is (`fly` reads the receiver by that)
+  leave_approach(o) {
+    @loc_armed = false
+    @gs_armed = false
+    self.hold_pitch(o) if @vertical == 'GS'
+  }
+
+  # ROL and PIT: the bank (within the limit) and the pitch there are now,
+  # the climb rate's loop started afresh for whatever mode comes after
+  hold_bank(o) {
+    @lateral = 'ROL'
+    @bank_hold = Math.clamp(
+      o.roll,
+      -@ac.pilot.bank_max_deg,
+      @ac.pilot.bank_max_deg,
+    )
+  }
+
+  hold_pitch(o) {
+    @vertical = 'PIT'
+    @pitch_hold = o.pitch
+    @vs_loop.reset()
+  }
+
+  alt(o, c) {
+    return unless self.engage(o, c)
+    @vertical = 'ALT'
+    @altitude = o.alt
+    @lane = 'vertical'
+  }
+
+  vs(o, c) {
+    return unless self.engage(o, c)
+    @vertical = 'VS'
+    self.set_climb(o.vs)
+    @lane = 'vertical'
+  }
+
+  flc(o, c) {
+    return unless self.engage(o, c)
+    @vertical = 'FLC'
+    @speed = self.speed_within(whole_kt(o), o, c)
+    @lane = 'vertical'
+  }
+
+  # 9: [ and ] move the target speed, and an autothrottle the pilot took
+  # off engages again at the speed there is. Without an autothrottle the
+  # speed is FLC's only, so only while FLC flies.
+  spd(o, c) {
+    return nil unless @engaged
+    self.at_on(o, c) if @has_at && !@at
+    @lane = 'speed' if @at || @vertical == 'FLC'
+  }
+
+  # The autothrottle on, at the airspeed there is (whole knots, within what
+  # may be flown), from the throttle as it stands; at FLC's target while
+  # FLC flies (the one speed, which FLC holds already)
+  at_on(o, c) {
+    @at = true
+    if @vertical != 'FLC' {
+      @speed = self.speed_within(whole_kt(o), o, c)
+    }
+    @at_lever.reset(c.throttle)
+  }
+
+  # The pilot moved the throttle: the autothrottle lets go, told and with
+  # the disconnect tone, and the autopilot flies on
+  throttled() {
+    return nil unless @at
+    @at = false
+    @told = 'autothrottle'
+    @alarm = true
+  }
+
+  get autothrottle() {
+    @at
+  }
+
+  # The mode whose value [ and ] move: the lane's mode if it has a value
+  # (VALUED), else the other lane's, else nil; the speed's lane FLC's
+  # while it flies, else the autothrottle's ('SPD'), else the vertical
+  # lane's as it would be (FLC levelled off hands it to ALT)
+  get selected() {
+    return nil if @lane == nil
+    return 'SPD' if @lane == 'speed' && @vertical != 'FLC' && @at
+    let lateral = @lane == 'lateral'
+    let own = lateral ? @lateral : @vertical
+    let other = lateral ? @vertical : @lateral
+    return own if VALUED.contains(own)
+    VALUED.contains(other) ? other : nil
+  }
+
+  set_heading(deg) {
+    @heading = geo.wrap_deg(deg)
+  }
+
+  # VS's climb rate (m/s): to a whole step, within VS_MOST (climb_step)
+  set_climb(vs) {
+    @climb = climb_step(vs)
+  }
+
+  # FLC's target speed (KIAS), kept within what may be flown as it flies
+  # (speed_within)
+  set_speed(kt) {
+    @speed = kt
+  }
+
+  set_altitude(m) {
+    @altitude = m
+  }
+
+  # The value of the mode last pressed, `steps` of its own up or down;
+  # nothing while off, when no mode holds it
+  adjust(steps) {
+    return nil unless @engaged
+    let mode = @selected
+    self.put(mode, self.stepped(mode, self.setting(mode), steps)) if mode != nil
+  }
+
+  # The value of `mode` (VALUED's, or 'SPD') as it is set
+  setting(mode) {
+    match mode {
+      'HDG' => @heading,
+      'ALT' => @altitude,
+      'VS' => @climb,
+      'FLC' | 'SPD' => @speed,
+      _ => nil,
+    }
+  }
+
+  # `mode`'s value set to `v` (setting's units)
+  put(mode, v) {
+    match mode {
+      'HDG' => self.set_heading(v),
+      'ALT' => self.set_altitude(v),
+      'VS' => self.set_climb(v),
+      'FLC' | 'SPD' => self.set_speed(v),
+      _ => nil,
+    }
+  }
+
+  # `v`, a value of `mode` (setting's), `steps` of its own on (1 deg,
+  # 100 ft, 100 fpm, 1 kt; a negative `steps` back), as it would be set:
+  # the altitude on whole hundreds of feet (on_grid)
+  stepped(mode, v, steps) {
+    match mode {
+      'HDG' => geo.wrap_deg(v + steps * HEADING_STEP),
+      'ALT' => on_grid(v, steps, ALTITUDE_STEP),
+      'VS' => climb_step(v + steps * VS_STEP),
+      'FLC' | 'SPD' => v + steps * SPEED_STEP,
+      _ => v,
+    }
+  }
+
+  # The gamepad's list's items (LISTED): the target speed only on an
+  # aircraft with an autothrottle (without one it is FLC's, its own item)
+  get listed() {
+    @has_at ? LISTED : LISTED.filter(|m| m != 'SPD')
+  }
+
+  # The value the list starts `mode` (LISTED's) from at `o`: its own while
+  # the mode flies (the one speed while FLC or the autothrottle holds it),
+  # else what pressing its key would take now (ALT the altitude there is,
+  # to the nearest hundred feet as the altitudes set are stepped, not the
+  # one VS or FLC levels off at); nil for NAV and APR, which have none
+  value_of(mode, o) {
+    match mode {
+      'HDG' => @lateral == 'HDG' ? @heading : o.heading,
+      'ALT' => @vertical == 'ALT' ? @altitude : nearest(o.alt, ALTITUDE_STEP),
+      'VS' => @vertical == 'VS' ? @climb : climb_step(o.vs),
+      'FLC' | 'SPD' => @at || @vertical == 'FLC' ? @speed : whole_kt(o),
+      _ => nil,
+    }
+  }
+
+  # The list's choice: `mode` (LISTED's) pressed as its key is, then its
+  # value set to `v` (value_of's) if it took: the target speed only where
+  # 9 gives [ and ] it
+  enter(mode, v, o, c) {
+    match mode {
+      'HDG' => self.hdg(o, c),
+      'ALT' => self.alt(o, c),
+      'VS' => self.vs(o, c),
+      'FLC' => self.flc(o, c),
+      'SPD' => self.spd(o, c),
+      'NAV' => self.nav(o, c),
+      'APR' => self.apr(o, c),
+      _ => throw "no autopilot mode {mode}",
+    }
+    let took = @engaged && (mode != 'SPD' || @lane == 'speed')
+    self.put(mode, v) if v != nil && took
+  }
+
+  # The gamepad's A: off, it engages holding the heading and the altitude
+  # there are (HDG and ALT, as a Garmin's AP button engages in its default
+  # modes); on, it lets go as the disconnect does
+  toggle(o, c) {
+    if @engaged {
+      self.cut()
+    } else {
+      self.hdg(o, c)
+      self.alt(o, c)
+    }
+  }
+
+  cut() {
+    self.let_go('cut') if @engaged
+  }
+
+  trimmed() {
+    self.let_go('trim') if @engaged
+  }
+
+  # The pilot's stick (-1..1 each). Only the input layer knows it: the
+  # controls the autopilot writes are not the pilot's hand.
+  check_stick(elevator, aileron) {
+    if @engaged && past_breakout(elevator, aileron) {
+      self.let_go('stick')
+    }
+  }
+
+  # Switching on picks up from the surfaces as they stand, and whichever
+  # lane no mode has been chosen for holds what it is doing now; an
+  # autothrottle engages with it (only then: a mode key pressed while it
+  # flies leaves one the pilot took off, off).
+  # In the air only: on the ground or the water it is refused, and told
+  # (false).
+  engage(o, c) {
+    return true if @engaged
+    if fdm.supported(o) {
+      @told = 'ground'
+      return false
+    }
+    @att.take_over(c)
+    @engaged = true
+    @alert = nil
+    self.hold_bank(o)
+    self.hold_pitch(o)
+    @altitude = o.alt
+    self.at_on(o, c) if @has_at
+    true
+  }
+
+  let_go(why) {
+    @engaged = false
+    @alert = why
+    @told = why
+    @alarm = true
+    @lateral = nil
+    @vertical = nil
+    @lane = nil
+    @loc_armed = false
+    @gs_armed = false
+    @at = false
+  }
+
+  take_told() {
+    let told = @told
+    @told = nil
+    told
+  }
+
+  take_alarm() {
+    let alarm = @alarm
+    @alarm = false
+    alarm
+  }
+
+  # --- one step -----------------------------------------------------------
+  fly(o, c) {
+    return if !@engaged
+    return self.let_go('touchdown') if fdm.supported(o)
+    return self.let_go('stall') if fdm.stall_warning(o)
+    if @loc_armed || @lateral == 'LOC' {
+      # read before anything reads the receiver (its readings are not saved)
+      @rx.sense(o.x, o.y, o.alt)
+      self.lost_beams(o)
+      self.capture_loc(o) if @loc_armed
+    }
+    # the target speed within what may be flown at the flaps and the gear
+    # there are, whoever holds it, and the airspeed's rate they fly by,
+    # read once a step (a second reading of one observation would start it
+    # afresh from none: FLC levelling off hands its own on)
+    let speeds = @at || @vertical == 'FLC'
+    @speed = self.speed_within(@speed, o, c) if speeds
+    let accel = speeds ? @speed_rate.run(o) : 0.0
+    match @lateral {
+      'HDG' => self.turn(o, c, geo.diff_deg(@heading, o.heading)),
+      'NAV' => {
+        let lookahead = self.lookahead(o)
+        self.next_leg(o, lookahead)
+        self.turn(o, c, geo.diff_deg(self.nav_track(o, lookahead), o.track))
+      },
+      'LOC' => self.turn(o, c, geo.diff_deg(self.loc_track(o), o.track)),
+      _ => @att.roll_to(o, c, @bank_hold),
+    }
+    @att.coordinate(o, c)
+    mut climb = match @vertical {
+      'PIT' => nil,
+      'ALT' => self.capture(o),
+      # VS levels off only at an altitude ahead the way it climbs or sinks:
+      # away from it, level, or engaged or moved off level at it, it flies on
+      'VS' => self.ahead(o, @climb) ? self.level_off(o, @climb) : @climb,
+      # FLC climbs or sinks only toward the altitude set, else holds level
+      'FLC' => self.level_off(o, self.toward(o, self.flc_climb(o, accel))),
+      'GS' => {
+        let (alt, rate) = self.glide_path(o)
+        self.capture(o, alt, rate)
+      },
+    }
+    # the rate the mode asked, once, brought to the glide slope armed
+    climb = self.capture_gs(o, climb) if @gs_armed && @lateral == 'LOC'
+    if climb == nil {
+      @att.pitch(o, c, @pitch_hold)
+    } else {
+      @vs_loop.run(o, c, climb, @ac.pilot.alpha_max_deg)
+    }
+    # the elevator held moved to the trim, as the bot trims,
+    # so the stick let go of after a cut does not swing the nose
+    @att.trim_out(c)
+    self.throttle(o, c, accel) if @at
+  }
+
+  # The autothrottle's lever: in FLC MCT climbing toward the altitude set
+  # and idle sinking toward it (the integrator resting); else the airspeed
+  # brought to the target at AT_TAU (AT_ACCEL at most) by its rate, within
+  # MCT; `accel` the airspeed's rate (m/s^2)
+  throttle(o, c, accel) {
+    let mct = @ac.engine.mct_throttle(self.density(o))
+    if @vertical == 'FLC' {
+      c.throttle = @altitude > o.alt ? mct : 0.0
+      return nil
+    }
+    let wanted = Math.clamp((@speed * KT - o.ias) / AT_TAU, -AT_ACCEL, AT_ACCEL)
+    c.throttle = @at_lever.run(wanted - accel, fdm.DT, 0.0, mct)
+  }
+
+  # The air's density where it flies (kg/m^3), as an engine's control knows
+  # it: from the equivalent airspeed and the true (ISA's at sea level
+  # standing still)
+  density(o) {
+    o.tas > 1.0 ? envm.RHO0 * (o.ias / o.tas) ** 2 : envm.RHO0
+  }
+
+  # ALT's climb rate (m/s): toward the altitude `alt` (m; the altitude
+  # set unless given) at CAPTURE_GAIN of the way left, and on at the rate
+  # `rate` (m/s) it moves at (the glide path's), the way off it no faster
+  # than the aircraft climbs. The whole is held within that of the rate:
+  # where the path sinks faster than the aircraft climbs (the trainer's at
+  # 80 KIAS), far under it it climbs, not sinks less.
+  capture(o, alt = @altitude, rate = 0.0) {
+    let most = @ac.pilot.climb_fpm / units.FPM
+    Math.clamp(
+      rate + CAPTURE_GAIN * (alt - o.alt),
+      Math.min(rate, 0.0) - most,
+      Math.max(rate, 0.0) + most,
+    )
+  }
+
+  # Whether a height `alt` (m; the altitude set unless given), moving at
+  # `rate` (m/s), lies more than CAPTURED_M ahead the way the climb rate
+  # `vs` (m/s) goes relative to it. Not at it: a rate of VS (100 fpm and
+  # more) meets ALT's capture farther off, so it levels off before it is
+  # that near (Garmin arms the capture only of an altitude ahead)
+  ahead(o, vs, alt = @altitude, rate = 0.0) {
+    let rel = vs - rate
+    (alt - o.alt) * rel > CAPTURED_M * Math.abs(rel)
+  }
+
+  # The climb rate `vs` (m/s) as far as it goes toward the altitude set:
+  # level where it would go away from it
+  toward(o, vs) {
+    @altitude > o.alt ? Math.max(vs, 0.0) : Math.min(vs, 0.0)
+  }
+
+  # VS's or FLC's climb rate `vs` (m/s, toward the altitude set) as it
+  # comes to it (converge): ALT takes over, the value [ and ] moved
+  # passing to it
+  level_off(o, vs) {
+    let (climb, took) = self.converge(o, vs, @altitude, 0.0)
+    @vertical = 'ALT' if took
+    climb ?? vs
+  }
+
+  # A climb rate `vs` (m/s) toward a height `alt` (m) that moves at `rate`
+  # (m/s: the altitude set's 0, the glide path's), within what the capture
+  # asks there relative to it (CAPTURE_GAIN of the way left). Where that is
+  # no more than `vs` asks relative to it, and no more than the capture's
+  # own (or the height is CAPTURED_M off at most), the capture takes over
+  # (true), and its rate is flown: the same, so no step. Short of that the
+  # rate the capture's bound cuts `vs` to, or nil where it does not.
+  converge(o, vs, alt, rate) {
+    let err = alt - o.alt
+    let asks = CAPTURE_GAIN * Math.abs(err)
+    let capture = self.capture(o, alt, rate)
+    let rel = vs - rate
+    if Math.abs(err) <= CAPTURED_M ||
+        asks <= Math.min(Math.abs(rel), Math.abs(capture - rate)) {
+      return (capture, true)
+    }
+    (Math.abs(rel) <= asks ? nil : rate + Math.clamp(rel, -asks, asks), false)
+  }
+
+  # The glide path where the aircraft is (sensed): its height (m) and the
+  # climb rate (m/s) that keeps on it at the ground's velocity there is
+  glide_path(o) {
+    let vx = o.gs * Math.sin(o.track * D2R)
+    let vy = o.gs * Math.cos(o.track * D2R)
+    (o.alt - @rx.above_m, @ils.path_vs(o.x, o.y, vx, vy))
+  }
+
+  # The glide slope armed, the localizer flown and the path received: the
+  # rate the vertical mode asked (`climb`; nil holding the pitch, whose
+  # climb rate is the one there is) brought to the path as VS levels off
+  # (converge), where the path lies ahead the way it goes relative to it,
+  # or within CAPTURED_M; the path flown ('GS') once it hands over. Short
+  # of that the mode flies on as it was: the same value, or the pitch.
+  capture_gs(o, climb) {
+    return climb unless @rx.gs_ok
+    let vs = climb ?? o.vs
+    let (alt, rate) = self.glide_path(o)
+    return climb unless Math.abs(alt - o.alt) <= CAPTURED_M ||
+      self.ahead(o, vs, alt, rate)
+    let (asked, took) = self.converge(o, vs, alt, rate)
+    if took {
+      @vertical = 'GS'
+      @gs_armed = false
+    }
+    asked ?? climb
+  }
+
+  # The localizer armed: captured where its law (loc_track) asks no more
+  # than LOC_CAPTURE_DEG further toward the line than the track goes now,
+  # or at once where the track does not close on the line (parallel or
+  # away: no intercept to overshoot), received, flown in toward the
+  # runway, within LOC_GATE lookaheads of it
+  capture_loc(o) {
+    return nil unless @rx.loc_ok
+    let off = geo.diff_deg(@ils.course, o.track)
+    return nil unless Math.abs(off) < 90.0
+    let lookahead = self.lookahead(o)
+    let cross = @rx.cross_m
+    return nil unless Math.abs(cross) <= LOC_GATE * lookahead
+    let turn = geo.diff_deg(self.loc_track(o, lookahead), o.track)
+    # (each times the way off: + toward the line)
+    if off * cross <= 0.0 ||
+        -turn * cross <= LOC_CAPTURE_DEG * Math.abs(cross) {
+      @lateral = 'LOC'
+      @loc_armed = false
+    }
+  }
+
+  # A beam flown and no longer received: its lane holds the bank or the
+  # pitch there is (as Garmin's reverts to ROL and PIT), the glide slope
+  # going with the localizer
+  lost_beams(o) {
+    if @lateral == 'LOC' && !@rx.loc_ok {
+      self.hold_bank(o)
+      self.leave_approach(o)
+    }
+    self.hold_pitch(o) if @vertical == 'GS' && !@rx.gs_ok
+  }
+
+  # LOC's ground track (deg): along the localizer's course as NAV along a
+  # leg (nav_track), at `lookahead` (m)
+  loc_track(o, lookahead = self.lookahead(o)) {
+    att.track_onto(@ils.course, @rx.cross_m, lookahead)
+  }
+
+  # FLC's climb rate (m/s): the path turned so the airspeed comes back to
+  # the target in FLC_TAU (no faster than FLC_ACCEL), from its rate now
+  # (the energy the power leaves: V' = (T - D) / m - g sin(gamma))
+  flc_climb(o, accel) {
+    let (tas, path) = att.flight_path(o)
+    let wanted = Math.clamp(
+      (@speed * KT - o.ias) / FLC_TAU,
+      -FLC_ACCEL,
+      FLC_ACCEL,
+    )
+    tas * Math.clamp(Math.sin(path) + (accel - wanted) / G, -1.0, 1.0)
+  }
+
+  # The target speed `kt` (KIAS) within what may be flown now:
+  # from FLC_STALL_MARGIN times the stall at the flaps set, to the
+  # structural limit, the flaps' at their stage and the gear's while it is
+  # down
+  speed_within(kt, o, c) {
+    let ac = @ac
+    mut most = ac.vno_kt
+    most = Math.min(most, ac.vfe_kts[c.flaps - 1]) if c.flaps > 0
+    most = Math.min(most, ac.vle_kt) if ac.vle_kt != nil && o.gear > 0.0
+    let least = FLC_STALL_MARGIN * trim.stall_kt(ac, c.flaps)
+    Math.clamp(kt, to_float(Math.ceil(least)), to_float(Math.floor(most)))
+  }
+
+  # The fastest it turns (deg/s) at `tas` (m/s): the standard rate, or the
+  # rate its bank limit gives (tan(bank) = rate * V / g)
+  turn_rate_max(tas) {
+    let tan_bank = Math.tan(@ac.pilot.bank_max_deg * D2R)
+    Math.min(TURN_RATE_MAX, G * tan_bank / Math.max(tas, 10.0) / D2R)
+  }
+
+  # NAV's ground track (deg) along the leg of its route it flies, at
+  # `lookahead` (m). The track turned as HDG
+  # turns the heading (rate = TURN_GAIN * error), a way off the line `y`
+  # closes as y'' + K y' + K GS / L y = 0 (K TURN_GAIN, GS the ground speed,
+  # L the lookahead): damped by 1/2 sqrt(K L / GS). L the radius of the
+  # turn at turn_rate_max (GS / omega) makes it 1/2 sqrt(K / omega), about
+  # 0.98 at the standard rate, at any speed: no swing past the line.
+  nav_track(o, lookahead) {
+    let (x0, y0) = @route[@leg]
+    let (x1, y1) = @route[@leg + 1]
+    att.line_track(o, x0, y0, x1, y1, lookahead)
+  }
+
+  # NAV onto its next leg when join.turn_due says so: the distance to the
+  # leg's end reckoned along the leg (negative once abeam it and past), the
+  # turn from the leg's course to the next's at NAV's radius (its
+  # `lookahead`). The last leg is flown on past its end.
+  next_leg(o, lookahead) {
+    return nil unless @leg < @route.size() - 2
+    let (x0, y0) = @route[@leg]
+    let (x1, y1) = @route[@leg + 1]
+    let (x2, y2) = @route[@leg + 2]
+    let (dx, dy) = (x1 - x0, y1 - y0)
+    let to_go = ((x1 - o.x) * dx + (y1 - o.y) * dy) /
+      Math.sqrt(dx * dx + dy * dy)
+    let inbound = geo.bearing(x0, y0, x1, y1)
+    let out = geo.bearing(x1, y1, x2, y2)
+    @leg += 1 if join.turn_due(to_go, inbound, out, lookahead)
+  }
+
+  # NAV's lookahead (m): the radius of the turn at turn_rate_max
+  lookahead(o) {
+    Math.max(o.gs, 10.0) / (self.turn_rate_max(o.tas) * D2R)
+  }
+
+  # The radius (m) of a turn at turn_rate_max at the fastest ground speed
+  # the wind gives it, headed with it: the airspeed and the wind's (the
+  # ground's velocity less the air's, as a GPS navigator reckons it)
+  widest(o) {
+    let (h, t) = (o.heading * D2R, o.track * D2R)
+    let wind = Math.sqrt((o.gs * Math.sin(t) - o.tas * Math.sin(h)) ** 2 +
+      (o.gs * Math.cos(t) - o.tas * Math.cos(h)) ** 2)
+    Math.max(o.tas + wind, 10.0) / (self.turn_rate_max(o.tas) * D2R)
+  }
+
+  # the turn rate the error `err` (deg) of the heading, or of the track,
+  # asks for, up to turn_rate_max, as the bank that flies it, rolled to at
+  # the table's roll rate (Attitude.roll_to)
+  turn(o, c, err) {
+    let most = self.turn_rate_max(o.tas)
+    let rate = Math.clamp(TURN_GAIN * err, -most, most)
+    let bank = Math.atan(rate * D2R * Math.max(o.tas, 10.0) / G) / D2R
+    @att.roll_to(
+      o,
+      c,
+      Math.clamp(bank, -@ac.pilot.bank_max_deg, @ac.pilot.bank_max_deg),
+    )
+  }
+}
+
+export {LISTED, climb_step, AP_STATE, AP_LOOPS, AP_CONFIG, HEADING_STEP, ALTITUDE_STEP, VS_STEP, SPEED_STEP, LOC_CAPTURE_DEG, LOC_GATE, CAPTURE_GAIN, CAPTURED_M, past_breakout, destination_of, ils_of, Autopilot}

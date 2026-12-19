@@ -1,0 +1,40 @@
+args = []
+culebra = "culebra 0.10.0 (vm+jit)"
+machine = "Linux x86_64"
+rewrites = []
+tool = "tools/overture.cul"
+
+[cache]
+"raw/overture/2026-11-18.0/buildings.tsv" = "c59fd7a2b9c06614e733d4ee02ed8aab36b3eef8"
+"raw/tiger/tl_2025_us_county.zip" = "ae1344ea5981afafd710af00826a947e91403118"
+
+[code]
+"sim/units.cul" = "c037b8bb72dccf856cfdb1312ec5be9391bb114447919188d420ed5645a63a96"
+"tools/lib/clip.cul" = "b41309f547179ca88401169fb2fe114c7ecdd113b949959a9d8357ff26b1b485"
+"tools/lib/common.cul" = "70053dba7686d4b3035182e8a14027ab86859c2ff5992b93dff83532a551a367"
+"tools/lib/duckdb.cul" = "ee22e2578d17a96c3835a2adedadaf35bc55cc8c47dc3b6fa48a8f0ab9695456"
+"tools/lib/footprints.cul" = "3c7ba785d598c606938f06feced739a2bd25f4fccd4704a3308853c889a80014"
+"tools/lib/notes.cul" = "db7e2f6ef864e02eb6e0e8d8132d429e29c6f10bbb8b09025e7aa3ddb3df536e"
+"tools/lib/shp.cul" = "e01e7cc1ca11aed3c119702f2e1af0c5e6ccc02dc5df1507b4bd3ad2d5cb6e43"
+"tools/lib/tiger.cul" = "b00ec934112e7b49adc2c47d72963a44a80b77f28df9efa732752dfe3727d6f8"
+"tools/lib/tiled.cul" = "b4c3b2a75942d94ebee03e6ae26619edea725e6a0f46bb2d091539ead7148771"
+"tools/overture.cul" = "a2af1be798831e2b1be187f70f9b337dd12b22c1bd8ae034fc65484ab8a1428a"
+"world/airport_grounds.cul" = "458737b5bb63b0519355ef1f078e39624c67d347b57888097c1d1b9902b1f450"
+"world/area.cul" = "81348e0fbab501cee217cb961d76bd4b5489e17b8e99c08707f1e6fe9efa0578"
+"world/data.cul" = "b3e15ab7be68c0ca4e2d1b8fa23ca7838d216f856b865558c393e7f72e7f6d01"
+"world/data_dir.cul" = "d1c5cd19bce7562a6b252ec842eb2ec005a5ab717530c18fb2f306ac09f217ca"
+"world/geo.cul" = "f22d2b51c8947752f4460526f7c6d150f302652f208f74d3e161b2bd2e38e365"
+"world/polygon.cul" = "6ea4edb43896984f14c9778a230770299395319b4c8d6ea9e5780fb79f2f1d22"
+"world/runways.cul" = "79dc9dae8e5c7f3f9a0a04a2592325dfe958bab695fc7c931215bb0f8f43ea4f"
+
+[inputs]
+"tools/overture.toml" = "toml 5bbd17cf25230166cbe00f302969ca1c32d0c403d02e6c6250f348671244070b"
+"world/data/buildings.bin" = "b00e1b81adec1557d2f97151cd8ff48c105e3312"
+"world/data/grounds.toml" = "toml bf04fc760f4bd8e201b2857f067cce0c6deb916e44ef35634789f9b29ec52afe"
+"world/data/landcover.bin" = "b3d4fbb1a6560793bb1284d4c56e2af1234074e2"
+"world/data/rofa.toml" = "toml cff52f624cf3df4574b10ef7dd39f66e62bbec3012ffbbf9e6cc85085300730d"
+"world/data/runways.toml" = "toml 646a734dd304add4a530e66cca323d71f915235ba2bf51dab7a96b7344790ec0"
+
+[outputs]
+"world/data/buildings_out.bin" = "5f1e9432d6825c2989e3e65c8c56cc73293aedbd"
+"world/data/buildings_out.meta.toml" = "toml 21456446e516a24e4595e1614c088e8793de14e1bc52ce21dcccc54f43d679eb"

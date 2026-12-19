@@ -1,0 +1,221 @@
+# The ILS of the runway ends that have one, on the local plane of
+# geo.cul: data/ils.toml, NASR's localizers and glide slopes
+# (tools/ils.cul). An end with none has no Ils (`of` gives nil), and an Ils
+# with no glide slope (a LOC/DME) has `has_gs` false. A Receiver tuned to an
+# Ils says where a point stands against its beams, as the needles of a
+# receiver would show it: the localizer's and the glide slope's deviations,
+# whether each is received there, and the metres the autopilot steers by.
+
+import data_dir from './data_dir.cul'
+import geo from './geo.cul'
+import runways from './runways.cul'
+import units from '../sim/units.cul'
+
+let D2R = units.D2R
+let FT = units.FT
+let NM = units.NM
+
+# The deviation (degrees) that puts a needle at its stop
+let LOC_FULL_DEG = 2.5
+let GS_FULL_DEG = 0.7
+# Where the beams are received (the standard service volumes, AIM 1-1-9):
+# the localizer within 10 deg of its course out to 18 NM and within 35 deg
+# out to 10 NM of its antenna; the glide slope within 8 deg of the course
+# either side, out to 10 NM, from 0.45 to 1.75 times its angle above the
+# horizontal
+let LOC_NARROW_DEG = 10.0
+let LOC_NARROW_M = 18.0 * NM
+let LOC_WIDE_DEG = 35.0
+let LOC_WIDE_M = 10.0 * NM
+let GS_SECTOR_DEG = 8.0
+let GS_RANGE_M = 10.0 * NM
+let GS_LOW = 0.45
+let GS_HIGH = 1.75
+# A localizer stands on its runway's extended centre line within ALIGN_M
+# (OurAirports' runway ends are a few metres off NASR's survey) and
+# charts a course within ALIGN_DEG of the runway's (its bearing is rounded,
+# some to the whole degree, and turned by its facility's whole degree of
+# variation): its course is then the runway's centre line, as a localizer
+# aligned with its runway is flight checked to be, and not the rounded
+# bearing (0.39 deg off at SWF 9 would cross the threshold 21 m aside).
+# Any other is offset: its course is its bearing from its antenna.
+let ALIGN_M = 15.0
+let ALIGN_DEG = 1.0
+
+# An end's ILS from its row `r` of data/ils.toml and its RunwayEnd `end`
+# (whose ident, 'JFK 22L', names it).
+#   id, kind   the localizer's identifier (IWY: I-IWY on a chart) and kind
+#              (ILS, ILS/DME, LOC/DME, LDA, ...); freq_mhz its frequency
+#   course     the course flown in to land, grid degrees; course_mag the
+#              same magnetic as the instruments read it (geo.MAGVAR)
+#   charted_mag the approach bearing NASR charts, magnetic by its own
+#              variation (magvar_chart); charted the same in grid degrees
+#   offset     whether the course is not the runway's centre line (ALIGN_M);
+#              aside_m how far right of that line NASR puts the antenna
+#   lx, ly     the localizer's antenna (plane metres), on the centre line
+#              when aligned; ux, uy the unit vector of the course, towards
+#              the runway
+#   has_gs     whether it has a glide slope: glide_deg its angle, gx, gy, gz
+#              its antenna and the ground's height there
+class Ils {
+  new(r, @end) {
+    @id = r.id
+    @kind = r.kind
+    @freq_mhz = r.freq_mhz
+    @charted_mag = r.bearing_mag
+    @magvar_chart = r.magvar
+    let (x, y) = geo.to_xy(r.lat, r.lon)
+    let charted_true = r.bearing_mag + r.magvar
+    @charted = geo.wrap_deg(charted_true + geo.grid_from_true(r.lat, r.lon))
+    let (along, cross) = @end.frame(x, y)
+    @aside_m = cross
+    @offset = Math.abs(cross) > ALIGN_M ||
+      Math.abs(geo.diff_deg(@charted, @end.course)) > ALIGN_DEG
+    if @offset {
+      @course = @charted
+      @ux = Math.sin(@charted * D2R)
+      @uy = Math.cos(@charted * D2R)
+      @lx = x
+      @ly = y
+    } else {
+      @course = @end.course
+      @ux = @end.ux
+      @uy = @end.uy
+      (@lx, @ly) = @end.point(along, 0.0)
+    }
+    @course_mag = geo.wrap_deg(@course - geo.MAGVAR)
+    let gs = r.get('gs', nil)
+    @has_gs = gs != nil
+    @glide_deg = @has_gs ? gs.angle_deg : 0.0
+    @tan_glide = Math.tan(@glide_deg * D2R)
+    (@gx, @gy) = @has_gs ? geo.to_xy(gs.lat, gs.lon) : (0.0, 0.0)
+    @gz = @has_gs ? gs.elevation_ft * FT : 0.0
+    # how far before the localizer's antenna, along the course, the glide
+    # slope's stands abeam: its sector's apex on the course
+    @gs_before_m = @has_gs ? -((@gx - @lx) * @ux + (@gy - @ly) * @uy) : 0.0
+  }
+
+  # The point (x, y) `along` metres past the localizer's antenna along its
+  # course (negative short of it) and `aside` metres right of the course,
+  # as RunwayEnd's point in its runway's frame; `frame` the other way
+  point(along, aside) {
+    (@lx + @ux * along + @uy * aside, @ly + @uy * along - @ux * aside)
+  }
+
+  frame(x, y) {
+    let dx = x - @lx
+    let dy = y - @ly
+    (dx * @ux + dy * @uy, dx * @uy - dy * @ux)
+  }
+
+  # The climb rate (m/s) that keeps a point at (x, y) on the glide path as
+  # it moves at (vx, vy) m/s over the ground: the path is the cone of the
+  # glide angle round the antenna, so its height falls as the point nears
+  # the antenna, a little slower than the ground speed times the glide's
+  # tangent where the antenna stands aside (near the threshold). 0 with no
+  # glide slope.
+  path_vs(x, y, vx, vy) {
+    return 0.0 if !@has_gs
+    let dx = x - @gx
+    let dy = y - @gy
+    let d = Math.max(Math.sqrt(dx * dx + dy * dy), 1.0)
+    @tan_glide * (dx * vx + dy * vy) / d
+  }
+}
+
+# Every end's Ils keyed as runways.ENDS ('JFK 22L'), in the file's order
+let BY_END = {}
+for r in TOML.parse(data_dir.DATA.read('ils.toml')).ils {
+  let name = "{r.airport} {r.runway}"
+  BY_END[name] = Ils(r, runways.ENDS[name])
+}
+
+# The Ils of `airport`'s end `ident` (as runways.toml names it: 'JFK',
+# '22L'), or nil for an end with none
+fn of(airport, ident) {
+  BY_END.get("{airport} {ident}", nil)
+}
+
+# What a receiver tuned to an Ils reads at a point (sense), each field
+# overwritten in place: sensing makes nothing, for the flight model's step.
+# Signs: right of the course and above the glide path are positive (seen
+# flying the course in), so a needle drawn as a receiver's deflects the
+# other way.
+#   loc_deg   the angle at the localizer's antenna from its course
+#   loc       loc_deg over LOC_FULL_DEG, -1 to 1 at the stops
+#   loc_ok    whether the localizer is received there
+#   cross_m   metres right of the course line
+#   loc_m     horizontal metres to the localizer's antenna
+#   gs_deg    the elevation seen from the glide slope's antenna less its
+#             angle; gs that over GS_FULL_DEG, -1 to 1 at the stops
+#   gs_ok     whether the glide slope is received there (never without one)
+#   above_m   metres above the glide path: the cone of its angle round the
+#             antenna, so it bends up a little near the runway, where the
+#             antenna stands to the side
+#   gs_m      horizontal metres to the glide slope's antenna
+# Untuned (ils nil) or with no glide slope, what it lacks reads 0 and not
+# received. Tune it (`tune`), not by setting `ils`, which leaves the last
+# readings.
+class Receiver {
+  new(ils = nil) {
+    self.tune(ils)
+  }
+
+  tune(ils) {
+    @ils = ils
+    self.clear()
+  }
+
+  clear() {
+    @loc_deg = 0.0
+    @loc = 0.0
+    @loc_ok = false
+    @cross_m = 0.0
+    @loc_m = 0.0
+    self.clear_gs()
+  }
+
+  clear_gs() {
+    @gs_deg = 0.0
+    @gs = 0.0
+    @gs_ok = false
+    @above_m = 0.0
+    @gs_m = 0.0
+  }
+
+  # Read the beams at (x, y) on the plane, `z` metres above sea level.
+  sense(x, y, z) {
+    let i = @ils
+    return if i == nil
+    let dx = x - i.lx
+    let dy = y - i.ly
+    # metres before the localizer's antenna, along the course
+    let before = -(dx * i.ux + dy * i.uy)
+    @cross_m = dx * i.uy - dy * i.ux
+    @loc_m = Math.sqrt(dx * dx + dy * dy)
+    @loc_deg = Math.atan2(@cross_m, before) / D2R
+    @loc = Math.clamp(@loc_deg / LOC_FULL_DEG, -1.0, 1.0)
+    let off = Math.abs(@loc_deg)
+    @loc_ok = off <= LOC_NARROW_DEG && @loc_m <= LOC_NARROW_M ||
+      off <= LOC_WIDE_DEG && @loc_m <= LOC_WIDE_M
+    if !i.has_gs {
+      self.clear_gs()
+      return
+    }
+    let gx = x - i.gx
+    let gy = y - i.gy
+    @gs_m = Math.sqrt(gx * gx + gy * gy)
+    let rise = z - i.gz
+    let elevation = Math.atan2(rise, @gs_m) / D2R
+    @gs_deg = elevation - i.glide_deg
+    @gs = Math.clamp(@gs_deg / GS_FULL_DEG, -1.0, 1.0)
+    @above_m = rise - @gs_m * i.tan_glide
+    let azimuth = Math.atan2(Math.abs(@cross_m), before - i.gs_before_m) / D2R
+    @gs_ok = azimuth <= GS_SECTOR_DEG &&
+      @gs_m <= GS_RANGE_M &&
+      elevation >= GS_LOW * i.glide_deg &&
+      elevation <= GS_HIGH * i.glide_deg
+  }
+}
+
+export {Ils, Receiver, BY_END, of, LOC_FULL_DEG, GS_FULL_DEG, ALIGN_M, ALIGN_DEG}

@@ -1,0 +1,37 @@
+# 70 Pine Street: limestone over the lot, set back in tiers to a slender
+# shaft, the crown narrowing from 249 m and the spire to 290 m.
+name = "70 Pine Street"
+at = [40.7063, -74.0077]
+bins = [1001007]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 95]
+look = "masonry"
+tint = 0
+
+# the tower, 2 m north of the middle
+[[part]]
+kind = "group"
+at = [0, 2]
+
+[[part.part]]
+kind = "setbacks"
+ring = { rect = [70, 36] }
+z = 95
+tiers = [[40, [0, 8, 0, 8]], [40, [2, 8, 2, 8]], [40, [1, 3, 1, 3]], [34, 3]]
+look = "masonry"
+tint = 0
+
+[[part.part]]
+kind = "tapers"
+rings = [{ rect = [20, 18] }, { rect = [14, 12] }, { rect = [7, 7] }]
+z = [249, 262, 273]
+look = "stone"
+
+[[part.part]]
+kind = "mast"
+radius = [1.5, 0.3]
+z = [273, 290]
+look = "steel"

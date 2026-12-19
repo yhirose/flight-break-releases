@@ -1,0 +1,93 @@
+# The Robert F. Kennedy (Triborough) Bridge's suspension span over Hell
+# Gate: x from Wards Island to Astoria. Towers of two legs 96 m, 421 m apart;
+# the roadway at 44 m between its trusses, which stand 6 m over it, hung
+# over the side spans (213 m).
+#
+# On the middle of its bridge roads (roads.bin, class 5) between its towers,
+# and along them.
+name = "Robert F. Kennedy Bridge"
+at = [40.779696, -73.926640]
+angle = -60.24
+kind = "suspension"
+main = 421
+side = 213
+
+# Eight lanes, four each way, a concrete median barrier with lamps on it,
+# a concrete barrier along each edge and the truss outside it (photographed:
+# Commons "Triborough Bridge td (2021-06-07) 02 - East River Span.jpg" and
+# "05 - East River Span.jpg"); 98 ft (30 m) wide (Wikipedia, Robert F.
+# Kennedy Bridge), taken as between the trusses (estimated: eight lanes
+# and the barriers fill it). The walks hang outside the trusses
+# (michaelminn.net, Triborough Bridge suspension span): the north (+y) open,
+# the south closed (Wikipedia).
+[deck]
+# 98 ft (Wikipedia), to the trusses (estimated, as above)
+width = 30
+# its roadway at the trusses' foot (michaelminn.net: the trusses beside it
+# block the view), 143 ft (43.6 m) over the water (Wikipedia)
+z = [43.6, 44.6]
+look = "steel"
+roadways = [
+  # four lanes of 11 ft (estimated)
+  { y = -7.2, width = 13.4, lanes = 4, way = 1 },
+  { y = 7.2, width = 13.4, lanes = 4, way = -1 },
+]
+strips = [
+  # the median barrier (the photographs above); a standard barrier's size,
+  # estimated
+  { y = 0, width = 0.6, z = [0, 0.8], look = "concrete" },
+  # the edges' concrete barriers (the photographs above); estimated
+  { y = -14.3, width = 0.6, z = [0, 0.9], look = "concrete" },
+  { y = 14.3, width = 0.6, z = [0, 0.9], look = "concrete" },
+  # the walks carried out past the trusses (michaelminn.net), about 2.5 m
+  # wide, their depth and step estimated; their railings not drawn (a
+  # strip starts from the deck's edge)
+  { y = -16.25, width = 2.5, z = [-0.4, 0.2], look = "concrete", road = "sidewalk" },
+  { y = 16.25, width = 2.5, z = [-0.4, 0.2], look = "concrete", road = "sidewalk" },
+]
+
+# the stiffening trusses beside the roadway, 20 ft (6.1 m) deep
+# (michaelminn.net), at the cables' planes
+[truss]
+y = [-15, 15]
+z = [43.6, 49.7]
+panel = 10
+diagonals = "v"
+radius = { chord = 0.5, web = 0.3 }
+look = "steel"
+
+[approach]
+ends = [[[870, 0, 0]], [[670, 0, 12]]]
+look = "steel"
+
+[tower]
+type = "legged"
+legs = [-15, 15]
+foot = [6, 5]
+head = [5, 4]
+top = 96
+struts = [[88, 96, 4], [36, 42, 4]]
+look = "steel"
+
+# the struts: plates of crossed lattice between the plain legs
+[tower.lattice]
+of = ["struts"]
+diagonals = "x"
+radius = { chord = 0.5, web = 0.3 }
+look = "steel"
+
+[cables]
+y = [-15, 15]
+top = 94
+low = 55
+anchor = 46
+segments = 6
+radius = 0.6
+look = "steel"
+
+# At night (render/art/landmarks/README.md, [lights]): the necklace of cool
+# white lamps along the main cables, and the deck's lamps along its edges,
+# the highways' orange (render/art/lights.toml's street lamps)
+[lights]
+cables = { every = 20, colour = { mix = [27, 12], t = 0.3 } }
+deck = { every = 40, colour = 25 }

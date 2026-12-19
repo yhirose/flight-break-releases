@@ -1,0 +1,53 @@
+# The Citigroup Center: the 48 m square tower on four stilts at the middles of
+# its sides and its core, its north-west corner over St. Peter's Church (the
+# outline's lobe at Lexington Avenue and 54th Street), the roof sloping up to
+# the north at 45 degrees from 232 m to 279 m; the low block to the east.
+# The tower's middle is 32 m west and 7 m north of the lot's.
+name = "Citigroup Center"
+at = [40.75836, -73.96997]
+bins = [1036474]
+
+[[part]]
+kind = "prism"
+ring = { points = [[-6, -28.5], [33.3, -28.5], [33.3, -0.9], [61.9, -0.9], [61.9, 29.9], [-6, 29.9]] }
+z = [0, 25]
+look = "office"
+tint = 1
+
+# St. Peter's Church
+[[part]]
+kind = "prism"
+ring = { rect = [17.6, 17.3], at = [-53.1, 22.15] }
+z = [0, 20]
+look = "granite"
+
+# the core
+[[part]]
+kind = "prism"
+ring = { square = 14, at = [-32, 7] }
+z = [0, 35]
+look = "office"
+tint = 1
+
+# the stilts, 20.5 m out from the middle each way
+[[part]]
+kind = "prism"
+at = [[-11.5, 7], [-52.5, 7], [-32, 27.5], [-32, -13.5]]
+ring = { square = 7 }
+z = [0, 35]
+look = "white"
+
+[[part]]
+kind = "prism"
+ring = { square = 48, at = [-32, 7] }
+z = [35, 232]
+look = "ribbon"
+tint = 1
+
+# the roof up to a ridge on the north side
+[[part]]
+kind = "loft"
+ring = { square = 48, at = [-32, 7] }
+upper = { rect = [48, 1], at = [-32, 30.5] }
+z = [232, 279]
+look = "white"

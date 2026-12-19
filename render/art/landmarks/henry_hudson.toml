@@ -1,0 +1,75 @@
+# The Henry Hudson Bridge: x from the Bronx to Manhattan over Spuyten Duyvil
+# Creek. A steel arch of 256 m, its two ribs 14 m apart springing from the
+# hillsides at 12 m and rising to 41 m, the clearance over the creek; the
+# lower deck (three lanes south to Manhattan, at 45 m) on posts on the ribs,
+# and the upper deck (three lanes north, 7 m higher) on the same posts, 586 m
+# long, 18 m wide.
+#
+# Between the creek's shores, on its carriageway's line in OpenStreetMap
+# (© OpenStreetMap contributors).
+name = "Henry Hudson Bridge"
+at = [40.877705, -73.922298]
+angle = 40.4
+kind = "arch"
+span = 256
+end = 293
+
+# The lower level carries the southbound traffic, the upper the northbound
+# (MTA, "Henry Hudson Bridge"), three lanes each (Wikipedia, Henry Hudson
+# Bridge); each one way, no median. On the lower level's west edge (-y, the
+# right going south), the shared path rebuilt 8 ft (2.4 m) wide, opened in
+# December 2024 (Streetsblog 2024-02-20), level with the roadway behind a
+# barrier. The lanes' widths, the roadway's place across and the barriers
+# estimated.
+[deck]
+width = 18
+z = [45, 47]
+look = "steel"
+roadways = [
+  { y = 0, width = 10.5, lanes = 3, way = 1 },
+]
+strips = [
+  # the barrier between the roadway and the path; estimated
+  { y = -6.1, width = 0.6, z = [0, 0.8], look = "concrete" },
+  # the path (Streetsblog) and its outer railing (estimated)
+  { y = -7.6, width = 2.4, z = [0, 0.05], look = "concrete", road = "sidewalk" },
+  { y = -8.9, width = 0.2, z = [0, 1.2], look = "steel" },
+  # the east edge's railing; estimated
+  { y = 8.9, width = 0.2, z = [0, 1.1], look = "steel" },
+]
+
+[upper]
+z = [52, 54]
+look = "steel"
+roadways = [
+  { y = 0, width = 10.2, lanes = 3, way = -1 },
+]
+strips = [
+  # its edges' steel railings (photographed: Commons "Henry Hudson Bridge
+  # east side from boat jeh.jpg"); their height estimated
+  { y = -8.9, width = 0.2, z = [0, 1.1], look = "steel" },
+  { y = 8.9, width = 0.2, z = [0, 1.1], look = "steel" },
+]
+
+# The rib's depth at the crown and at the springs. The ribs 14 m apart (as
+# this file has said; no source found, estimated), under the deck.
+[rib]
+y = [-7, 7]
+spring = 12
+crown = 41
+depth = [2.5, 8.0]
+flare = 2.0
+panel = 16
+diagonals = "v"
+radius = { chord = 1.2, web = 0.7 }
+look = "grey_green"
+
+[hangers]
+radius = 0.9
+look = "grey_green"
+
+[abutment]
+length = 14
+width = 22
+top = 12
+look = "concrete"

@@ -1,0 +1,59 @@
+# The Chrysler Building: white brick, the base over the lot, set back to a
+# 33 m shaft, the stainless crown of narrowing tiers from 242 m and the
+# needle to 319 m.
+name = "Chrysler Building"
+at = [40.7516, -73.9755]
+bins = [1036156]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 60]
+look = "whitewall"
+tint = 0
+
+# the tower, 3 m west of the middle
+[[part]]
+kind = "group"
+at = [-3, 0]
+
+[[part.part]]
+kind = "prism"
+ring = { rect = [50, 46] }
+z = [60, 95]
+look = "whitewall"
+tint = 0
+
+[[part.part]]
+kind = "prism"
+ring = { square = 40 }
+z = [95, 120]
+look = "whitewall"
+tint = 0
+
+[[part.part]]
+kind = "prism"
+ring = { square = 33 }
+z = [120, 242]
+look = "whitewall"
+tint = 0
+
+# the crown: five tiers, each narrower
+[[part.part]]
+kind = "tapers"
+rings = [
+  { square = 33 },
+  { square = 27 },
+  { square = 21 },
+  { square = 15 },
+  { square = 9 },
+  { square = 4 },
+]
+z = [242, 252, 261, 269, 276, 283]
+look = "white"
+
+[[part.part]]
+kind = "mast"
+radius = [1.3, 0.2]
+z = [283, 319]
+look = "white"

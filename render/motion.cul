@@ -1,0 +1,142 @@
+# The flight stepped at a fixed rate and drawn at the screen's:
+# a frame runs the steps its time owes, and the picture
+# is drawn between the last two steps, as far past the earlier as the time
+# left over, so that at any frame rate it moves smoothly and a frame never
+# shows a step early. The time is counted in steps (sim/fdm.cul's DT), not by
+# the frames' clock: the same flight whatever the frame rate.
+# Sped up, a frame owes `rate` times its time: more
+# steps of the same size, so the same flight, sooner.
+#
+#   let motion = Motion()
+#   motion.reset(session.s)             # at the start and every restart
+#   motion.frame(dt, session, rate)     # each frame, dt seconds since the last
+#   space.cockpit(motion.shown, look)   # what the eye is placed by
+#
+# Paused, a frame calls no `frame`: the picture stays where it was, and
+# what was owed carries on after.
+#
+# Makes values only: nothing here draws.
+
+import fdm from '../sim/fdm.cul'
+
+let DT = fdm.DT
+# A frame later than this after the last (a window dragged, a stall) is
+# owed no more than this of the player's time (sped up, `rate` times it):
+# the flight goes on from there rather than racing to catch up
+let MOST_S = 0.25
+
+class Clock {
+  new() {
+    @owed = 0.0  # seconds of flight not yet stepped, under a step
+  }
+
+  # The steps a frame `seconds` after the last runs, the flight's time
+  # going at `rate` times the player's
+  steps(seconds, rate = 1) {
+    @owed += Math.clamp(seconds, 0.0, MOST_S) * rate
+    let n = to_long(Math.floor(@owed / DT))
+    @owed -= n * DT
+    n
+  }
+
+  # How far the picture is past the last step but one, in steps (0 to 1)
+  get share() {
+    Math.clamp(@owed / DT, 0.0, 1.0)
+  }
+
+  # From a stand: nothing owed (a restart)
+  reset() {
+    @owed = 0.0
+  }
+}
+
+# Where the aircraft is and how it is turned (a State's px, py, pz and its
+# quaternion qw, qx, qy, qz): what the eye is placed by (render/space.cul);
+# and its flaps and gear as they stand (a State's flap and gear), what the
+# aircraft seen from outside is drawn with (render/own_ship.cul)
+class Pose {
+  new() {
+    @px = 0.0
+    @py = 0.0
+    @pz = 0.0
+    @qw = 1.0
+    @qx = 0.0
+    @qy = 0.0
+    @qz = 0.0
+    @flap = 0.0
+    @gear = 1.0
+  }
+
+  # As `s` stands
+  take(s) {
+    @px = s.px
+    @py = s.py
+    @pz = s.pz
+    @qw = s.qw
+    @qx = s.qx
+    @qy = s.qy
+    @qz = s.qz
+    @flap = s.flap
+    @gear = s.gear
+    self
+  }
+
+  # `t` of the way from `a` to `b` (0: a, 1: b): the position, the flaps
+  # and the gear along the line, the attitude by the normalized blend of the two quaternions taken
+  # the short way round (over a step's turn, as near the true rotation as
+  # the picture can tell)
+  between(a, b, t) {
+    @px = a.px + (b.px - a.px) * t
+    @py = a.py + (b.py - a.py) * t
+    @pz = a.pz + (b.pz - a.pz) * t
+    @flap = a.flap + (b.flap - a.flap) * t
+    @gear = a.gear + (b.gear - a.gear) * t
+    let dot = a.qw * b.qw + a.qx * b.qx + a.qy * b.qy + a.qz * b.qz
+    let k = dot < 0.0 ? -1.0 : 1.0
+    let (u, v) = (1.0 - t, t * k)
+    let qw = u * a.qw + v * b.qw
+    let qx = u * a.qx + v * b.qx
+    let qy = u * a.qy + v * b.qy
+    let qz = u * a.qz + v * b.qz
+    let n = Math.sqrt(qw * qw + qx * qx + qy * qy + qz * qz)
+    @qw = qw / n
+    @qx = qx / n
+    @qy = qy / n
+    @qz = qz / n
+    self
+  }
+}
+
+# A flight's frames: the steps each owes run, and the pose the picture shows
+# between the last two. `flier` is anything with a State `s` and `step()`
+# (pilots/flight.cul's Flight, pilots/session.cul's Session).
+class Motion {
+  new() {
+    @clock = Clock()
+    @was = Pose()    # the aircraft at the last step but one
+    @shown = Pose()  # and where the picture shows it
+  }
+
+  # A frame `dt` seconds after the last, the flight's time going at `rate`
+  # times the player's: runs the steps it owes `flier`, places `shown`, and
+  # returns how many it ran
+  frame(dt, flier, rate = 1) {
+    let n = @clock.steps(dt, rate)
+    for _ in range(n) {
+      @was.take(flier.s)
+      flier.step()
+    }
+    @shown.between(@was, flier.s, @clock.share)
+    n
+  }
+
+  # From a stand at `s` (a start or a restart): nothing owed, the picture
+  # where it stands
+  reset(s) {
+    @clock.reset()
+    @was.take(s)
+    @shown.take(s)
+  }
+}
+
+export {Clock, Pose, Motion, MOST_S}

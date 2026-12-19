@@ -1,0 +1,19 @@
+args = []
+culebra = "culebra 0.9.0-35-gbc1218cf (vm+jit)"
+machine = "Linux x86_64"
+rewrites = []
+tool = "tools/ils.cul"
+
+[cache]
+"raw/faa/nasr/26_Nov_2026_ILS_CSV.zip" = "8e2bbde2a811124b0c06edb9fa213d2f4afb3595"
+
+[code]
+"tools/ils.cul" = "d387de573c84fade46b64da57acd4619436790373e022b16c0a7f6ce284088f3"
+"tools/lib/common.cul" = "71cb09a523ea367645f81115a41f3b2c96523da5d57f11c1d77a15a76515e7af"
+"tools/lib/nasr.cul" = "1ba156650985f94d771bee78eb3d233955f88e86f10a53043e918c92168c692a"
+
+[inputs]
+"world/data/runways.toml" = "toml 646a734dd304add4a530e66cca323d71f915235ba2bf51dab7a96b7344790ec0"
+
+[outputs]
+"world/data/ils.toml" = "toml 28fa742e8cb9abceb84d1d9cf28882cc9837fca80f16951fe1840ba01162e8da"

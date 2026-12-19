@@ -1,0 +1,39 @@
+# The Runway Object Free Area of FAA AC 150/5300-13B (Airport Design),
+# written by hand: world/runways.cul `rofa` reads it, tools/land.cul mows
+# the developed land inside it. By the runway's design code, which a runway's width tells (the AC's runway
+# widths: 60 ft for A/B-I small aircraft, 75 ft for A/B-II small, 100 ft
+# and more for C/D-III and up): the first row whose `max_runway_ft` is the
+# runway's width or more. `width_ft` across, centred on the centre line;
+# `beyond_ft` past each end (each end is the far end of a takeoff the other
+# way; the length before a threshold is no longer). Visual runways and
+# approaches not lower than a mile; the lower minimums keep the same area
+# at these codes. The rows follow plans that apply the AC's
+# tables: B-I small
+# 250 x 240 ft (Flying Cloud's Long-Term Plan, ch. 3; Florence Municipal's
+# Airport Layout Plan), B-II 500 x 300 ft (Kingman's master plan, ch. 5),
+# C/D-III 800 x 1000 ft (AC 150/5300-13 Change 9, table 3-3).
+#
+# `taxiway_ofa_ft`: the Taxiway Object Free Area of the same airplane design
+# group (I, II, III), across and centred on a taxiway's centre line:
+# AC 150/5300-13's rule, 1.4 times the group's widest wingspan (49, 79,
+# 118 ft) and 20 ft. tools/land.cul mows the developed land inside it.
+[[rofa]]
+code = 'A/B-I small aircraft'
+max_runway_ft = 60.0
+width_ft = 250.0
+beyond_ft = 240.0
+taxiway_ofa_ft = 89.0
+
+[[rofa]]
+code = 'A/B-II small aircraft'
+max_runway_ft = 75.0
+width_ft = 500.0
+beyond_ft = 300.0
+taxiway_ofa_ft = 131.0
+
+[[rofa]]
+code = 'C/D-III and up'
+max_runway_ft = 1000.0
+width_ft = 800.0
+beyond_ft = 1000.0
+taxiway_ofa_ft = 186.0

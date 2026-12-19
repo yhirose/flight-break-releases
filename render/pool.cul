@@ -1,0 +1,186 @@
+# Requests made on threads of their own and their answers taken back, for the
+# scenery's work that is no frame's: the buildings
+# (render/city_worker.cul) and the lit windows afar on the outlines
+# (render/window_worker.cul). The threads share one channel of requests, a
+# free thread taking the next, so requests are begun in the order sent, and
+# one of answers, which come as they are made.
+#
+#   let p = Pool(name, start, depth: 3, threads: 2, about: |req| ...)
+#   p.send(req)      # at most p.depth not yet taken
+#   p.take()         # nil, or an answer; each frame
+#   p.wait()         # an answer, waited for
+#   p.close()        # the threads let go: what they were asked is not answered
+#
+#   Here(name, start, depth: 1)   # the same, answered at once as sent (the tests)
+#
+# A thread calls start() once, on itself (what it reads, it holds alone;
+# `start` crosses to it, so captures only what may: Isolate), and answers
+# each request it takes by the function start() returns (handle(req)). The
+# threads are made when the first request is sent. A request a thread fails
+# to make is heard of by who takes its answer, named by about(req); a thread
+# that ended (start threw) is heard of by take and wait; a thread let go by
+# close() is no failure.
+#
+# `depth` is the most requests not yet taken: a request cannot be taken
+# back, and past the channels' room the caller and the threads would wait on
+# each other. It is the caller's: how many it keeps waiting for a thread.
+
+# req answered by `handle`, as a thread sends it: {answer}, or {failed: req,
+# error} when it threw
+fn answered(handle, req) {
+  try {
+    {answer: handle(req)}
+  } catch e {
+    # a thread let go (close) stops: its cancel is not a failure
+    throw e if e.kind == 'Interrupted'
+    {failed: req, error: "{e}"}
+  }
+}
+
+# What a thread runs: start()'s handle, then the requests of `rx` answered
+# by it, one at a time, and sent to `tx`
+fn serve(rx, tx, start) {
+  let handle = start()
+  for req in rx {
+    tx.send(answered(handle, req))
+  }
+}
+
+# The requests not yet taken, and what is said of them: Pool's and Here's
+class Out {
+  new(@name, @depth, @about) {
+    @count = 0
+  }
+
+  # one more sent; past the depth throws
+  sent() {
+    throw "{@name}: a request past its depth of {@depth}" if @count >= @depth
+    @count += 1
+  }
+
+  # one is to be waited for; none throws
+  awaited() {
+    throw "{@name}: an answer waited for, and none asked" if @count == 0
+  }
+
+  # message m taken: its answer, or what it failed of thrown
+  taken(m) {
+    @count -= 1
+    throw "{@name} failed to make {@about(m.failed)}: {m.error}" if m.has('failed')
+    m.answer
+  }
+}
+
+class Pool {
+  # `name` what its failures are told as; `depth` the most requests not yet
+  # taken; `threads` how many make
+  new(name, @start, *, depth, threads = 1, about = |req| "{req}") {
+    @name = name
+    @out = Out(name, depth, about)
+    @count = threads
+    @threads = []
+    @requests = nil
+    @answers = nil
+  }
+
+  get depth() {
+    @out.depth
+  }
+
+  # Hand over a request. More than `depth` not yet taken throws.
+  send(req) {
+    @out.sent()
+    self.begin() if @threads.empty()
+    @requests.send(req)
+  }
+
+  begin() {
+    let (req_tx, req_rx) = Channel.new(@out.depth)
+    let (ans_tx, ans_rx) = Channel.new(@out.depth)
+    @threads = iota(@count).map(|_| Isolate.spawn(
+      serve,
+      req_rx.clone(),
+      ans_tx.clone(),
+      @start,
+    ))
+    # what the threads hold is their own: with the caller's ends dropped,
+    # threads that have all ended close the channel they answer on
+    req_rx.drop()
+    ans_tx.drop()
+    @requests = req_tx
+    @answers = ans_rx
+  }
+
+  # An answer, or nil when none is made yet. A request a thread failed to
+  # make, or threads that have all ended, raise here.
+  take() {
+    return nil if @out.count == 0
+    match @answers.try_recv() {
+      Value(m) => @out.taken(m),
+      Empty() => nil,
+      Closed() => self.ended(),
+    }
+  }
+
+  # An answer, waited for.
+  wait() {
+    @out.awaited()
+    @out.taken(@answers.recv() ?? self.ended())
+  }
+
+  # the threads have all ended: told with why, the error a thread threw
+  ended() {
+    mut why = ''
+    for th in @threads {
+      try {
+        th.join()
+      } catch e {
+        why = ": {e}"
+      }
+    }
+    throw "{@name} ended{why}"
+  }
+
+  close() {
+    return if @threads.empty()
+    @requests.drop()
+    @answers.drop()
+    for th in @threads {
+      th.drop()
+    }
+    @threads = []
+    @out.count = 0
+  }
+}
+
+# A Pool's answers made at once, as each is sent, on this thread (the tests):
+# start() called here, once
+class Here {
+  new(name, start, *, depth, about = |req| "{req}") {
+    @out = Out(name, depth, about)
+    @handle = start()
+    @ready = []
+  }
+
+  get depth() {
+    @out.depth
+  }
+
+  send(req) {
+    @out.sent()
+    @ready.push(answered(@handle, req))
+  }
+
+  take() {
+    @ready.empty() ? nil : @out.taken(@ready.remove_at(0))
+  }
+
+  wait() {
+    @out.awaited()
+    @out.taken(@ready.remove_at(0))
+  }
+
+  close() {}
+}
+
+export {Pool, Here}

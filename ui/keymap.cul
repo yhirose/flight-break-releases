@@ -1,0 +1,633 @@
+# The key list: what each device's
+# inputs do in flight, laid out as the device is, from the bindings as the
+# player has them (input/controls.cul), so a changed binding changes the
+# picture. Makes values only: render/panel.cul draws it.
+#
+#   keymap.tabs(input)        # ['keyboard', 'gamepad'], 'joystick' while one
+#                             # is read
+#   keymap.opens_on(input)    # the device touched last
+#   let k = keymap.shown(tab, input, text, ac, held)
+#   keymap.touched(input, held, tab)  # the tab to switch to, or nil
+#
+# What a tab shows, by its `kind`:
+#   'keyboard'  keys: [{key, cap, x, y, w, h, action, label, group, live,
+#               lit}], in the figure's units (fig_w x fig_h)
+#   'figure'    the gamepad, or a joystick whose file places its inputs
+#               ([figure], devices/ta320.toml): outlines ([x0, y0, ...],
+#               closed) and circles ([x, y, r]) to draw, and marks: [{input,
+#               tag, x, y, action, label, group, live, lit}], each an input
+#               at (x, y) in figure units (fig_w x fig_h), its name led out
+#               to a column beside the figure (lay_out)
+#   'table'     a joystick whose file places nothing: rows [{input, tag,
+#               action, label, group, live, lit}], its axes, buttons and
+#               hat bound, and any other input while it is lit
+# A figure and a table carry their lay_out(w, h, measure) (below), so what
+# draws them (render/panel.cul) needs nothing of this file but them.
+# Every kind carries `others` (["Shift+E: Full power", ...]): what the
+# picture has no place for, under it, headed by the text at `others_title`.
+#
+# An input's action is the first flight action (ACTIONS' order) bound to it
+# (a key alone, without a modifier); one held with a modifier, or bound to
+# a key or input the picture lacks (the arrows), is told on the line under
+# it. The menus' and the autopilot list's actions share the flight's inputs
+# and are not shown.
+#
+# Press to find it: while the list is up, an input held now (`held`,
+# input/held.cul's Held) is `lit`, bound or not, so a player learns which
+# button is "Btn 12" by pressing it; one pressed on a device whose tab is
+# not shown switches to that tab (touched), unless it is one the list is
+# worked by there (input/held.cul's Held.works), so the keys and buttons
+# that move between the tabs and close the list never switch.
+
+import bindings from '../input/bindings.cul'
+
+# The tabs, in their order: the joystick's only while one is read
+let TABS = ['keyboard', 'gamepad', 'joystick']
+
+# The keyboard figure: each key's culebra name (nil for
+# one the game cannot bind: Caps), and its box (x, y, w) in the figure's
+# units, every key KEY_H high
+let FIG_W = 840.0
+let FIG_H = 344.0
+let KEY_H = 50.0
+let LAYOUT = [
+  ['escape', 3, 7, 50],
+  ['`', 3, 63, 50],
+  ['1', 59, 63, 50],
+  ['2', 115, 63, 50],
+  ['3', 171, 63, 50],
+  ['4', 227, 63, 50],
+  ['5', 283, 63, 50],
+  ['6', 339, 63, 50],
+  ['7', 395, 63, 50],
+  ['8', 451, 63, 50],
+  ['9', 507, 63, 50],
+  ['0', 563, 63, 50],
+  ['-', 619, 63, 50],
+  ['=', 675, 63, 50],
+  ['backspace', 731, 63, 106],
+  ['tab', 3, 119, 78],
+  ['q', 87, 119, 50],
+  ['w', 143, 119, 50],
+  ['e', 199, 119, 50],
+  ['r', 255, 119, 50],
+  ['t', 311, 119, 50],
+  ['y', 367, 119, 50],
+  ['u', 423, 119, 50],
+  ['i', 479, 119, 50],
+  ['o', 535, 119, 50],
+  ['p', 591, 119, 50],
+  ['[', 647, 119, 50],
+  [']', 703, 119, 50],
+  ["\\", 759, 119, 78],
+  [nil, 3, 175, 92],
+  ['a', 101, 175, 50],
+  ['s', 157, 175, 50],
+  ['d', 213, 175, 50],
+  ['f', 269, 175, 50],
+  ['g', 325, 175, 50],
+  ['h', 381, 175, 50],
+  ['j', 437, 175, 50],
+  ['k', 493, 175, 50],
+  ['l', 549, 175, 50],
+  [';', 605, 175, 50],
+  ["'", 661, 175, 50],
+  ['enter', 717, 175, 120],
+  ['shift', 3, 231, 120],
+  ['z', 129, 231, 50],
+  ['x', 185, 231, 50],
+  ['c', 241, 231, 50],
+  ['v', 297, 231, 50],
+  ['b', 353, 231, 50],
+  ['n', 409, 231, 50],
+  ['m', 465, 231, 50],
+  [',', 521, 231, 50],
+  ['.', 577, 231, 50],
+  ['/', 633, 231, 50],
+  ['shift', 689, 231, 148],
+  ['space', 213, 287, 344],
+]
+# The figure's colours, by the hand or the part an action belongs to:
+# 'right' the stick and the trim, 'left' the throttle and the rudder,
+# 'config' the flaps, the gear and the brakes, 'auto' the autopilot and the
+# Coffee Break, any other 'other'
+let GROUPS = {
+  right: [
+    'pitch',
+    'roll',
+    'pitch_down',
+    'pitch_up',
+    'roll_left',
+    'roll_right',
+    'trim_down',
+    'trim_up',
+    'trim_rate',
+    'roll_trim_left',
+    'roll_trim_right',
+    'roll_trim_rate',
+  ],
+  left: [
+    'throttle',
+    'throttle_rate',
+    'throttle_up',
+    'throttle_down',
+    'throttle_full',
+    'throttle_idle',
+    'rudder',
+    'rudder_left',
+    'rudder_right',
+    'rudder_left_keep',
+    'rudder_right_keep',
+  ],
+  config: ['flaps_up', 'flaps_down', 'gear', 'brake', 'parking'],
+  auto: [
+    'ap_off',
+    'ap_toggle',
+    'ap_list',
+    'hdg',
+    'alt',
+    'vs',
+    'flc',
+    'speed',
+    'nav',
+    'apr',
+    'coffee',
+    'set_minus',
+    'set_plus',
+    'set_minus_10',
+    'set_plus_10',
+  ],
+}
+
+# The flight's actions something in the game reads now (the rest do nothing
+# yet, and are drawn faint); tests/ui/test_keymap.cul checks it against the
+# code that takes them
+let READ = Set(
+  'pitch',
+  'roll',
+  'rudder',
+  'throttle',
+  'throttle_rate',
+  'pitch_down',
+  'pitch_up',
+  'roll_left',
+  'roll_right',
+  'trim_down',
+  'trim_up',
+  'trim_rate',
+  'roll_trim_left',
+  'roll_trim_right',
+  'roll_trim_rate',
+  'throttle_up',
+  'throttle_down',
+  'throttle_full',
+  'throttle_idle',
+  'rudder_left',
+  'rudder_right',
+  'rudder_left_keep',
+  'rudder_right_keep',
+  'flaps_up',
+  'flaps_down',
+  'gear',
+  'brake',
+  'parking',
+  'ap_off',
+  'ap_toggle',
+  'ap_list',
+  'hdg',
+  'nav',
+  'apr',
+  'alt',
+  'vs',
+  'flc',
+  'speed',
+  'coffee',
+  'camera_left',
+  'camera_right',
+  'camera_reset',
+  'view',
+  'zoom_out',
+  'zoom_in',
+  'map',
+  'map_up',
+  'approach_guide',
+  'tune',
+  'set_minus',
+  'set_plus',
+  'set_minus_10',
+  'set_plus_10',
+  'screenshot',
+  'rewind',
+  'time_slower',
+  'time_faster',
+  'pause',
+  'help',
+)
+# What an action needs of the aircraft `ac` (sim/fdm.cul's) to do anything
+let ROLL_TRIM = |ac| ac.aileron_trims
+let NEEDS = {
+  gear: |ac| ac.retracts,
+  roll_trim_left: ROLL_TRIM,
+  roll_trim_right: ROLL_TRIM,
+  roll_trim_rate: ROLL_TRIM,
+}
+
+# The flight's actions: every action but the menus' and the autopilot
+# list's, read on the flight's inputs only while their own is open
+let FLIGHT = bindings.ACTIONS.filter(|a| !bindings.OVERLAID.contains(a))
+
+fn group(action) {
+  for g, actions in GROUPS {
+    return g if actions.contains(action)
+  }
+  'other'
+}
+
+# Whether `action` does anything now, for the aircraft `ac`
+fn live(action, ac) {
+  return false unless READ.contains(action)
+  let need = NEEDS.get(action, nil)
+  need == nil || need(ac)
+}
+
+# The tabs `input` has, in their order: the keyboard's and the gamepad's
+# always (the pad's seen unplugged too), the joystick's while one is read
+fn tabs(input) {
+  TABS.filter(|t| t != 'joystick' || input.binds('joystick') != nil)
+}
+
+# The tab `input` opens on: the device touched last, where it has a tab
+fn opens_on(input) {
+  let ts = tabs(input)
+  ts.contains(input.last) ? input.last : ts[0]
+}
+
+# The tab of a device other than the one shown, `tab`, that an input went
+# down on at `held`'s last poll (input/held.cul), unless that device binds
+# the input to one that works the list (Held.works): the first
+# in the tabs' order, nil when none
+fn touched(input, held, tab) {
+  for t in tabs(input) {
+    continue if t == tab
+    let down = held.pressed(t)
+    let b = input.binds(t)
+    let finds = |tb| down[tb].to_array().any(|i| !held.works(t, b, tb, i))
+    return t if bindings.TABLES.any(finds)
+  }
+  nil
+}
+
+# The inputs of `kind` held now, as its keys and marks name them
+# (bindings.input_id: a pad's buttons and axes alike, a joystick's
+# 'button 3'); none when `held` is nil
+fn lit_ids(kind, held) {
+  return Set() if held == nil
+  let on = held.now(kind)
+  mut out = Set()
+  for t in bindings.TABLES {
+    for i in on[t] {
+      # Held names an axis by itself, a row by its `axis`
+      out.add(bindings.input_id(kind, t, t == 'axes' ? {axis: i} : i))
+    }
+  }
+  out
+}
+
+# The keyboard's picture: each key of the figure with the action it does
+# (or nil), its short name, its group and whether it does anything for
+# `ac`, whether it is held now (`held`); and the lines for the actions the
+# keys alone do not show
+fn keyboard(input, text, ac, held = nil) {
+  let lit = lit_ids('keyboard', held)
+  # each flight action's keys, in ACTIONS' order
+  let bound = FLIGHT.map(|a| (a, input.inputs('keyboard', a)))
+  let plain = {}
+  mut others = []
+  let pictured = LAYOUT.map(|k| k[0]).filter(|k| k != nil).to_set()
+  for (a, keys) in bound {
+    for k in keys {
+      let (mods, key) = bindings.chord(k)
+      if mods.empty() && pictured.contains(key) {
+        plain[key] ??= a
+      } else {
+        others.push("{text.chord(k)}{text.pair}{text.get("keys.names.{a}")}")
+      }
+    }
+  }
+  let keys = LAYOUT.map(fn ([key, x, y, w]) {
+    let a = key == nil ? nil : plain.get(key, nil)
+    {
+      key,
+      cap: key == nil ? 'Caps' : text.key(key),
+      x: to_float(x),
+      y: to_float(y),
+      w: to_float(w),
+      h: KEY_H,
+      action: a,
+      label: a == nil ? '' : text.get("keys.names.{a}"),
+      group: a == nil ? nil : group(a),
+      live: a != nil && live(a, ac),
+      lit: key != nil && lit.contains(key),
+    }
+  })
+  {
+    kind: 'keyboard',
+    keys,
+    others,
+    others_title: 'keys.others',
+    fig_w: FIG_W,
+    fig_h: FIG_H,
+  }
+}
+
+# --- the gamepad and the joystick: a figure with its names led out --------
+
+# The gamepad from the front, SDL's layout every pad is read by (the Xbox
+# names, bindings.PAD_BUTTONS and PAD_AXES): the body, the shoulders and
+# triggers above it, the d-pad, in figure units; each input's place, a
+# stick's two axes at its top and its side, its press at its middle
+let PAD = {
+  size: [320, 200],
+  outlines: [
+    [
+       60,  40, 260,  40, 292,  58, 312, 140,
+      304, 182, 276, 196, 240, 168,  80, 168,
+       44, 196,  16, 182,   8, 140,  28,  58,
+    ],
+    [44, 28, 116, 28, 116, 40, 44, 40],
+    [204, 28, 276, 28, 276, 40, 204, 40],
+    [62, 4, 100, 4, 100, 24, 62, 24],
+    [220, 4, 258, 4, 258, 24, 220, 24],
+    [
+      113, 108, 127, 108, 127, 121, 140, 121,
+      140, 135, 127, 135, 127, 148, 113, 148,
+      113, 135, 100, 135, 100, 121, 113, 121,
+    ],
+  ],
+  circles: [
+    [84, 84, 20],
+    [84, 84, 12],
+    [200, 128, 20],
+    [200, 128, 12],
+    [244, 64, 9],
+    [266, 86, 9],
+    [244, 108, 9],
+    [222, 86, 9],
+    [136, 84, 5],
+    [160, 72, 9],
+    [184, 84, 5],
+  ],
+  inputs: {
+    lt: [81, 14],
+    rt: [239, 14],
+    lb: [80, 34],
+    rb: [240, 34],
+    ly: [84, 64],
+    lx: [64, 84],
+    l3: [84, 84],
+    up: [120, 113],
+    down: [120, 143],
+    left: [105, 128],
+    right: [135, 128],
+    select: [136, 84],
+    guide: [160, 72],
+    start: [184, 84],
+    y: [244, 64],
+    b: [266, 86],
+    a: [244, 108],
+    x: [222, 86],
+    ry: [200, 108],
+    rx: [220, 128],
+    r3: [200, 128],
+  },
+}
+
+# A label's line and its text's height, px at scale 1 (render/panel.cul's
+# LINE and the font's cell); the room between a column of names and the
+# figure, and a name's end and its leader
+let ROW = 13.0
+let TEXT_H = 8.0
+let COL_GAP = 16.0
+let LEAD_GAP = 3.0
+
+# Each input `kind`'s Bindings `binds` binds to a flight action (by
+# bindings.input_id) with the first, in ACTIONS' order, bound to it
+fn bound(kind, binds) {
+  let rows = bindings.TABLES.map(|t| (t, binds.rows(t)))
+  let out = {}
+  for a in FLIGHT {
+    for (t, r) in rows {
+      for i in r.get(a, []) {
+        out[bindings.input_id(kind, t, i)] ??= a
+      }
+    }
+  }
+  out
+}
+
+# An input `id` called `tag`, at (x, y) on a figure (or nil off one), with
+# the action `acts` binds it to: its name, group and whether it does
+# anything for `ac`; lit while it is in `lit`
+fn mark(id, tag, x, y, acts, lit, text, ac) {
+  let a = acts.get(id, nil)
+  {
+    input: id,
+    tag,
+    x: x == nil ? nil : to_float(x),
+    y: y == nil ? nil : to_float(y),
+    action: a,
+    label: a == nil ? '' : text.get("keys.names.{a}"),
+    group: a == nil ? nil : group(a),
+    live: a != nil && live(a, ac),
+    lit: lit.contains(id),
+  }
+}
+
+# A figure from its file's or PAD's shapes, `marks` placed on it
+fn figure(fig, marks, others) {
+  laid({
+    kind: 'figure',
+    fig_w: to_float(fig.size[0]),
+    fig_h: to_float(fig.size[1]),
+    outlines: fig.outlines.map(|o| o.map(|v| to_float(v))),
+    circles: fig.circles.map(|c| c.map(|v| to_float(v))),
+    marks,
+    others,
+    others_title: 'keys.others_device',
+  })
+}
+
+# A figure's or table's `pic` with its lay_out(w, h, measure)
+fn laid(pic) {
+  {...pic, lay_out: |w, h, measure| lay_out(pic, w, h, measure)}
+}
+
+# The gamepad's figure: each of its inputs with what it does, lit while
+# `held` holds it
+fn gamepad(input, text, ac, held = nil) {
+  let acts = bound('gamepad', input.binds('gamepad'))
+  let lit = lit_ids('gamepad', held)
+  let marks = PAD.inputs.keys().map(fn (k) {
+    let (x, y) = PAD.inputs[k]
+    mark(k, text.get("keys.pad.{k}"), x, y, acts, lit, text, ac)
+  })
+  figure(PAD, marks, [])
+}
+
+# What the key list calls a joystick's input: its number as the view and
+# the device files count them, from 0
+fn joy_tag(id, text) {
+  let (kind, n) = id.split(' ')
+  match kind {
+    'hat' => text.get('keys.joy.hat', dir: n),
+    _ => text.get("keys.joy.{kind}", n:),
+  }
+}
+
+# The joystick read: its figure, where its file places its inputs (each
+# place a mark, the inputs bound but not placed told under it), else a
+# table of what its inputs bound do, and of any other while `held` holds it
+# (axes, buttons, then the hat, each in its order); an empty table when
+# none is read. A figure's input it places nowhere is not lit.
+fn joystick(input, text, ac, held = nil) {
+  let binds = input.binds('joystick')
+  let acts = binds == nil ? {} : bound('joystick', binds)
+  let lit = binds == nil ? Set() : lit_ids('joystick', held)
+  let fig = binds?.defaults.get('figure', nil)
+  if fig != nil {
+    mut marks = []
+    for (
+      table,
+      kind,
+    ) in [('buttons', 'button'), ('axes', 'axis'), ('hat', 'hat')] {
+      let at = fig.get(table, {})
+      for k in at.keys() {
+        let (x, y) = at[k]
+        let id = "{kind} {k}"
+        marks.push(mark(id, joy_tag(id, text), x, y, acts, lit, text, ac))
+      }
+    }
+    let placed = marks.map(|m| m.input).to_set()
+    let others = acts
+      .keys()
+      .filter(|id| !placed.contains(id))
+      .map(|id| "{joy_tag(id, text)}{text.pair}{text.get("keys.names.{acts[id]}")}")
+    return figure(fig, marks, others)
+  }
+  let order = |id| {
+    let (kind, n) = id.split(' ')
+    match kind {
+      'axis' => (0, to_long(n)),
+      'button' => (1, to_long(n)),
+      _ => (2, bindings.HAT.index_of(n)),
+    }
+  }
+  let rows = acts
+    .keys()
+    .to_set()
+    .union(lit)
+    .to_array()
+    .sorted_by(order)
+    .map(|id| mark(id, joy_tag(id, text), nil, nil, acts, lit, text, ac))
+  laid({kind: 'table', rows, others: [], others_title: 'keys.others_device'})
+}
+
+# What the tab `tab` shows (the kinds above), its inputs `held` holds lit
+fn shown(tab, input, text, ac, held = nil) {
+  match tab {
+    'gamepad' => gamepad(input, text, ac, held),
+    'joystick' => joystick(input, text, ac, held),
+    _ => keyboard(input, text, ac, held),
+  }
+}
+
+# A mark's label's width by `measure(s)` (the pen's text_width)
+fn label_w(m, measure) {
+  to_float(measure(m.label.empty() ? m.tag : "{m.tag} {m.label}"))
+}
+
+# Tops for labels wanting to be at `ys` (in order), at least ROW apart and
+# inside 0 .. `h`, each as near its want as that lets it
+fn spread(ys, h) {
+  mut out = []
+  mut prev = -ROW
+  for y in ys {
+    let t = Math.max(y, prev + ROW)
+    out.push(t)
+    prev = t
+  }
+  mut next = h - TEXT_H + ROW
+  for i in range(out.size() - 1, -1, step: -1) {
+    out[i] = Math.max(0.0, Math.min(out[i], next - ROW))
+    next = out[i]
+  }
+  out
+}
+
+# A tab's picture `pic` (shown's 'figure' or 'table') laid out in a box `w`
+# px wide and at most `h` high, text measured by `measure(s)`:
+# {w, h (the room it takes), s (px a figure unit), fx, fy (the figure's
+# top left), labels: [{mark, x, y, w}], leads: [(x0, y0, x1, y1, mark)]},
+# all px from the box's top left. A figure's marks are parted by their x
+# into halves, the left half's names right-aligned in a column at the
+# figure's left, the other's at its right, each name by its mark's height
+# and pushed apart to a ROW; a table's rows run down columns as high as
+# `h` lets them, as many as they need
+fn lay_out(pic, w, h, measure) {
+  pic.kind == 'figure'
+    ? lay_figure(pic, w, h, measure)
+    : lay_table(pic, w, h, measure)
+}
+
+fn lay_figure(pic, w, h, measure) {
+  let marks = pic.marks.sorted_by(|m| (m.x, m.y))
+  let half = (marks.size() + 1) / 2
+  let sides = [marks.slice(0, half), marks.slice(half, marks.size())]
+  let widest = |ms| ms.reduce(0.0, |a, m| Math.max(a, label_w(m, measure)))
+  let (lw, rw) = (widest(sides[0]), widest(sides[1]))
+  let s = Math.min((w - lw - rw - 2.0 * COL_GAP) / pic.fig_w, h / pic.fig_h)
+  let (fw, fh) = (pic.fig_w * s, pic.fig_h * s)
+  let rows_h = to_float(Math.max(sides[0].size(), sides[1].size())) * ROW
+  let bh = Math.ceil(Math.max(fh, rows_h))
+  let x0 = Math.floor((w - (lw + rw + 2.0 * COL_GAP + fw)) / 2.0)
+  let fx = x0 + lw + COL_GAP
+  let fy = Math.floor((bh - fh) / 2.0)
+  let rx = Math.ceil(fx + fw + COL_GAP)
+  mut labels = []
+  mut leads = []
+  for side, ms in sides.enumerate() {
+    let by_y = ms.sorted_by(|m| (m.y, m.x))
+    let tops = spread(by_y.map(|m| Math.floor(fy + m.y * s - TEXT_H / 2.0)), bh)
+    for i, m in by_y.enumerate() {
+      let top = tops[i]
+      let lwm = label_w(m, measure)
+      let x = side == 0 ? x0 + lw - lwm : rx
+      labels.push({mark: m, x, y: top, w: lwm})
+      let end = side == 0 ? x + lwm + LEAD_GAP : x - LEAD_GAP
+      leads.push((fx + m.x * s, fy + m.y * s, end, top + TEXT_H / 2.0, m))
+    }
+  }
+  {w, h: bh, s, fx, fy, labels, leads}
+}
+
+fn lay_table(pic, w, h, measure) {
+  let rows = pic.rows
+  let per = Math.max(1, to_long(Math.floor((h + ROW - TEXT_H) / ROW)))
+  let cols = (rows.size() + per - 1) / per
+  let col_w = rows.reduce(0.0, |a, m| Math.max(a, label_w(m, measure)))
+  let gap = 2.0 * COL_GAP
+  let all_w = cols * col_w + Math.max(0, cols - 1) * gap
+  let x0 = Math.floor((w - all_w) / 2.0)
+  let labels = rows.enumerate().map(fn ((i, m)) {
+    {
+      mark: m,
+      x: x0 + (i / per) * (col_w + gap),
+      y: (i % per) * ROW,
+      w: label_w(m, measure),
+    }
+  }).collect()
+  let n = Math.min(rows.size(), per)
+  {w, h: n == 0 ? 0.0 : (n - 1) * ROW + TEXT_H, labels, leads: []}
+}
+
+export {tabs, opens_on, touched, shown, keyboard, gamepad, joystick, lay_out, live, READ, NEEDS, FLIGHT, LAYOUT, ROW, TEXT_H}

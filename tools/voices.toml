@@ -1,0 +1,25 @@
+# The instructor's voices (tools/voice.cul): for each language that has its
+# callouts recorded, the open voice that says them, as the
+# rhasspy/piper-voices repository holds it at `url` (each file's sha256),
+# and what Piper needs beside its own install to speak it (a package of
+# PyPI at its version: Japanese's phonemes). A language with none falls
+# back to English's in the game; one is added by adding it here and
+# baking (audio/data/voice/README.md has each voice's source and licence).
+
+[en]
+voice = "en_US-mike-medium"
+url = "https://huggingface.co/rhasspy/piper-voices/resolve/7d1912925c997866f80a3948d2122926c87a6058/en/en_US/mike/medium"
+packages = []
+
+[en.sha256]
+"en_US-mike-medium.onnx" = "6876866e3dfadc7f044bc5e4fbac16c47b5a1e79eaec04e3bb0c2c6e9da8a857"
+"en_US-mike-medium.onnx.json" = "8c6e040667a91624501e4b30c460ef389ad3c995164788c89dd9522151ecbc4c"
+
+[ja]
+voice = "ja_JP-kokoro-medium"
+url = "https://huggingface.co/rhasspy/piper-voices/resolve/890beba2eedb4aa016bdea94cd4f8b0b47dfd359/ja/ja_JP/kokoro/medium"
+packages = ["pyopenjtalk-plus==0.4.1.post11"]
+
+[ja.sha256]
+"ja_JP-kokoro-medium.onnx" = "7212b8a3da662970fe3780f76b9c7a3e385a329914140a5c7102eee6a1c35742"
+"ja_JP-kokoro-medium.onnx.json" = "c4ba02362ef8b2dd13ce5b61faefa8c944a9a7fa9eef0d0f0302b242ee836e11"

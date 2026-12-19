@@ -1,0 +1,42 @@
+# Saving and restoring what carries over from one step to the next.
+#
+# Everything a flight carries between steps (the aircraft's State, the
+# Controls as they stand, the last Obs, the pilot's loops and phase) saves
+# to plain data: Objects, Arrays and scalars, with no class instances and
+# nothing shared with the live objects. Restoring that value into fresh
+# objects and flying on gives the same flight, bit for bit.
+
+# The fields of `obj` as plain data, Arrays copied.
+fn save_fields(obj) {
+  mut v = {}
+  for k in obj.keys() {
+    let x = obj[k]
+    v[k] = type_of(x) == 'Array' ? x.map(|e| e) : x
+  }
+  v
+}
+
+# Write saved fields back into `obj`, which must have the same fields. An
+# Array is copied into the one `obj` holds, so anything holding that Array
+# sees the restored values.
+fn restore_fields(obj, v) {
+  for k in obj.keys() {
+    throw "restore: no saved value for {k}" if !v.has(k)
+  }
+  for k in v.keys() {
+    let x = v[k]
+    if type_of(x) == 'Array' {
+      let dst = obj[k]
+      throw "restore: {k} holds {dst.size()} values, the saved {x.size()}" if dst.size() !=
+        x.size()
+      for i in range(x.size()) {
+        dst[i] = x[i]
+      }
+    } else {
+      obj[k] = x
+    }
+  }
+  obj
+}
+
+export {save_fields, restore_fields}

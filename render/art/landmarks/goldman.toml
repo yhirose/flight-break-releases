@@ -1,0 +1,42 @@
+# The Goldman Sachs Tower (30 Hudson Street) on the Jersey City shore, where
+# the data has no footprints: at its outline's middle in OpenStreetMap
+# (© OpenStreetMap contributors), x along its longest edge. The low block of
+# that outline (97 m by 61 m), the tower a square with its corners notched,
+# white stone and glass, set back at the top to 238 m.
+name = "Goldman Sachs Tower"
+at = [40.713036, -74.033985]
+angle = -8.26
+ground = 2.3
+
+[[part]]
+kind = "prism"
+ring = { rect = [97, 61] }
+z = [0, 15]
+look = "office"
+tint = 2
+
+# the tower, 10 m west of the middle: each square [side, notch]
+[[part]]
+kind = "group"
+at = [-10, 0]
+
+[[part.part]]
+kind = "prism"
+ring = { notched = [48, 5] }
+z = [15, 218]
+look = "office"
+tint = 2
+
+[[part.part]]
+kind = "prism"
+ring = { notched = [40, 4] }
+z = [218, 228]
+look = "office"
+tint = 2
+
+[[part.part]]
+kind = "prism"
+ring = { notched = [32, 3] }
+z = [228, 238]
+look = "office"
+tint = 2

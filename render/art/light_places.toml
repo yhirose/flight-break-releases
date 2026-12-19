@@ -1,0 +1,12 @@
+# Where the scenery's lights stand, as far as a baked asset is made of it
+# (tools/lib/bakes.cul): what render/art/lights.toml's lights look like is
+# read only when they are drawn, so changing it bakes nothing again, while a
+# value here makes the assets made of it stale.
+
+# The red obstruction lights (render/obstruction.cul, lights.toml's
+# [obstruction]): on every building and landmark whose top stands `min_m` or
+# more over its ground, the height from which FAA AC 70/7460-1M asks a
+# structure to be lit (200 ft AGL). world/data/obstructions.bin keeps the
+# buildings that tall (tools/obstructions.cul).
+[obstruction]
+min_m = 61.0

@@ -1,0 +1,88 @@
+# The Pulaski Skyway's crossing of the Passaic River (1932), Newark to the
+# Meadowlands, x east: a cantilever truss of 381 m over the river, a 168 m
+# span between two piers and a 107 m anchor span beyond each, the roadway
+# 17 m wide at 41 m (135 ft clearance) with the trusses through it, their
+# upper chord 27 m over it at the piers and 11 m mid-span. The viaduct runs
+# on from the anchor piers each way, a deck truss 8 to 6 m deep under a
+# slab on steel bents every 46 m, down to the ground or to the other
+# crossing's viaduct, where the two meet at 25 m.
+#
+# On the middle of the eastbound carriageway's line in OpenStreetMap
+# (© OpenStreetMap contributors) between the shores of the water polygons,
+# along it. The approaches' stations measured once along that carriageway
+# (moved 4 m to the middle of the roadway), its height straight between the
+# crossing's 41 m, the middle's 25 m and the ground at each end (heights.bin:
+# 6 m at Newark, 21 m on Jersey City's rise).
+name = "Pulaski Skyway, Passaic River"
+at = [40.734985, -74.117267]
+angle = -3.1
+kind = "cantilever"
+piers = [-190.5, -84, 84, 190.5]
+
+# The deck runs through the trusses. Four 11 ft (3.35 m) lanes, two each
+# way, no shoulders, a median barrier, and a 2 ft (0.61 m) inspection walk
+# along each edge (NJDOT, "Pulaski Skyway Rehabilitation"); the median
+# barrier aluminium since the 2013-18 rebuilding (NJDOT newsletter, winter
+# 2013). The walks a step up behind a low steel railing, the truss just
+# outside it (photographed: Commons "2018-07-08 10 01 56 View south along
+# U.S. Route 1 and U.S. Route 9 (Pulaski Skyway) crossing the Hackensack
+# River").
+[deck]
+width = 17
+z = [37.5, 41]
+look = "steel"
+roadways = [
+  # two 11 ft lanes each side of the barrier (NJDOT)
+  { y = -3.95, width = 6.7, lanes = 2, way = 1 },
+  { y = 3.95, width = 6.7, lanes = 2, way = -1 },
+]
+strips = [
+  # the aluminium median barrier (NJDOT); its size estimated from the
+  # photograph above
+  { y = 0, width = 0.6, z = [0, 0.8], look = "steel" },
+  # the inspection walks (NJDOT), their step estimated
+  { y = -7.6, width = 0.6, z = [0, 0.2], look = "concrete", road = "sidewalk" },
+  { y = 7.6, width = 0.6, z = [0, 0.2], look = "concrete", road = "sidewalk" },
+  # their railings at their outer edges (the photograph above); estimated
+  { y = -7.85, width = 0.1, z = [0.2, 1.1], look = "steel" },
+  { y = 7.85, width = 0.1, z = [0.2, 1.1], look = "steel" },
+]
+
+[pier]
+block = [9, 14]
+look = "stone"
+
+# the upper chord's knots [x, z]: 68 m over the piers, 52 m mid-span, 50 m
+# at the anchor piers
+# the trusses right outside the walks' railings (the photograph above):
+# their planes estimated from the roadway's width
+[truss]
+y = [-8.3, 8.3]
+upper = [[-190.5, 50], [-84, 68], [0, 52], [84, 68], [190.5, 50]]
+panel = 21
+posts = true
+diagonals = "v"
+radius = { chord = 1.0, web = 0.6 }
+look = "steel"
+
+# each station [beyond the deck's end, across, height], west then east; the
+# viaduct's depth at the deck and at the ground
+[approach]
+ends = [
+  [
+    [112, -0.2, 36.1],
+    [184, -3.0, 32.9],
+    [256, -11.7, 29.7],
+    [326, -27.8, 26.5],
+    [396, -50.5, 23.3],
+    [462, -78.9, 20.2],
+    [525, -114.2, 17.0],
+    [584, -154.9, 13.8],
+    [723, -267.3, 6.0],
+  ],
+  [[771, -0.1, 25.0]],
+]
+look = "steel"
+truss = { panel = 20, posts = true, diagonals = "v", radius = { chord = 0.6, web = 0.4 }, look = "steel" }
+depth = [8, 6]
+piers = { every = 46, size = 2.5, look = "steel" }

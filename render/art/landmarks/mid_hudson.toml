@@ -1,0 +1,100 @@
+# The Mid-Hudson Bridge: x from Highland to Poughkeepsie. Towers of two steel
+# legs 96 m over the water on granite piers, 456 m apart, braced in the
+# Gothic way: over the roadway a pointed arch whose arms cross at 76 m and go
+# on to the far legs under the lattice of the head, and a curved X under the
+# deck; the deck's low trusses over the roadway, 41 m clear mid-span, hung
+# over the side spans (229 m) too to the anchorages on the banks. Light grey.
+#
+# Between its towers in its outline in OpenStreetMap (© OpenStreetMap
+# contributors), where its carriageway passes, along it.
+name = "Mid-Hudson Bridge"
+at = [41.702879, -73.946021]
+angle = -8.43
+kind = "suspension"
+main = 455.7
+side = 228.6
+
+# Three lanes, the middle one reversed at the busy hours between double
+# broken yellow lines (Wikipedia, Mid-Hudson Bridge; OpenStreetMap lanes=3,
+# shoulder=no; photographed: Commons "Mid-Hudson Bridge deck from Franny
+# Reese State Park.jpg"), 30.8 ft (9.4 m) between the curbs
+# (bridgestunnels.com), the trusses either side; outside the north truss the
+# walk 1.5 m wide (OpenStreetMap, "Mid-Hudson Bridge Pedestrian Walkway",
+# its middle 7.2 to 7.5 m out), and a walk as wide outside the south one
+# (OpenStreetMap, unnamed, 7.5 m out).
+[deck]
+# to the trusses (below)
+width = 11.9
+# the trusses over the roadway (Wikipedia: built over the deck, not under
+# it), its underside 41 m clear mid-span (as above)
+z = [41, 42]
+look = "steel"
+roadways = [
+  { y = 0, width = 9.4, lanes = 3, way = 0 },
+]
+strips = [
+  # the walks carried out past the trusses, from the truss to the walk's
+  # outer edge 8.0 m out (OpenStreetMap: 1.5 m wide, its middle 7.2 to
+  # 7.5 m out), a step up; their depth and step estimated, their railings
+  # not drawn (a strip starts from the deck's edge)
+  { y = -6.95, width = 2.0, z = [-0.3, 0.15], look = "concrete", road = "sidewalk" },
+  { y = 6.95, width = 2.0, z = [-0.3, 0.15], look = "concrete", road = "sidewalk" },
+]
+
+# The low stiffening trusses either side of the roadway, from its floor up
+# (Wikipedia; the photograph above), 39 ft (11.9 m) apart (bridgemeister,
+# the bridge's width, taken as theirs: estimated); their depth, 3.5 m,
+# estimated.
+[truss]
+y = [-5.95, 5.95]
+z = [41, 44.5]
+panel = 6
+posts = true
+diagonals = "v"
+radius = { chord = 0.35, web = 0.2 }
+look = "steel"
+
+[approach]
+ends = [[[67, 0, 40.5]], [[394, 0, 20.9]]]
+look = "steel"
+
+[tower]
+type = "legged"
+legs = [-8.5, 8.5]
+foot = [6, 3.5]
+head = [4.5, 3.0]
+top = 96
+struts = [[9, 11, 4], [34, 38, 4], [86, 96, 4.5]]
+look = "steel"
+pier = { top = 9, look = "granite" }
+
+# One arm of each cross, from the leg at -y, each point [u, z]: u from -1 at
+# that leg to 1 at the other. The other arm is its mirror.
+[tower.braces]
+arms = [
+  [[-1.0, 56], [-0.85, 64], [-0.5, 71], [0.0, 76], [1.0, 86]],
+  [[-1.0, 34], [-0.8, 30], [-0.4, 25], [0.0, 21.5], [0.4, 18], [0.8, 13], [1.0, 10]],
+]
+radius = 1.3
+look = "steel"
+
+[cables]
+y = [-8.5, 8.5]
+top = 94
+low = 46
+anchor = 40
+segments = 8
+radius = 0.5
+look = "steel"
+
+[anchorage]
+length = 40
+width = 30
+look = "concrete"
+
+# At night (render/art/landmarks/README.md, [lights]): the necklace of cool
+# white lamps along the main cables, and the deck's lamps along its edges,
+# the highways' orange (render/art/lights.toml's street lamps)
+[lights]
+cables = { every = 20, colour = { mix = [27, 12], t = 0.3 } }
+deck = { every = 40, colour = 25 }

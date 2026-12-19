@@ -1,0 +1,6 @@
+# Every text file is checked out with LF on every OS, Git for Windows' too
+# (core.autocrlf): the scripts run under Git Bash, the tools read the sources
+# line by line, and the ny package is the same bytes on every OS.
+* text=auto eol=lf
+# kept as its authors wrote it, with CR LF
+render/art/fonts/OFL.txt -text

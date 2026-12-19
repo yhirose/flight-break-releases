@@ -1,0 +1,24 @@
+# One Vanderbilt: four tapering stages over the lot to the 405 m top, and the
+# spire to 427 m.
+name = "One Vanderbilt"
+at = [40.7530, -73.9785]
+bins = [1090825]
+
+[[part]]
+kind = "tapers"
+rings = [
+  { rect = "footprint" },
+  { rect = [52, 48] },
+  { rect = [40, 36] },
+  { rect = [26, 22] },
+  { rect = [6, 6] },
+]
+z = [0, 200, 330, 385, 405]
+look = "glass"
+tint = 2
+
+[[part]]
+kind = "mast"
+radius = [1.0, 0.25]
+z = [405, 427]
+look = "white"

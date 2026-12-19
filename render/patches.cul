@@ -1,0 +1,664 @@
+# The 2 km tiles of world/area.cul gathered into patches for the screen:
+# a patch of level g is the square of 2^g tiles a side that a
+# node of the ground afar of level g covers (world/area.cul's far_node), so a
+# patch of level g lies in one node of every level from g up. Far off, the
+# tiles of a patch are drawn as one mesh, each tile in it at the detail it
+# calls for, a node for the lot, and what is held for them is that mesh: what
+# is drawn and held follows the distance the eye sees, not the size of the
+# area. Draws nothing: the terrain (render/terrain.cul) and the buildings
+# (render/buildings.cul) make, show and let go of what a patch is drawn with;
+# tests read it.
+#
+# Each frame the caller gives each tile the tier it wants (an index of its
+# list of tiers, with the hold of render/detail.cul) and its distance. The
+# patches drawn are, from the top down, the first whose tiles all reach its
+# level (`reach` of their tiers: how far off a tier is, in patch levels); a
+# tile is always one alone. So what is drawn follows the distance alone, and
+# a change of detail in a patch makes it again, not into pieces.
+#
+# What is drawn changes a piece at a time and never leaves a hole or an
+# overlap: a patch going whole in place of the smaller ones it covers comes
+# on screen when it is made, and they go with it; a patch going to pieces
+# stays until every piece of it is made. What a patch is made as is the
+# `key` of its tiles' tiers: a patch is made again when that changes, and on
+# screen as it was until then.
+#
+# What is made first is where the screen is most wrong: a hole (a patch
+# drawn with ground nothing on screen covers, which has nothing to stay on
+# screen as) is made first as its stand-in (`rough` of its tiles' tiers,
+# cheaper to make), which goes on screen at once and stays until the patch
+# is made as it wants. The holes, and the patches `near` counts that are not
+# on screen as they want (as their stand-in, or as what covered them before),
+# are made by how wrong each is there, an error in metres (`errors`, the
+# caller's, a hole's and a stand-in's) over its distance, the most first;
+# then the rest, nearest first. By default (ERRORS) a hole outweighs
+# everything, so the ground is all covered before it is made finer: the
+# terrain's, where a hole is bare ground. The buildings weigh a hole as twice
+# a stand-in (render/city.cul's ERRORS), so the boxes by the eye give way to
+# their outlines before the holes far off are covered. A caller that
+# knows where the eye looks (`aside` of choose) has what is wrong in view
+# made before what is wrong out of it, as Cesium's 3D Tiles ask for what is
+# in the frustum first: the buildings, so the screen is right sooner,
+# holding no less. What is out of view is made all the same, so
+# turning shows no hole for long. A hole whose error is Math.inf comes
+# before all of that, in view and then out of it: the buildings' where their
+# boxes are made ahead and a hole costs next to nothing to cover
+# (render/city.cul's COVER_FIRST).
+#
+#   let quad = Patches(ks, reach: |t| ..., key: |is, ts| ..., rough: |t| ...)
+#   quad.choose(wanted, dist, aside: |p| ...)   # every frame, by tile in `ks` order
+#   for m in quad.missing() { quad.put(m.p, m.key, make(m.tiers)) }
+#   let swap = quad.settle()         # {hide, show, drop}: [made] each, in that order
+#
+# What is made and no longer drawn nor on screen (a patch left behind, or
+# the set it had before the eye moved) is let go at once, unless the
+# patches share a Held: then it is kept, hidden, while what they all hold
+# keeps within its budget, and a patch drawn again as it was is on screen
+# again without being made. Past the budget, what left the screen first is
+# let go first, as 3DTilesRendererJS's cache drops the tiles unused the
+# longest; what is on screen and what a patch wants (being made, or made
+# ahead) are never let go. A warp (`warp`) lets go of all that is kept, and
+# of what was on screen before it as it leaves, so what a fixed view holds
+# does not depend on the views before it.
+#
+#   let held = Held(budget_bytes)
+#   let quad = Patches(ks, ..., held:, size: |made| ...)   # its bytes
+
+import area from '../world/area.cul'
+import budget from './budget.cul'
+
+# the coarsest level of patch: 8 tiles a side (the ground afar's top level
+# is the whole area in one image, which these wear: render/ground.cul)
+let TOP = 3
+
+# How wrong the screen is, in metres, at a hole and at a stand-in on screen
+# in place of what its patch wants (Patches' `errors`): by default a hole
+# before anything, and a stand-in made finer with the rest.
+let ERRORS = {hole: Math.inf, rough: 0.0}
+
+# the least distance an error is divided by, metres: a patch under the eye
+let NEAREST_M = 1.0
+
+class Patches {
+  # `ks`: the tiles (world/area.cul's) in the order `choose` takes them.
+  # `reach(t)`: the highest level a tile of tier t joins patches at.
+  # `key(is, ts)`: what a patch whose tiles (indices into `ks`) are `is` and
+  # want tiers `ts` is made as, a String.
+  # `rough(t)`: the tier a tile that wants tier t is made at first in a hole
+  # (nil, the default: no stand-in).
+  # `near(ts, d)`: whether a patch whose tiles want tiers `ts`, its nearest
+  # tile `d` metres from the eye, is one behind() counts, and missing()
+  # weighs as a stand-in while it is not on screen as it wants (nil, the
+  # default: every patch).
+  # `errors`: {hole, rough}, how wrong the screen is at a hole and at a
+  # stand-in on screen, metres (ERRORS; `missing`).
+  # `held`: the Held what is made and no longer called for is kept in (nil,
+  # the default: let go at once); `size(made)` its bytes.
+  new(
+    ks,
+    *,
+    @reach,
+    @key,
+    @rough = nil,
+    @near = nil,
+    @errors = ERRORS,
+    @held = nil,
+    @size = nil,
+  ) {
+    throw "patches: a Held needs the size of what is made" if @held != nil &&
+      @size == nil
+    # the patches by level, each {id, g, i, j, k (its south-west tile, which
+    # lies in every node of the ground afar its patch does), x0, y0, cx, cy
+    # (its south-west corner and centre), size, tiles (indices into `ks`),
+    # kids, parent, reach (the least of its tiles'), d (its nearest tile's
+    # distance, when drawn), aside (out of the eye's view, when drawn), key
+    # (what it is drawn as; nil: not drawn), rough
+    # (its stand-in's key, when drawn), shown (the key on screen, nil none),
+    # dirty (a tile under it wants another tier), made ({key: made}), kept
+    # (of made, what was kept in the Held when it was neither drawn nor on
+    # screen, till it is on screen again or let go: {key: when it was kept,
+    # Held's count}), since (of made, the last warp
+    # it was made or on screen after: {key: a count of warps}), sizes (of
+    # made, its bytes as last counted: {key: bytes})}
+    @levels = []
+    for g in range(TOP + 1) {
+      let n = 1 << g
+      let level = {}
+      for idx, k in ks.enumerate() {
+        let (i, j) = (k % area.NX / n, k / area.NX / n)
+        let id = "{g}:{i}:{j}"
+        if !level.has(id) {
+          let corner = j * n * area.NX + i * n
+          let (x0, y0) = area.tile_origin(corner)
+          let size = area.TILE * to_float(n)
+          level[id] = {
+            id,
+            g,
+            i,
+            j,
+            k: corner,
+            x0,
+            y0,
+            cx: x0 + size / 2.0,
+            cy: y0 + size / 2.0,
+            size,
+            tiles: [],
+            kids: [],
+            mut parent: nil,
+            mut reach: 0,
+            mut d: 0.0,
+            mut aside: false,
+            mut key: nil,
+            mut rough: nil,
+            mut shown: nil,
+            mut dirty: false,
+            made: {},
+            kept: {},
+            since: {},
+            sizes: {},
+          }
+        }
+        level[id].tiles.push(idx)
+      }
+      let ps = level.values().collect().sorted_by(|p| (p.j, p.i))
+      if g > 0 {
+        for c in @levels[g - 1] {
+          let p = level["{g}:{c.i / 2}:{c.j / 2}"]
+          c.parent = p
+          p.kids.push(c)
+        }
+      }
+      @levels.push(ps)
+    }
+    # the tiles' own patches, in `ks` order
+    @tiles = @levels[0].sorted_by(|p| p.tiles[0])
+    # the tier each tile wanted the last time
+    @wanted = repeat(ks.size(), -1)
+    # what is drawn: the patches whole from the top down
+    @drawn = []
+    # the patches holding something made, by id
+    @holding = {}
+    # whether settle() has anything to do: something was made, or what is
+    # drawn changed
+    @stale = false
+    # what was kept and is let go (evict), for settle() to hand out as dropped
+    @evicted = []
+    # how many times put() was called: what the tools count as made
+    @puts = 0
+    # how many warps there were: what is made before the last and not on
+    # screen since is let go as it leaves, not kept
+    @warps = 0
+    # the bytes of all that is made and held (`size`'s, as last counted)
+    @total = 0
+    @held?.join(self)
+  }
+
+  # every patch, finest first
+  get all() {
+    @levels.flat_map(|ps| ps)
+  }
+
+  # Choose what is drawn for tiles that want tiers `wanted` and are `dist`
+  # metres from the eye (both by tile, in `ks` order; read now, so the
+  # caller may keep them and change them in place). Only what changed is
+  # chosen again: what is drawn when a tile's reach changes, a patch's key
+  # when it comes to be drawn or a tier of its tiles changes. The patches
+  # drawn whose key was worked out again, which a caller may have more to
+  # work out for. `aside(p)`: whether patch `p` is out of the eye's view,
+  # made after what is in it (nil, the default: every patch in view).
+  choose(wanted, dist, *, aside = nil) {
+    mut moved = @drawn.empty()
+    let marked = []
+    for idx in 0..@tiles.size() {
+      let t = wanted[idx]
+      continue if t == @wanted[idx]
+      @wanted[idx] = t
+      let p = @tiles[idx]
+      let r = @reach(t)
+      moved = true if r != p.reach
+      p.reach = r
+      mut q = p
+      while q != nil && !q.dirty {
+        q.dirty = true
+        marked.push(q)
+        q = q.parent
+      }
+    }
+    if moved {
+      for g in 1..TOP + 1 {
+        for p in @levels[g] {
+          p.reach = p.kids.map(|c| c.reach).min()
+        }
+      }
+      @drawn = []
+      for p in @levels[TOP] {
+        self.part(p)
+      }
+      @stale = true
+    }
+    # every patch drawn is as near as its nearest tile
+    for p in @drawn {
+      mut d = dist[p.tiles[0]]
+      for i in p.tiles {
+        d = Math.min(d, dist[i])
+      }
+      p.d = d
+      p.aside = aside != nil && aside(p)
+    }
+    # a key is not nil exactly when the patch is drawn
+    let keyed = @drawn.filter(|p| p.key == nil || p.dirty)
+    for p in keyed {
+      p.key = @key(p.tiles, self.wants_of(p))
+      p.rough = @rough == nil ? p.key : @key(p.tiles, self.roughs_of(p))
+    }
+    for p in marked {
+      p.dirty = false
+    }
+    @stale = true if !keyed.empty()
+    keyed
+  }
+
+  # patch `p` drawn whole, or its kids in its place
+  part(p) {
+    if p.g == 0 || p.reach >= p.g {
+      @drawn.push(p)
+      for c in p.kids {
+        unwant(c)
+      }
+    } else {
+      p.key = nil
+      for c in p.kids {
+        self.part(c)
+      }
+    }
+  }
+
+  # the patches drawn, each with the `key` it is drawn as
+  get drawn() {
+    @drawn
+  }
+
+  # What to make next, {p, key, tiers (by tile of p), hole (whether p is a
+  # hole)}. First what is wrong without measure (an error of Math.inf), then
+  # where the screen is wrong, each in the eye's view before out of
+  # it (`aside` of choose), each the most for the distance first (`errors`
+  # over the distance, then nearest first): each hole that has
+  # nothing made to go on screen, made as its stand-in and weighed as
+  # `errors.hole`; and each patch `near` counts that is not on screen as it
+  # wants (but as its stand-in, as what covers it from above or below, or as
+  # it was before the eye moved), weighed as `errors.rough`. Then each other
+  # patch drawn whose key is not made, nearest first. Without `stand_ins` (a
+  # caller making everything before it settles, whose stand-ins would never
+  # go on screen), the holes as they are drawn.
+  missing(*, stand_ins = true) {
+    self
+      .ranked()
+      .sorted_by(|(place, _, _)| place)
+      .map(|(
+        _,
+        hole,
+        p,
+      )| hole && stand_ins
+        ? {p, key: p.rough, tiers: self.roughs_of(p), hole}
+        : {p, key: p.key, tiers: self.wants_of(p), hole})
+  }
+
+  # How wrong the screen is where what most wants making is (the first of
+  # missing()), as render/budget.cul ranks a part: HOLE (wrong without
+  # measure), WRONG or ASIDE (a stand-in, or a hole weighed against them, in
+  # the eye's view or out of it), FINER (only finer, or nothing missing).
+  rank() {
+    let ps = self.ranked()
+    ps.empty() ? budget.FINER : ps.map(|(place, _, _)| place[0]).min()
+  }
+
+  # Each patch drawn whose key is not made, as (its place in missing()'s
+  # order, its rank (render/budget.cul's) first, whether it is a hole, the
+  # patch): what is wrong without measure (an error of Math.inf) first, in
+  # the eye's view and then out of it; then the wrong in the eye's view, then the wrong out of it, each by error over
+  # distance; then the rest; each nearest first. Nothing in view outweighs
+  # what is wrong without measure: were it to wait for the wrong in view, an
+  # eye that keeps moving, with something wrong always coming into view,
+  # would never see it made.
+  ranked() {
+    @drawn.filter(|p| !p.made.has(p.key)).map(fn (p) {
+      let hole = !covered(p) && !p.made.has(p.rough)
+      let error = cond {
+        hole => @errors.hole,
+        self.counts(p) => @errors.rough,
+        _ => 0.0,
+      }
+      let wrong = p.aside ? budget.ASIDE : budget.WRONG
+      let place = cond {
+        error == Math.inf => (budget.HOLE, p.aside ? 1.0 : 0.0, p.d),
+        error > 0.0 => (wrong, Math.max(p.d, NEAREST_M) / error, p.d),
+        _ => (budget.FINER, 0.0, p.d),
+      }
+      (place, hole, p)
+    })
+  }
+
+  # whether `near` counts patch `p` (every patch, without it)
+  counts(p) {
+    @near == nil || @near(self.wants_of(p), p.d)
+  }
+
+  # The patches `near` counts, drawn, that are not on screen as they want:
+  # holes, and patches on screen as their stand-in or as what they were
+  # before the eye moved (a superset of what missing() asks for: a patch made
+  # and waiting for the rest of its pieces is here too).
+  behind() {
+    @drawn.filter(|p| p.shown != p.key && self.counts(p))
+  }
+
+  # whether patch `p` still wants to be made as `key`: drawn, as it is drawn,
+  # or as its stand-in while it is a hole
+  wants(p, key) {
+    p.key != nil && (key == p.key || key == p.rough && !covered(p))
+  }
+
+  # the tiers the tiles of patch `p` want
+  wants_of(p) {
+    p.tiles.map(|i| @wanted[i])
+  }
+
+  # the tiers of the stand-in of patch `p`
+  roughs_of(p) {
+    @rough == nil ? self.wants_of(p) : p.tiles.map(|i| @rough(@wanted[i]))
+  }
+
+  # The patches drawn with some of their ground under nothing on screen:
+  # holes, where nothing is drawn until they are made.
+  bare() {
+    @drawn.filter(|p| !covered(p))
+  }
+
+  # Patch `p` is made as `key` (missing()'s): `made`, which goes on screen
+  # by settle(). A key made already throws: what it was made as would be
+  # lost, on screen or not.
+  put(p, key, made) {
+    throw "patch {p.id} is made as {key} already" if p.made.has(key)
+    p.made[key] = made
+    p.since[key] = @warps
+    @holding[p.id] = p
+    @stale = true
+    @puts += 1
+    self.resized(p, key)
+  }
+
+  # What patch `p` is made as `key` holds has changed (a caller adding to
+  # it): its bytes counted again.
+  resized(p, key) {
+    return if @size == nil || !p.made.has(key)
+    let n = @size(p.made[key])
+    @total += n - p.sizes.get(key, 0)
+    p.sizes[key] = n
+  }
+
+  # Let go of what patch `p` is made as `key`: no longer made, kept or
+  # counted. What it was made as.
+  release(p, key) {
+    let made = p.made[key]
+    @total -= p.sizes.get(key, 0)
+    p.made.remove(key)
+    p.kept.remove(key)
+    p.since.remove(key)
+    p.sizes.remove(key)
+    @holding.remove(p.id) if p.made.empty()
+    made
+  }
+
+  # how many times something was made (put)
+  get puts() {
+    @puts
+  }
+
+  # The bytes of all that is made and held, on screen or not (`size`'s; 0
+  # without a Held), as counted when each was put or resized.
+  bytes() {
+    @total
+  }
+
+  # the bytes of what is kept (bytes() less what is drawn or on screen)
+  kept_bytes() {
+    mut n = 0
+    for (p, key, _) in self.kept() {
+      n += p.sizes.get(key, 0)
+    }
+    n
+  }
+
+  # What is kept and may be let go now: [(patch, key, when it was kept)],
+  # not what a patch wants or shows again since it was kept.
+  kept() {
+    @holding
+      .values()
+      .flat_map(|p| p
+        .kept
+        .iter()
+        .filter(|(key, _)| !pinned(p, key))
+        .map(|(key, at)| (p, key, at))
+        .collect())
+      .collect()
+  }
+
+  # Let go of what patch `p` keeps as `key`, now: it is no longer made, and
+  # the next settle() hands it out as dropped. Its bytes.
+  evict(p, key) {
+    let n = p.sizes.get(key, 0)
+    @evicted.push(self.release(p, key))
+    @stale = true
+    n
+  }
+
+  # Let go of all that patch `p` keeps (every patch's, without it): what a
+  # patch keeps that could not go on screen as it was.
+  forget(p = nil) {
+    for q in p == nil ? @holding.values().collect() : [p] {
+      for key in q.kept.keys() {
+        self.evict(q, key) unless pinned(q, key)
+      }
+    }
+  }
+
+  # Whether patch `p` holds what it is made as `key` for the screen: made,
+  # and not kept off it (what is kept waits to be on screen again, what is
+  # let go is gone).
+  in_use(p, key) {
+    p.made.has(key) && !p.kept.has(key)
+  }
+
+  # A warp: what is kept is let go, and what is made now is let go as it
+  # leaves the screen unless it is on screen again after this.
+  warp() {
+    @warps += 1
+    self.forget()
+  }
+
+  # Put on screen what is made and goes on in one piece, take off what it
+  # takes the place of, and let go of what is made and no longer wanted:
+  # {hide, show, drop}, each [made] as put() had it, for the caller to hide,
+  # show and let go of in that order.
+  settle() {
+    let out = {hide: [], show: [], drop: []}
+    return out unless @stale
+    @stale = false
+    out.drop.extend(@evicted)
+    @evicted = []
+    # the patch each change hangs on: a drawn patch itself, or the one on
+    # screen above it that goes to pieces
+    let roots = {}
+    for p in @drawn {
+      continue if p.shown == p.key
+      let above = p.shown == nil ? shown_above(p) : nil
+      let root = above ?? p
+      roots[root.id] = root
+    }
+    for root in roots.values() {
+      let parts = root.key != nil ? [root] : drawn_under(root)
+      # what goes on: the parts as they are drawn, or a hole's stand-in (in
+      # place of the pieces of it on screen, if any)
+      let whole = parts.all(|p| p.made.has(p.key))
+      continue unless whole ||
+        root.key != nil && root.made.has(root.rough) && !covered(root)
+      for p in on_screen(root) {
+        out.hide.push(p.made[p.shown])
+        p.shown = nil
+      }
+      for p in parts {
+        p.shown = whole ? p.key : p.rough
+        out.show.push(p.made[p.shown])
+      }
+    }
+    for p in @holding.values().collect() {
+      for key in p.made.keys() {
+        if pinned(p, key) {
+          # drawn or on screen again: kept no longer
+          p.kept.remove(key)
+          p.since[key] = @warps if key == p.shown
+        } else if @held == nil || p.since[key] < @warps {
+          out.drop.push(self.release(p, key))
+        } else if !p.kept.has(key) {
+          p.kept[key] = @held.keep(self, p, key)
+        }
+      }
+    }
+    if @held != nil {
+      @held.trim()
+      # (what trim let go of here, and of the other patches' at once: theirs
+      # at their next settle)
+      out.drop.extend(@evicted)
+      @evicted = []
+    }
+    out
+  }
+
+  # what is on screen: [(patch, made)]
+  shown() {
+    @holding
+      .values()
+      .filter(|p| p.shown != nil)
+      .map(|p| (p, p.made[p.shown]))
+      .collect()
+  }
+}
+
+# What several Patches hold, within `budget` bytes (the terrain's and the
+# buildings' share one): what they keep is let go by trim(), the first to
+# have left the screen first, while all they hold is past it. What they draw
+# and show is never let go, so they may hold more than the budget while
+# that alone is past it.
+class Held {
+  new(@budget) {
+    @quads = []
+    # the entries @order may grow to before those kept no longer are
+    # taken out of it: twice what was live when they last were
+    @limit = 64
+    # how many things were kept: the order they left the screen in
+    @count = 0
+    # what was kept, in that order: [(quad, patch, key, when)], from @head
+    # on (what is before it let go, or kept no longer); an entry whose patch
+    # keeps its key since another time, or not at all, is kept no longer
+    @order = []
+    @head = 0
+  }
+
+  # Patches `quad` holds within the budget (Patches' `held` joins it)
+  join(quad) {
+    @quads.push(quad)
+  }
+
+  # Patch `p` of `quad` keeps `key` now: when, which `p.kept[key]` holds
+  keep(quad, p, key) {
+    @count += 1
+    @order.push((quad, p, key, @count))
+    @count
+  }
+
+  # the bytes of all the Patches hold, and of what they keep
+  bytes() {
+    @quads.map(|q| q.bytes()).sum()
+  }
+  kept_bytes() {
+    @quads.map(|q| q.kept_bytes()).sum()
+  }
+
+  # Let go of what is kept, the first kept first, while all that is held is
+  # past the budget: not what is drawn or on screen again, which stays in
+  # its place in the order and is let go if it is kept once more without
+  # going on screen. What is kept no longer is passed over, its entry
+  # forgotten once it is at the head; the entries are taken out of the list
+  # once those before the head outnumber those after it, or the list has
+  # doubled since they last were.
+  trim() {
+    mut over = self.bytes() - @budget
+    mut i = @head
+    while over > 0 && i < @order.size() {
+      let e = @order[i]
+      let (q, p, key, _) = e
+      over -= q.evict(p, key) if live(e) && !pinned(p, key)
+      i += 1
+    }
+    while @head < @order.size() && !live(@order[@head]) {
+      @head += 1
+    }
+    if @head > @order.size() - @head || @order.size() > @limit {
+      @order = @order.slice(@head, @order.size()).filter(live)
+      @head = 0
+      @limit = Math.max(64, 2 * @order.size())
+    }
+  }
+}
+
+# whether Held's entry (quad, patch, key, when) is still kept: its patch
+# keeps `key` since then
+fn live((_, p, key, at)) {
+  p.kept.get(key, nil) == at
+}
+
+# whether patch `p`'s `key` is what it draws or has on screen: never let go
+fn pinned(p, key) {
+  key == p.key || key == p.shown
+}
+
+# patch `p` and everything under it not drawn
+fn unwant(p) {
+  p.key = nil
+  for c in p.kids {
+    unwant(c)
+  }
+}
+
+# the patch above `p` on screen, or nil
+fn shown_above(p) {
+  mut q = p.parent
+  while q != nil {
+    return q if q.shown != nil
+    q = q.parent
+  }
+  nil
+}
+
+# whether what is on screen covers all the ground of patch `p`: a patch
+# above it, or it, or patches under it that do
+fn covered(p) {
+  shown_above(p) != nil || covers(p)
+}
+
+# whether `p` or the patches on screen under it cover all its ground
+fn covers(p) {
+  p.shown != nil || !p.kids.empty() && p.kids.all(|c| covers(c))
+}
+
+# the patches drawn under `p` (not `p`)
+fn drawn_under(p) {
+  p.kids.flat_map(|c| c.key != nil ? [c] : drawn_under(c))
+}
+
+# the patches on screen at `p` and under it
+fn on_screen(p) {
+  let here = p.shown != nil ? [p] : []
+  here + p.kids.flat_map(|c| on_screen(c))
+}
+
+export {Patches, Held, TOP, ERRORS}

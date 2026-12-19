@@ -1,0 +1,50 @@
+# The San Remo: the block round its courts, and its two towers on Central
+# Park West (east), each with a temple and a lantern, 122 m.
+name = "The San Remo"
+at = [40.7780, -73.9752]
+bins = [1028714]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 68]
+look = "masonry"
+tint = 1
+
+# the two towers
+[[part]]
+kind = "group"
+at = [[12, -20], [12, 20]]
+
+[[part.part]]
+kind = "prism"
+ring = { square = 18 }
+z = [68, 98]
+look = "masonry"
+tint = 1
+
+[[part.part]]
+kind = "prism"
+ring = { square = 15 }
+z = [98, 106]
+look = "masonry"
+tint = 1
+
+[[part.part]]
+kind = "prism"
+ring = { ngon = 8, radius = 7, start = 22.5 }
+z = [106, 113]
+look = "stone"
+
+[[part.part]]
+kind = "loft"
+ring = { ngon = 8, radius = 6, start = 22.5 }
+upper = { ngon = 8, radius = 1.5, start = 22.5 }
+z = [113, 119]
+look = "stone"
+
+[[part.part]]
+kind = "mast"
+radius = [0.8, 0.2]
+z = [119, 124]
+look = "steel"

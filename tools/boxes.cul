@@ -1,0 +1,116 @@
+# The boxes afar, made ahead (render/boxes.cul): every tile's boxes at each
+# tier of boxes, summed up from its buildings once for every light a flight
+# can have, to world/data/boxes/ (not in git: each checkout takes them from
+# the store of bakes, or bakes them, when they are not of the checkout as it
+# is, tools/lib/bakes.cul).
+#
+#   culebra --vm tools/bake.cul boxes      (just boxes)
+#
+# The tiles are shared out among PARTS isolates, each reading the buildings
+# for itself. Reads the assets through world/data.cul; the same assets and
+# code give the same bytes. The set is given by its index, which goes first
+# and comes back last, once a sample of the tiles is seen to draw as the
+# buildings do: a run cut short, or one whose boxes are wrong, leaves a set
+# no one is given. The tiles' files are written where they are read, so a
+# game of this checkout running meanwhile may read one half written (its
+# buildings' thread ends): start it again.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import boxes from '../render/boxes.cul'
+import city from '../render/city.cul'
+import daytime from '../render/daytime.cul'
+import worker from '../render/city_worker.cul'
+import landmarks from '../render/landmarks.cul'
+import common from './lib/common.cul'
+
+let PARTS = 16
+let OUT = "{common.DATA}/{boxes.DIR}"
+
+let t0 = Time.monotonic()
+let lights = daytime.DRAWN.map(|name| daytime.of(name).light)
+let all = data.load_buildings()
+# the buildings the landmarks stand in place of, left out as the game leaves
+# them out (render/buildings.cul)
+let skip = landmarks.replaced(landmarks.place(all), all)
+let tiles = area.TILES.filter(|k| all.count(k) > 0)
+
+# what a run before left, its index first: a tile that has lost its
+# buildings keeps no file
+let index_file = "{common.DATA}/{boxes.INDEX}"
+FS.mkdir(OUT) unless FS.exists(OUT)
+FS.remove(index_file) if FS.exists(index_file)
+for name in FS.list_dir(OUT) {
+  FS.remove("{OUT}/{name}")
+}
+
+let made = Parallel.map(range(PARTS).collect(), fn (part) {
+  let bytes = data.load_buildings(blocks: true)
+  let counts = boxes.TIERS.map(|_| 0)
+  mut size = 0
+  for k in tiles.filter(|k| k % PARTS == part) {
+    let (ox, oy) = area.tile_origin(k)
+    let half = area.TILE / 2.0
+    let sums = boxes.TIERS.map(|t| city.Sorting(
+      t,
+      ox + half,
+      oy + half,
+      area.TILE,
+      lights,
+    ))
+    # with its blocks, which the tiers that go by the grid do not read
+    let reader = bytes.reader(k, blocks: true)
+    while reader.left > 0 {
+      let blds = reader.read(256).filter(|b| !skip.contains(b.bin))
+      for s in sums {
+        s.add(blds)
+      }
+    }
+    let per_tier = sums.map(|s| s.boxes())
+    for i, bs in per_tier.enumerate() {
+      counts[i] += bs.size()
+    }
+    let file = boxes.pack(per_tier)
+    FS.write("{common.DATA}/{boxes.name_of(k)}", file)
+    size += file.size()
+  }
+  {counts, size}
+})
+let index = boxes.index(lights, skip)
+
+let each = boxes
+  .TIERS
+  .enumerate()
+  .map(|(i, t)| "{made.map(|m| m.counts[i]).sum()} at {city.TIERS[t].name}")
+  .join(', ')
+println("boxes: {tiles.size()} tiles, {each}, {lights.size()} lights, {made.map(|m| m.size).sum()} bytes, {Time.monotonic() - t0:.1f} s")
+
+# The set just made, as the game reads it, against the buildings: a sample of
+# the tiles (SAMPLES spread over them, and the one with the most buildings)
+# at every tier of boxes under every light, made both ways by the buildings'
+# thread's own code, must be the same meshes. Only then is its index written.
+let SAMPLES = 6
+let t1 = Time.monotonic()
+let bytes = data.load_buildings(blocks: true)
+let most = tiles.max_by(|k| all.count(k))
+let sample = iota(SAMPLES)
+  .map(|i| tiles[i * tiles.size() / SAMPLES])
+  .filter(|k| k != most) +
+  [most]
+for light in lights {
+  let ahead = boxes.fits(index, light, 1.0, skip)
+  throw 'the set just made is not given for its own lights and landmarks' if ahead ==
+    nil
+  for k in sample {
+    let (ox, oy) = area.tile_origin(k)
+    let (cx, cy) = (ox + area.TILE / 2.0, oy + area.TILE / 2.0)
+    for tier in boxes.TIERS {
+      let req = {id: 0, parts: [{k, tier, cx, cy}], cx, cy}
+      let drawn = worker.make(bytes, light, 1.0, skip, req, ahead)
+      throw "tile {k}'s boxes at {city.TIERS[tier].name} are not the ones its buildings sum up to" if drawn !=
+        worker.make(bytes, light, 1.0, skip, req)
+    }
+  }
+}
+FS.write(index_file, index)
+println("boxes: {sample.size()} tiles made both ways are the same meshes, {Time.monotonic() - t1:.1f} s")

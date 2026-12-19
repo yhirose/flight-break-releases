@@ -1,0 +1,105 @@
+# Thrustmaster T.A320 Pilot (the T.A320's defaults): what is
+# flown on the buttons the hand reaches on the stick, what may take the hand
+# off it on the base. Rows as joystick.toml's.
+
+name = "Thrustmaster T.A320 Pilot"
+# USB vendor:product: the model, whatever the OS or driver (input/bindings.cul)
+usb = "044f:0405"
+
+[axes]
+# pushed forward is nose down; the twist is the rudder
+pitch = { axis = 1, dead_zone = 0.05, curve = 1.5 }
+roll = { axis = 0, dead_zone = 0.05, curve = 1.5 }
+rudder = { axis = 2, dead_zone = 0.05, curve = 1.5 }
+# read reversed: the lever forward is full; a lever has no dead zone or curve
+throttle = { axis = 3, reverse = true, half = true }
+
+[buttons]
+# the trigger
+brake = 0
+# the camera ahead again, as R
+camera_reset = 2
+# the red button: takeover, as on an Airbus sidestick
+ap_off = 3
+flaps_up = 4
+flaps_down = 9
+set_plus = 5
+set_minus = 6
+gear = 7
+# on / off at each press
+parking = 8
+# on the base, in the keyboard's 1-5 order
+hdg = 10
+alt = 11
+vs = 12
+nav = 13
+apr = 14
+rewind = 15
+
+[hat]
+# as a light aircraft's electric trim switch: up is nose down
+trim_down = "up"
+trim_up = "down"
+camera_left = "left"
+camera_right = "right"
+
+# The key list's figure of the device (ui/keymap.cul), from above, the
+# stick's front at the top: drawn from figure 3 of Thrustmaster's "TCA
+# Sidestick Airbus Edition" user manual (the T.A320 Pilot's stick; ts.
+# thrustmaster.com/download/accessories/manuals/TCA_Sidestick/
+# TCA_Sidestick_AE_User_Manual.pdf, 2022), right-handed. Figure units: the
+# manual's figure at 300 dpi, 2 px a unit, from the base's top left. The
+# manual numbers the buttons from 1, the rows here from 0 (its 1, the
+# trigger, is button 0); its 17 is the lever's virtual button, at the back
+# of its travel. The trigger (0) and the button above it (1) are on the
+# grip's front, one over the other: from above they are placed one behind
+# the other. Not read by the bindings (input/bindings.cul reads only name,
+# usb and the TABLES).
+[figure]
+size = [470, 480]
+# closed outlines, each [x0, y0, x1, y1, ...]: the base, the left and
+# right button modules, the grip, the hat's plate, the lever
+outlines = [
+  [60, 50, 145, 20, 234, 12, 325, 20, 410, 42, 455, 100, 465, 180, 455, 320, 410, 430, 335, 465, 234, 470, 135, 465, 75, 425, 15, 320, 5, 180, 12, 100],
+  [50, 70, 125, 145, 125, 317, 82, 260, 27, 195, 30, 90],
+  [418, 70, 343, 145, 343, 317, 386, 260, 441, 195, 438, 90],
+  [190, 40, 280, 40, 310, 100, 327, 170, 310, 325, 160, 325, 140, 170, 157, 100],
+  [234, 50, 277, 120, 234, 190, 190, 120],
+  [207, 355, 262, 355, 262, 470, 207, 470],
+]
+# [x, y, r]: the hat's knob
+circles = [[234, 120, 14]]
+
+# where each input is: a button by its number, an axis by its number, a
+# hat direction by its name
+[figure.buttons]
+0 = [234, 24]
+1 = [234, 36]
+2 = [155, 135]
+3 = [299, 134]
+4 = [45, 110]
+5 = [71, 132]
+6 = [105, 162]
+7 = [100, 237]
+8 = [68, 202]
+9 = [40, 170]
+10 = [424, 110]
+11 = [396, 132]
+12 = [366, 161]
+13 = [370, 230]
+14 = [402, 192]
+15 = [430, 162]
+16 = [234, 455]
+
+[figure.axes]
+# the stick left and right, forward and back, its twist, the lever
+0 = [190, 255]
+1 = [234, 280]
+2 = [310, 280]
+3 = [234, 400]
+
+[figure.hat]
+up = [234, 106]
+down = [234, 134]
+left = [220, 120]
+right = [248, 120]

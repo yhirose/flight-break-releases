@@ -1,0 +1,110 @@
+# The ground beyond the flyable area (world/far.cul's nodes): its heights from
+# the terrain tiles and its land cover from NLCD, written to
+# world/data/far_heights.bin and far_classes.bin.
+#
+#   culebra --jit tools/far.cul [--refresh]
+#
+# far_heights.bin, little-endian: u32 n, then n x (f32 x0, f32 y0), each
+# node's south-west corner, then n x SIDE x SIDE i16, its heights in
+# decimetres above the sea at world/far.cul's height_place, south row first.
+# A place on the area's tiles (their edges too) has the height the area's
+# own terrain has there (heights.bin), so the two meet; elsewhere the
+# source's, zoom ZOOM, and 0 where it is below the sea (the sea's floor) or
+# where NLCD has no data (out at sea).
+#
+# far_classes.bin (gzip): n x PX x PX u8 NLCD class codes (tools/landcover.cul),
+# row 0 north, each the class at the pixel's centre, read one source cell in
+# EVERY each way.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import far from '../world/far.cul'
+import geo from '../world/geo.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import nlcd from './lib/nlcd.cul'
+import terrarium from './lib/terrarium.cul'
+
+# tiles of some 115 m a pixel here, under CELL
+let ZOOM = 10
+# 90 m, under a pixel of the images
+let EVERY = 3
+
+let t0 = Time.monotonic()
+let nodes = far.nodes()
+println("{nodes.size()} nodes")
+let tiles = terrarium.Tiles(ZOOM)
+let land = nlcd.fetch(
+  area.latlon_box(far.MARGIN + 2.0 * far.NODE),
+  every: EVERY,
+)
+let near = data.terrain(data.load('heights.bin'))[0]
+
+fn class_at(x, y) {
+  let (lat, lon) = geo.to_latlon(x, y)
+  land.at(lat, lon)
+}
+
+# whether (x, y), on the lattice of the nodes' cells, touches a tile
+fn on_area(x, y) {
+  let h = far.CELL / 2.0
+  [-h, h].any(|dx| [-h, h].any(|dy| area.contains(x + dx, y + dy)))
+}
+
+# places shared by two nodes are worked out once
+let heights = {}
+fn height(x, y) {
+  heights.get_or_put("{x},{y}", || if on_area(x, y) {
+    near.at(x, y)
+  } else if class_at(x, y) == nlcd.NO_DATA {
+    0.0
+  } else {
+    let (lat, lon) = geo.to_latlon(x, y)
+    Math.max(0.0, tiles.height(lat, lon))
+  })
+}
+
+let dm = []
+let classes = []
+let pixel = far.NODE / to_float(far.PX)
+for node in nodes {
+  for j in 0..far.SIDE {
+    for i in 0..far.SIDE {
+      let (x, y) = far.height_place(node.x0, node.y0, i, j)
+      dm.push(to_long(Math.round(height(x, y) * 10.0)))
+    }
+  }
+  for row in 0..far.PX {
+    let y = node.y0 + far.NODE - (to_float(row) + 0.5) * pixel
+    for col in 0..far.PX {
+      classes.push(class_at(node.x0 + (to_float(col) + 0.5) * pixel, y))
+    }
+  }
+}
+
+let packed = String.pack('u32', [nodes.size()]) +
+  String.pack('f32', nodes.flat_map(|n| [n.x0, n.y0])) +
+  String.pack('i16', dm)
+FS.write("{common.DATA}/far_heights.bin", packed)
+FS.write(
+  "{common.DATA}/far_classes.bin",
+  Compress.gzip(String.pack('u8', classes)),
+)
+notes.write(
+  'far',
+  {
+    source: 'AWS Terrain Tiles (terrarium encoding; USGS 3DEP) and USGS National Land Cover Database 2021 (MRLC)',
+    url: 'https://registry.opendata.aws/terrain-tiles/ https://www.mrlc.gov/data/nlcd-2021-land-cover-conus',
+    zoom: ZOOM,
+    nlcd_every: EVERY,
+    nodes: nodes.size(),
+    node_m: far.NODE,
+    cell_m: far.CELL,
+    pixels: far.PX,
+    margin_m: far.MARGIN,
+    heights_bytes: packed.size(),
+    classes_bytes: FS.stat("{common.DATA}/far_classes.bin").size,
+    max_m: to_float(dm.max()) / 10.0,
+  },
+)
+println("far_heights.bin {packed.size()} bytes, far_classes.bin {FS.stat("{common.DATA}/far_classes.bin").size}, {Time.monotonic() - t0:.1f} s")

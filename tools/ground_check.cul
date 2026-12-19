@@ -1,0 +1,482 @@
+# Checks of the baked ground images (world/data/ground/, made by
+# tools/ground.cul): one per tile, a few colours each, the shore the water
+# polygons', the woods their own colours. The images are not in git, so these
+# run where they are made, at the end of every bake of tools/ground_far.cul
+# (the ground's last), not in T1.
+#
+#   culebra tools/ground_check.cul      exits 1 when a check fails
+
+import geo from '../world/geo.cul'
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import far from '../world/far.cul'
+import marks from '../render/landmarks.cul'
+import art from '../render/ground_art.cul'
+import png from './lib/png.cul'
+import fields from '../render/road_field.cul'
+
+let SIZE = area.GROUND_PX
+let water = data.load('water.bin')
+let ART = art.ART
+
+let hex = art.hex
+
+# The colours of the water with its ripples (render/ground_art.cul's water):
+# the darker step, the water, the lighter step. No other colour of the art is
+# one of them (tests/render/test_ground_art.cul), so they tell the water.
+let WATER = art.water().map(hex)
+
+# Tile k's image, decoded once for the file: {width, height, indexed,
+# colour(x, y) -> 0xRRGGBB}.
+fn decode(k) {
+  let bytes = data.load("ground/{k:04}.png")
+  let img = Scene.Image.from_png(bytes)
+  {
+    width: to_long(img.width()),
+    height: to_long(img.height()),
+    indexed: png.is_indexed(bytes),
+    colour: |x, y| img.get(x, y) >> 8,
+  }
+}
+
+let IMAGES = {}
+fn image(k) {
+  IMAGES[k] ??= decode(k)
+}
+
+# Tile k's water polygons, read once.
+let POLYGONS = {}
+fn polygons(k) {
+  POLYGONS[k] ??= data.polygons(water, k)
+}
+
+fn in_water(x, y) {
+  polygons(area.tile_of(x, y)).any(|p| data.inside(p.rings, x, y))
+}
+
+# Each check returns what is wrong, [] when nothing is.
+mut failed = 0
+fn check(name, f) {
+  let wrong = try {
+    f()
+  } catch e {
+    ["raised {e}"]
+  }
+  if wrong.empty() {
+    println("  ok  {name}")
+  } else {
+    println("FAIL  {name}: {wrong.join('; ')}")
+    failed += 1
+  }
+}
+
+# the near images (the ground under the roads)
+# as the tiles' own
+for dir in ['ground', fields.NEAR_DIR] {
+  check("the images of {dir}/ are those of the tiles, one each", fn () {
+    let want = area.TILES.map(|k| "{k:04}.png")
+    let have = data.list(dir)
+    let missing = want.filter(|f| !have.contains(f))
+    let extra = have.filter(|f| !want.contains(f))
+    [
+      missing.empty()
+        ? nil
+        : "{missing.size()} tiles have no image, as {missing.iter().take(5).collect()}",
+      extra.empty()
+        ? nil
+        : "{extra.size()} images are of no tile, as {extra.sorted().iter().take(5).collect()}",
+    ].filter(|w| w != nil)
+  })
+}
+
+check("the distance images of {fields.DIR}/ are of the tiles, one of each tag at most each", fn () {
+  let named = area
+    .TILES
+    .flat_map(|k| fields.TAGS.map(|t| fields.image_name(k, t)))
+    .to_set()
+  let stray = data
+    .list(fields.DIR)
+    .filter(|f| !named.contains("{fields.DIR}/{f}"))
+  stray.empty()
+    ? []
+    : ["{stray.size()} are no tile's, as {stray.iter().take(5).collect()}"]
+})
+
+check('an image is the size of its tile', fn () {
+  let img = image(area.tile_of(-20000.0, 8000.0))
+  img.width == SIZE && img.height == SIZE ? [] : ["{img.width} x {img.height}"]
+})
+
+# Beyond the area (world/far.cul): an image for every node of
+# far_heights.bin, which are the nodes world/far.cul asks for now.
+check('beyond the area, every node has its image', fn () {
+  let nodes = data.far_heights(data.load('far_heights.bin')).nodes
+  let want = range(nodes.size()).map(|n| far.image(n)).to_set()
+  let have = data.list('ground_beyond').map(|n| "ground_beyond/{n}").to_set()
+  let off = want.diff(have).size() + have.diff(want).size()
+  [
+    off == 0 ? nil : "{off} images are missing or of no node",
+    nodes.size() == far.nodes().size()
+      ? nil
+      : "far_heights.bin has {nodes.size()} nodes, world/far.cul {far.nodes().size()}: run tools/far.cul",
+  ].filter(|w| w != nil)
+})
+
+# The ground afar (tools/ground_far.cul): the image of every node a tile
+# lies in at every level (area.far_place), the size it says, and no other.
+check('the ground afar has every node of the tiles, one each', fn () {
+  let want = Set()
+  for f in 1..=area.FAR_LEVELS {
+    for k in area.TILES {
+      want.add(area.far_place(k, f).name)
+    }
+  }
+  let have = data.list('ground_far').map(|n| "ground_far/{n}").to_set()
+  have.add(area.far_name(
+    area.FAR_LEVELS,
+    0,
+    0,
+  )) if data.has(area.far_name(area.FAR_LEVELS, 0, 0))
+  let missing = want.diff(have).to_array()
+  let extra = have.diff(want).to_array()
+  let wrong = []
+  for f in 1..=area.FAR_LEVELS {
+    let p = area.far_place(area.TILES[0], f)
+    continue unless data.has(p.name)
+    let img = Scene.Image.from_png(data.load(p.name))
+    let (w, h) = (to_long(img.width()), to_long(img.height()))
+    wrong.push("{p.name} is {w} x {h}, not {p.w} x {p.h}") if w != p.w ||
+      h != p.h
+  }
+  [
+    missing.empty()
+      ? nil
+      : "{missing.size()} nodes have no image, as {missing.sorted().iter().take(5).collect()}",
+    extra.empty()
+      ? nil
+      : "{extra.size()} images are of no node, as {extra.sorted().iter().take(5).collect()}",
+    ...wrong,
+  ].filter(|w| w != nil)
+})
+
+# Midtown, a tile full of everything the ground paints, a town of New Jersey
+# with its rows of roofs, and Jamaica Bay by JFK with its water: the ground is
+# a few colours of the art, so a tile is an indexed image (tools/lib/png.cul)
+# that packs small, and never a blend of what lies side by side. Each colour
+# is one the art lists (render/ground_art.cul's painted, and the water's), so
+# the checks that tell the water and the roads by their colours see every
+# colour the bake paints.
+let ART_COLOURS = (art.painted().map(hex) + WATER).to_set()
+for (
+  lat,
+  lon,
+) in [(40.7540, -73.9840), (40.8500, -74.0900), (40.6200, -73.8600)] {
+  let (x, y) = geo.to_xy(lat, lon)
+  let k = area.tile_of(x, y)
+  check("tile {k} is a few colours of the art", fn () {
+    let img = image(k)
+    let seen = Set()
+    for row in 0..SIZE {
+      for col in 0..SIZE {
+        seen.add(img.colour(col, row))
+      }
+    }
+    let strays = seen.diff(ART_COLOURS).to_array()
+    [
+      img.indexed ? nil : 'not an indexed image',
+      seen.size() <= 96 ? nil : "{seen.size()} colours",
+      strays.empty()
+        ? nil
+        : "{strays.size()} colours the art does not list, as {strays.sorted().iter().take(5).map(|c| "{c:06x}").collect()}",
+    ].filter(|w| w != nil)
+  })
+}
+
+# Tiles with a shore: the Hudson at the George Washington Bridge, Jamaica Bay
+# by JFK, Greenwood Lake. Sampling every `step` pixels: where the polygons say
+# water the image must have the water's colours, and nowhere else may it have
+# them. Bridges are drawn over the water, so the first direction has a
+# small allowance.
+let SHORES = [(40.8517, -73.9527), (40.6200, -73.8600), (41.1600, -74.3400)]
+for (lat, lon) in SHORES {
+  let (sx, sy) = geo.to_xy(lat, lon)
+  let k = area.tile_of(sx, sy)
+  check("the shore of tile {k} follows the water polygons", fn () {
+    let img = image(k)
+    let step = 16
+    # (in the water's colours, inside a water polygon) of each sample
+    let samples = []
+    for row in range(SIZE).step_by(step) {
+      for col in range(SIZE).step_by(step) {
+        let (x, y) = area.ground_pixel_centre(k, col, row)
+        samples.push((WATER.contains(img.colour(col, row)), in_water(x, y)))
+      }
+    }
+    let wet = samples.filter(|s| s[1])
+    let wet_ok = wet.filter(|s| s[0])
+    let dry_wet = samples.filter(|s| !s[1] && s[0])
+    [
+      wet.size() > 100 ? nil : "{wet.size()} samples in water",
+      dry_wet.empty()
+        ? nil
+        : "{dry_wet.size()} dry samples have the water's colours",
+      wet_ok.size() * 100 >= wet.size() * 97
+        ? nil
+        : "{wet_ok.size()} of {wet.size()} water samples have the water's colours",
+    ].filter(|w| w != nil)
+  })
+}
+
+# The images mark their water for the fine ripples laid over it near the eye
+# and for the sky it mirrors (tools/ground.cul's mark_water,
+# render/terrain.cul): over the tiles with a shore, every pixel's alpha, the
+# near image's and the tile's own, is 255 where it has the water's colours
+# and 0 where it has not (a bridge's road over the water is dry), and,
+# sampled as above, the near image's mark is the water polygons' (it has no
+# bridge over the water, so it all but agrees).
+for (lat, lon) in SHORES {
+  let (sx, sy) = geo.to_xy(lat, lon)
+  let k = area.tile_of(sx, sy)
+  check("the near image of tile {k} marks its water, the water polygons'", fn () {
+    let near = Scene.Image.from_png(data.load(fields.near_name(k)))
+    let own = Scene.Image.from_png(data.load("ground/{k:04}.png"))
+    # a pixel whose mark is not its colour's: 255 on the water's, 0 on the rest
+    let unlike = |p| p & 255 != (WATER.contains(p >> 8) ? 255 : 0)
+    mut (off, first, own_off) = (0, nil, 0)
+    for row in 0..SIZE {
+      for col in 0..SIZE {
+        if unlike(near.get(col, row)) {
+          off += 1
+          first ??= (col, row)
+        }
+        own_off += 1 if unlike(own.get(col, row))
+      }
+    }
+    # (marked, inside a water polygon) of every 16th pixel
+    let samples = []
+    for row in range(SIZE).step_by(16) {
+      for col in range(SIZE).step_by(16) {
+        let (x, y) = area.ground_pixel_centre(k, col, row)
+        samples.push((near.get(col, row) & 255 == 255, in_water(x, y)))
+      }
+    }
+    let wet = samples.filter(|s| s[1])
+    let marked = wet.filter(|s| s[0])
+    let dry_marked = samples.filter(|s| s[0] && !s[1])
+    [
+      off == 0
+        ? nil
+        : "{off} pixels' mark is not their colour's, as at {first}",
+      own_off == 0
+        ? nil
+        : "{own_off} pixels' mark in its own image is not their colour's",
+      wet.size() > 100 ? nil : "{wet.size()} samples in water",
+      dry_marked.empty() ? nil : "{dry_marked.size()} dry samples are marked",
+      marked.size() * 100 >= wet.size() * 99
+        ? nil
+        : "{marked.size()} of {wet.size()} water samples are marked",
+    ].filter(|w| w != nil)
+  })
+}
+
+# The open sea south of JFK, on both sides of the county line where TIGER's
+# water ends and the ocean of tools/water.cul begins: water, every sample.
+let OPEN_SEA = [
+  (40.50, -73.80),
+  (40.52, -73.65),
+  (40.52, -73.75),
+  (40.52, -73.85),
+]
+for (lat, lon) in OPEN_SEA {
+  let (sx, sy) = geo.to_xy(lat, lon)
+  let k = area.tile_of(sx, sy)
+  check("tile {k}, the open sea south of JFK, is water", fn () {
+    let img = image(k)
+    let dry = []
+    for row in range(SIZE).step_by(8) {
+      for col in range(SIZE).step_by(8) {
+        dry.push((col, row)) unless WATER.contains(img.colour(col, row))
+      }
+    }
+    dry.empty()
+      ? []
+      : ["{dry.size()} samples are not water, the first {dry[0]}"]
+  })
+}
+
+# The ripples average to the water colour,
+# so the far images and the GPU's mip levels, which average the bytes, show
+# the water colour. Over a tile of open sea, every pixel: both steps are
+# there, and the mean is within a level of the water in each byte.
+check('the ripples of the open sea average to the water colour', fn () {
+  let (sx, sy) = geo.to_xy(OPEN_SEA[0][0], OPEN_SEA[0][1])
+  let img = image(area.tile_of(sx, sy))
+  # the darker, the water, the lighter, and pixels of none of them
+  let counts = [0, 0, 0, 0]
+  let sums = [0, 0, 0]
+  for row in 0..SIZE {
+    for col in 0..SIZE {
+      let c = img.colour(col, row)
+      let i = WATER.index_of(c)
+      counts[i < 0 ? 3 : i] += 1
+      sums[0] += c >> 16
+      sums[1] += c >> 8 & 255
+      sums[2] += c & 255
+    }
+  }
+  let n = to_float(SIZE * SIZE)
+  let sea = art.colour('water')
+  let off = range(3).map(|i| to_float(sums[i]) / n - to_float(sea[i])).collect()
+  let (dark, light) = (to_float(counts[0]) / n, to_float(counts[2]) / n)
+  [
+    counts[3] == 0 ? nil : "{counts[3]} pixels are not water",
+    dark > 0.1 && light > 0.1
+      ? nil
+      : "darker {dark:.3f}, lighter {light:.3f} of the pixels",
+    off.all(|d| Math.abs(d) <= 1.0)
+      ? nil
+      : "the mean is off the water by {off}",
+  ].filter(|w| w != nil)
+})
+
+# The woods are told apart by what grows:
+# Greenwood Lake's hills wear at least three of the four woods (NLCD 41, 42,
+# 43, 90), each where the land cover has it, in the colours of its own
+# material (tests/render/test_ground_art.cul checks the materials apart).
+let WOODS = ['41', '42', '43', '90']
+let landcover = data.landcover(data.load('landcover.bin'))
+
+check('the hills round Greenwood Lake wear the woods of the land cover', fn () {
+  let (sx, sy) = geo.to_xy(41.1600, -74.3400)
+  let k = area.tile_of(sx, sy)
+  let img = image(k)
+  # per wood: (samples over it, samples in its own colours)
+  let counts = WOODS.map(|c| [0, 0])
+  let own = WOODS.map(|c| art.colours(ART.nlcd[c]).map(hex))
+  for row in range(SIZE).step_by(8) {
+    for col in range(SIZE).step_by(8) {
+      let (x, y) = area.ground_pixel_centre(k, col, row)
+      let w = WOODS.index_of("{to_long(landcover.cell(x, y))}")
+      continue if w < 0
+      counts[w][0] += 1
+      counts[w][1] += 1 if own[w].contains(img.colour(col, row))
+    }
+  }
+  let worn = range(4)
+    .filter(|w| counts[w][0] >= 20 && counts[w][1] * 10 >= counts[w][0] * 7)
+    .map(|w| WOODS[w])
+    .collect()
+  worn.size() >= 3
+    ? []
+    : ["{worn} of the four woods; samples over each, in its colours: {counts}"]
+})
+
+# NLCD has no data (class 0) only out at sea, beyond its extent, where the
+# water polygons have the ocean (tools/landcover.cul): a cell with no data
+# on land is a request the service answered with a blank image.
+check('where the land cover has no data, the water polygons have the sea', fn () {
+  let (nx, step) = (landcover.nx, landcover.step)
+  let values = landcover.values
+  let dry = []
+  mut seen = 0
+  for j in 0..landcover.ny {
+    for i in 0..nx {
+      continue if values[j * nx + i] != 0
+      let x = landcover.x0 + (to_float(i) + 0.5) * step
+      let y = landcover.y0 + (to_float(j) + 0.5) * step
+      continue if !area.contains(x, y)
+      seen += 1
+      dry.push(geo.to_latlon(x, y)) if !in_water(x, y)
+    }
+  }
+  dry.empty()
+    ? []
+    : ["{dry.size()} of {seen} cells with no data are on land, the first at {dry[0]}"]
+})
+
+# Under a bridge built as a landmark (render/landmarks.cul), the bridge road
+# is not painted on the water: the deck is the road.
+# Each bridge's deck (across its whole width), sampled along it and across it and a
+# fifth of its width beyond each side (a bridge a little off its road would
+# leave the road showing beside it), where it is over the water and 15 m out
+# from the shore along it (a road that ends at the shore is painted a little
+# over it). A road is any of the colours a road is painted in, whatever road
+# the bridge carries (render/ground_art.cul's road roles, and the sidewalks').
+let SHORE_M = 15.0
+let ROAD_COLOURS = (art.ROAD_ROLES + ['sidewalk'])
+  .map(|r| hex(art.colour(r)))
+  .to_set()
+for m in marks.bridges() {
+  check("no road is painted on the water under the {m.name}", fn () {
+    let deck = m.deck_plan()
+    # corners 0 to 1 along the deck, 0 to 3 across it (lm.rect's order)
+    let (ax, ay) = (deck[0], deck[1])
+    let (ux, uy) = (deck[2] - ax, deck[3] - ay)
+    let (vx, vy) = (deck[6] - ax, deck[7] - ay)
+    let along = Math.sqrt(ux * ux + uy * uy)
+    let (sx, sy) = (ux / along * SHORE_M, uy / along * SHORE_M)
+    let painted = []
+    mut seen = 0
+    for i in 1..200 {
+      for j in -2..=12 {
+        let (u, v) = (i / 200.0, j / 10.0)
+        let (x, y) = (ax + ux * u + vx * v, ay + uy * u + vy * v)
+        continue unless in_water(x, y) &&
+          in_water(x - sx, y - sy) &&
+          in_water(x + sx, y + sy)
+        let (k, col, row) = area.ground_pixel(x, y)
+        seen += 1
+        painted.push((i, j)) if ROAD_COLOURS.contains(image(k).colour(col, row))
+      }
+    }
+    [
+      seen > 100 ? nil : "{seen} samples over the water",
+      painted.empty() ? nil : "road at {painted}",
+    ].filter(|w| w != nil)
+  })
+}
+
+# The ground near the eye, over the same three
+# tiles: a tile's own image is its near image with the layers of its
+# distance images painted over it, each pixel what render/road_field.cul's
+# LAYERS keep of the images at its centre (as the GPU keeps them over a tile
+# near the eye), so that the ground afar and near agree; as the files hold
+# them, decoded, which the game reads.
+for (
+  lat,
+  lon,
+) in [(40.7540, -73.9840), (40.8500, -74.0900), (40.6200, -73.8600)] {
+  let (x, y) = geo.to_xy(lat, lon)
+  let k = area.tile_of(x, y)
+  check("tile {k}'s own image is its near image under the layers of its distance images", fn () {
+    let own = image(k)
+    let near = Scene.Image.from_png(data.load(fields.near_name(k)))
+    let images = fields
+      .TAGS
+      .filter(|t| data.has(fields.image_name(k, t)))
+      .map(|t| (t, Scene.Image.from_png(data.load(fields.image_name(k, t)))))
+      .to_object()
+    mut bad = 0
+    mut first = nil
+    for row in 0..SIZE {
+      for col in 0..SIZE {
+        let alpha = |t| images.has(t) ? images[t].get(col, row) & 255 : nil
+        let colour_of = fn (t) {
+          let p = images[t].get(col, row)
+          (p >> 24 & 255, p >> 16 & 255, p >> 8 & 255)
+        }
+        let layer = fields.colour_at(alpha, colour_of)
+        let want = layer == nil ? near.get(col, row) >> 8 : hex(layer)
+        if own.colour(col, row) != want {
+          bad += 1
+          first ??= (col, row)
+        }
+      }
+    }
+    bad == 0
+      ? []
+      : ["{bad} pixels are not the layers over the near image, as at {first}"]
+  })
+}
+
+Sys.exit(failed > 0 ? 1 : 0)

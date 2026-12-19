@@ -1,0 +1,48 @@
+# The materials of the lane markings (render/road_marks.cul), one a line, the
+# same on the ground's roads (render/terrain.cul) and on the bridges' decks
+# (render/buildings.cul's landmarks), so a road keeps its paint from the
+# ground onto a bridge.
+#
+#   let mats = road_paint.materials(view, anisotropy)   # {line: Material}
+
+import ground from './ground.cul'
+import art from './ground_art.cul'
+import road_marks from './road_marks.cul'
+import runways from './runways.cul'
+import depth from './depth.cul'
+
+# The material of each line of road_marks.LINES: its image, mipmapped so a
+# far line melts into the asphalt as the paint's share, read as the walls'
+# patterns are (each pixel up close a texel's colour, its edge shared by
+# coverage; along the line of sight, `anisotropy` reads), lit as the road
+# under it (its vertices' colours), in front of it by render/depth.cul's
+# MARKS, and faded out with the distance as the near tiles end
+# (ground.toml's [marks] fade, shares of render/ground.cul's NEAR_UNTIL).
+fn materials(view, anisotropy) {
+  let fade = art.ART.marks.fade
+  road_marks.LINES.map(fn (line) {
+    let m = road_marks.image(line)
+    let img = Scene.Image.new(m.w, m.h)
+    let (r, g, b) = m.colour
+    for i, a in m.alpha.enumerate() {
+      img.pixel(i % m.w, i / m.w, r, g, b, a)
+    }
+    let tex = view
+      .texture(img, true, true)
+      .filter('point_coverage')
+      .anisotropy(anisotropy)
+    let mat = runways
+      .biased_by(view, depth.MARKS, (255, 255, 255))
+      .fog(true)
+      .casts_shadow(false)
+      .texture(tex)
+      .opacity(254)
+      .distance_fade(
+        ground.NEAR_UNTIL * fade.gone,
+        ground.NEAR_UNTIL * fade.whole,
+      )
+    (line, mat)
+  }).to_object()
+}
+
+export {materials}

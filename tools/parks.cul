@@ -1,0 +1,89 @@
+# Park outlines of New York City (NYC Parks Properties, NYC Open Data), cut to
+# the tiles, for the ground image. Written to
+# world/data/parks.bin.
+#
+#   culebra --jit tools/parks.cul [--refresh]
+#
+# Layout: world/data/README.md. A record's `kind` is the index + 1 of the
+# property's typecategory in CATEGORIES below (0 when it is not in the list);
+# keep new categories at the end, the numbers are stored. Rings are
+# simplified to 1 m.
+
+import clip from './lib/clip.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import socrata from './lib/socrata.cul'
+import poly from './lib/polygons.cul'
+import tiled from './lib/tiled.cul'
+
+let PARKS = 'enfh-gkve'
+let TOLERANCE = 1.0
+let CATEGORIES = [
+  'Flagship Park',
+  'Community Park',
+  'Neighborhood Park',
+  'Nature Area',
+  'Recreational Field/Courts',
+  'Playground',
+  'Jointly Operated Playground',
+  'Garden',
+  'Triangle/Plaza',
+  'Strip',
+  'Mall',
+  'Parkway',
+  'Waterfront Facility',
+  'Cemetery',
+  'Historic House Park',
+  'Buildings/Institutions',
+  'Managed Sites',
+  'Undeveloped',
+  'Lot',
+  'Operations',
+]
+
+let buckets = tiled.empty()
+let stats = {
+  mut properties: 0,
+  mut polygons: 0,
+  mut records: 0,
+  mut rings: 0,
+  mut vertices: 0,
+  mut unknown_category: 0,
+}
+
+let version = socrata.each_page(PARKS, 'multipolygon,typecategory', 'multipolygon', 100.0, fn (feats) {
+  for f in feats {
+    continue if f.geometry == nil
+    let at = CATEGORIES.index_of(f.properties.typecategory ?? '')
+    stats.unknown_category += 1 if at < 0
+    stats.properties += 1
+    for rings in f.geometry.coordinates {
+      poly.emit(
+        buckets,
+        at + 1,
+        rings.map(clip.open_ring),
+        TOLERANCE,
+        0.0,
+        stats,
+      )
+    }
+  }
+})
+
+FS.write("{common.DATA}/parks.bin", tiled.pack(buckets))
+notes.write(
+  'parks',
+  {
+    source: 'NYC Parks Properties (NYC Department of Parks and Recreation)',
+    url: "https://data.cityofnewyork.us/d/{PARKS}",
+    version,
+    categories: CATEGORIES,
+    properties: stats.properties,
+    polygons: stats.polygons,
+    records: stats.records,
+    rings: stats.rings,
+    vertices: stats.vertices,
+    unknown_category: stats.unknown_category,
+  },
+)
+println("parks: {stats}, {FS.stat("{common.DATA}/parks.bin").size} bytes")

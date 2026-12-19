@@ -1,0 +1,235 @@
+# From OpenStreetMap (ODbL), in the area: the roads outside the five
+# boroughs, the areas of some land uses and the ways of some aeroways (the
+# airports' grass and taxiways). Geofabrik's
+# extract of each state the area touches (tools/lib/tiger.cul STATES), of
+# the day VERSION names, downloaded once (cached, with its URL and the
+# Last-Modified the server gave it beside it: the same wherever it is
+# fetched, as the assets' notes take them) and cut to the area's box by
+# duckdb, which reads the ways and nodes of the
+# extract (ST_ReadOSM). The ways the borough outlines cover are cut off at
+# them: the City's own centerlines stand there (tools/roads.cul).
+
+import area from '../../world/area.cul'
+import common from './common.cul'
+import duckdb from './duckdb.cul'
+import tiger from './tiger.cul'
+
+let URL = 'https://download.geofabrik.de/north-america/us'
+# The extracts' day (YYMMDD), Geofabrik's name of it. The latest is remade
+# daily and the day before is gone, so machines that fetched it on other days
+# bake other assets; a dated one is the same bytes wherever it is fetched.
+# Geofabrik keeps the first of each month for some months (and each day's
+# for about a week, each year's first since 2014): moving it on, to the
+# latest month's first, is taking new data in, the assets baked again.
+let VERSION = '261201'
+# state FIPS -> Geofabrik's name of its extract
+let EXTRACTS = {'09': 'connecticut', '34': 'new-jersey', '36': 'new-york'}
+# the highway values read: the roads a car drives and the tracks of the woods
+# and fields (no service roads or paths); tools/roads.toml says what each is
+# drawn as
+let HIGHWAYS = [
+  'motorway',
+  'trunk',
+  'primary',
+  'secondary',
+  'tertiary',
+  'unclassified',
+  'residential',
+  'living_street',
+  'motorway_link',
+  'trunk_link',
+  'primary_link',
+  'secondary_link',
+  'tertiary_link',
+  'track',
+]
+# the tags of a way kept, in the order of a line's fields after the highway
+let TAGS = [
+  'lanes',
+  'width',
+  'oneway',
+  'bridge',
+  'tunnel',
+  'sidewalk',
+  'sidewalk:both',
+  'sidewalk:left',
+  'sidewalk:right',
+  'surface',
+  'tracktype',
+]
+
+# The extract of state `code`, downloaded (cached; again when its notes or
+# the file are missing, or once a run under --refresh): its path and its
+# version ({url, version}).
+let extracted = {}
+fn extract(code) {
+  return extracted[code] if extracted.has(code)
+  let name = EXTRACTS[code]
+  throw "no extract known for state {code}" if name == nil
+  let url = "{URL}/{name}/{name}-{VERSION}.osm.pbf"
+  let path = "{common.CACHE}/raw/osm/{name}-{VERSION}.osm.pbf"
+  let meta = "{path}.toml"
+  if common.REFRESH || !FS.exists(meta) || !FS.exists(path) {
+    let headers = common.fetch_file(url, path)
+    let size = headers.get('content-length', nil)
+    throw "{url}: {FS.stat(path).size} bytes of {size}" if size != nil &&
+      to_long(size) != FS.stat(path).size
+    # `version` is the Last-Modified the server gave the extract (the name
+    # tools/data.sh looks for in the notes when it lists the moved sources)
+    FS.write(
+      meta,
+      TOML.stringify({url, version: headers.get('last-modified', '')}),
+    )
+  }
+  extracted[code] = (path, TOML.parse(FS.read(meta)))
+  extracted[code]
+}
+
+# The roads of state `code` in the area's box, outside the boroughs, as text
+# (cached beside the extract, named by the query that cut it, so a change of
+# the HIGHWAYS, the TAGS or the box cuts it again): per line the way's id,
+# highway, the TAGS (empty when absent), then the line as WKT. A way the box
+# or a borough cuts is its pieces, each a line.
+fn roads(code) {
+  cut(code, 'roads', cut_query)
+}
+
+# The text `query(pbf)` writes of state `code`'s extract, and its version:
+# made once, and kept beside the extract in a file named by `what` and the
+# query (made again when the extract is newer, or with --refresh).
+fn cut(code, what, query) {
+  let (pbf, version) = extract(code)
+  let sql = query(pbf)
+  let path = "{pbf}.{what}-{Hash.sha256(sql).slice(0, 12)}.tsv"
+  return (
+    path,
+    version,
+  ) if !common.REFRESH &&
+    FS.exists(path) &&
+    FS.stat(path).mtime >= FS.stat(pbf).mtime
+  println("duckdb: {pbf}")
+  duckdb.run(sql.replace('{OUT}', "{path}.part"))
+  FS.rename("{path}.part", path)
+  (path, version)
+}
+
+# The query that cuts extract `pbf`'s roads to the area, writing them to the
+# file {OUT} stands for.
+fn cut_query(pbf) {
+  let b = area.latlon_box(1000.0)
+  let highways = HIGHWAYS.map(|h| "'{h}'").join(',')
+  let tags = TAGS
+    .map(|t| "coalesce(map_extract_value(tags, '{t}'), '')")
+    .join(', ')
+  # the line's column, after the id, the highway and the tags
+  let wkt = TAGS.size() + 3
+  # The ways and their nodes as the file holds them (ST_ReadOSM; GDAL's OSM
+  # driver stops short of a large extract's ways without a word), each way's
+  # line made of its nodes in order.
+  "
+SET geometry_always_xy = true;
+{tiger.boroughs_table()}
+CREATE TABLE box AS SELECT ST_SetCRS(ST_MakeEnvelope({b.west}, {b.south}, {b.east}, {b.north}), 'OGC:CRS84') g;
+CREATE TABLE ways AS SELECT id, tags, refs FROM ST_ReadOSM('{pbf}')
+  WHERE kind = 'way' AND map_extract_value(tags, 'highway') IN ({highways})
+    AND coalesce(map_extract_value(tags, 'area'), '') != 'yes';
+CREATE TABLE refs AS SELECT id, unnest(refs) AS ref, unnest(range(len(refs))) AS i FROM ways;
+CREATE TABLE nodes AS SELECT id, lon, lat FROM ST_ReadOSM('{pbf}')
+  WHERE kind = 'node' AND id IN (SELECT ref FROM refs);
+CREATE TABLE lines AS SELECT r.id,
+    ST_SetCRS(ST_MakeLine(list(ST_Point(n.lon, n.lat) ORDER BY r.i)), 'OGC:CRS84') g
+  FROM refs r JOIN nodes n ON n.id = r.ref GROUP BY r.id HAVING count(*) >= 2;
+CREATE TABLE cut AS SELECT l.id,
+    ST_Difference(ST_Intersection(l.g, (SELECT g FROM box)), (SELECT g FROM boroughs)) AS g
+  FROM lines l WHERE ST_Intersects(l.g, (SELECT g FROM box));
+COPY (
+  SELECT w.id, map_extract_value(w.tags, 'highway'), {tags}, ST_AsText(p.geom)
+  FROM (SELECT id, UNNEST(ST_Dump(g)) AS p FROM cut) c JOIN ways w ON w.id = c.id
+  WHERE ST_GeometryType(p.geom) = 'LINESTRING' AND NOT ST_IsEmpty(p.geom)
+  ORDER BY 1, {wkt}
+) TO '\{OUT}' (FORMAT csv, DELIMITER '\t', HEADER false, QUOTE '', ESCAPE '', NULLSTR '');
+"
+}
+
+# The areas of state `code` in the area's box whose landuse is one of
+# `landuses`, as text (cached beside the extract, named by the query, as
+# roads' are): per line `w` or `r` (a closed way or a multipolygon
+# relation), its id, then its outline as a WKT line (lon lat), closed. A
+# relation is the polygons its outer ways close (ST_Polygonize, given them
+# in the order of their ids: the order a parallel join gives them is not
+# fixed, and with it which of its points a ring begins at), each a line of
+# its own; its inner ways are not read (an area tagged grass with a hole
+# is mown over the hole: rare on the airports' grounds, where it is used).
+fn landuse_areas(code, landuses) {
+  cut(code, 'areas', |pbf| areas_query(pbf, landuses))
+}
+
+# The statements that make the table `lines` (id, g) of the lines of the
+# table `ways` (id, refs), from extract `pbf`'s nodes.
+fn way_lines(pbf) {
+  "CREATE TABLE refs AS SELECT id, unnest(refs) AS ref, unnest(range(len(refs))) AS i FROM ways;
+CREATE TABLE nodes AS SELECT id, lon, lat FROM ST_ReadOSM('{pbf}')
+  WHERE kind = 'node' AND id IN (SELECT ref FROM refs);
+CREATE TABLE lines AS SELECT r.id, ST_MakeLine(list(ST_Point(n.lon, n.lat) ORDER BY r.i)) g
+  FROM refs r JOIN nodes n ON n.id = r.ref GROUP BY r.id HAVING count(*) >= 2;"
+}
+
+# The query that writes extract `pbf`'s areas of `landuses` in the area's
+# box to the file {OUT} stands for.
+fn areas_query(pbf, landuses) {
+  let b = area.latlon_box(1000.0)
+  let uses = landuses.map(|u| "'{u}'").join(',')
+  "
+SET geometry_always_xy = true;
+CREATE TABLE box AS SELECT ST_MakeEnvelope({b.west}, {b.south}, {b.east}, {b.north}) g;
+CREATE TABLE rels AS SELECT id, refs, ref_roles, ref_types FROM ST_ReadOSM('{pbf}')
+  WHERE kind = 'relation' AND map_extract_value(tags, 'landuse') IN ({uses})
+    AND map_extract_value(tags, 'type') = 'multipolygon';
+CREATE TABLE members AS SELECT id AS rid, unnest(refs) AS wid, unnest(ref_roles) AS role,
+    unnest(ref_types) AS t FROM rels;
+CREATE TABLE ways AS SELECT id, refs, map_extract_value(tags, 'landuse') IN ({uses}) AS own
+  FROM ST_ReadOSM('{pbf}')
+  WHERE kind = 'way' AND (map_extract_value(tags, 'landuse') IN ({uses})
+    OR id IN (SELECT wid FROM members WHERE t = 'way' AND role != 'inner'));
+{way_lines(pbf)}
+CREATE TABLE polys AS
+  SELECT 'w' AS kind, l.id, ST_MakePolygon(l.g) AS g FROM lines l JOIN ways w ON w.id = l.id
+    WHERE w.own AND ST_IsClosed(l.g) AND ST_NPoints(l.g) >= 4
+  UNION ALL
+  SELECT 'r', rid, UNNEST(ST_Dump(ST_Polygonize(list(l.g ORDER BY l.id)))).geom FROM members m
+    JOIN lines l ON l.id = m.wid WHERE m.t = 'way' AND m.role != 'inner' GROUP BY rid;
+COPY (
+  SELECT kind, id, ST_AsText(ST_ExteriorRing(g)) AS ring FROM polys
+  WHERE ST_Intersects(g, (SELECT g FROM box))
+  ORDER BY 1, 2, 3
+) TO '\{OUT}' (FORMAT csv, DELIMITER '\t', HEADER false, QUOTE '', ESCAPE '', NULLSTR '');
+"
+}
+
+# The ways of state `code` in the area's box whose aeroway is one of
+# `kinds` (a taxiway's centre line), as text (cached as roads' are): per
+# line the way's id, its aeroway, then its line as WKT (lon lat).
+fn aeroways(code, kinds) {
+  cut(code, 'aeroways', |pbf| aeroways_query(pbf, kinds))
+}
+
+# The query that writes extract `pbf`'s ways of aeroway `kinds` in the
+# area's box to the file {OUT} stands for.
+fn aeroways_query(pbf, kinds) {
+  let b = area.latlon_box(1000.0)
+  let ks = kinds.map(|k| "'{k}'").join(',')
+  "
+SET geometry_always_xy = true;
+CREATE TABLE ways AS SELECT id, refs, map_extract_value(tags, 'aeroway') AS kind
+  FROM ST_ReadOSM('{pbf}')
+  WHERE kind = 'way' AND map_extract_value(tags, 'aeroway') IN ({ks});
+{way_lines(pbf)}
+COPY (
+  SELECT w.id, w.kind, ST_AsText(l.g) FROM lines l JOIN ways w ON w.id = l.id
+  WHERE ST_Intersects(l.g, ST_MakeEnvelope({b.west}, {b.south}, {b.east}, {b.north}))
+  ORDER BY 1
+) TO '\{OUT}' (FORMAT csv, DELIMITER '\t', HEADER false, QUOTE '', ESCAPE '', NULLSTR '');
+"
+}
+
+export {EXTRACTS, TAGS, roads, landuse_areas, aeroways}

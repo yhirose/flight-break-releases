@@ -1,0 +1,12 @@
+source = "NYC Building Footprints (OTI) joined to MapPLUTO (DCP)"
+url = "https://data.cityofnewyork.us/d/5zhs-2jue"
+footprints_version = "rows updated 2026-11-08"
+mappluto_url = "https://www.arcgis.com/home/item.html?id=1564ace0b4f44318ac39920737f9bd07"
+mappluto_version = "26v3"
+footprints = 1071878
+vertices = 6346619
+without_roof_height = 705
+without_lot = 23608
+outside_area = 11055
+degenerate_outlines = 0
+area = "f42bee69a16d"

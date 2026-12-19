@@ -1,0 +1,48 @@
+# The ground under each street lamp and each car of render/street_lamps.cul,
+# so the lamps' thread need not read the terrain: a lamp's height is its
+# place's alone, and the terrain the thread would hold for it alone is most
+# of what it keeps and most of its work. Written to
+# world/data/lamp_heights.bin (layout: world/data/README.md).
+#
+#   culebra --jit tools/lamp_heights.cul
+#
+# Each tile's lamps and cars are those every share keeps of its pieces of
+# roads.bin, in the order render/street_lamps.cul's `placed` gives them
+# (its lamps, then its cars, one a car); the ground under each is
+# world/terrain.cul's height there, as the game's. The same assets give the
+# same bytes.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import terrain from '../world/terrain.cul'
+import street_lamps from '../render/street_lamps.cul'
+import common from './lib/common.cul'
+import notes from './lib/notes.cul'
+import tiled from './lib/tiled.cul'
+
+let t0 = Time.monotonic()
+let roads = data.load('roads.bin')
+let ground = terrain.load()
+let buckets = tiled.empty()
+mut (lit, cars) = (0, 0)
+for k in area.TILES {
+  let (pts, ls) = street_lamps.placed(data.roads(roads, k))
+  let zs = []
+  for i in 0..pts.size() / 3 {
+    zs.push(ground.height(pts[3 * i], pts[3 * i + 1]))
+  }
+  # a car's two lights stand at its one point
+  for i in 0..ls.size() / 10 {
+    zs.push(ground.height(ls[10 * i], ls[10 * i + 1]))
+  }
+  buckets[k] = zs.map(|z| String.pack('f32', [z]))
+  lit += pts.size() / 3
+  cars += ls.size() / 10
+}
+let bytes = tiled.pack(buckets)
+FS.write("{common.DATA}/lamp_heights.bin", bytes)
+notes.write(
+  'lamp_heights',
+  {source: 'made of roads.bin and the terrain', lamps: lit, cars},
+)
+println("lamp_heights: {lit} lamps and {cars} cars, {bytes.size()} bytes, {Time.monotonic() - t0:.1f} s")

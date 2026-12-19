@@ -1,0 +1,333 @@
+# The lights the scenery gives off at the times that have them
+# (render/art/daytime.toml's `lamps`). render/lamps.cul reads it when the
+# lights are first drawn (its look), so no asset kept in git is made of it
+# (the far boxes, which are not, take their night colours from it): what one
+# is made of is in render/art/light_places.toml. A light is drawn in its own
+# colour, not in the time's light (the haze is laid over it as over the rest),
+# so these colours are what shows. Colours are palette indices (palette.toml)
+# or mixes, as the sky's are (render/palette.cul's colour).
+
+# The street lamps: dots along the roads (world/data/roads.bin), a dot a
+# pixel of the standard's frame (render/street_lamps.cul draws them as Scene's lines
+# of no length, each `width_px` pixels of it across).
+[street]
+width_px = 1.0
+# metres over the ground a lamp hangs
+height_m = 8.0
+# by the road's class (world/data.cul roads: 1 highway, 2 major road, 3
+# street, 4 ramp, 5 track), metres between two lamps along it, none for 0; a
+# road on a bridge or in a tunnel has none (a bridge's deck stands far over
+# the ground the lamp would be put on, and a tunnel is under it), nor a track
+spacing = [0.0, 45.0, 35.0, 40.0, 40.0, 0.0]
+# and each class's colour: the highways' sodium orange, the avenues'
+# amber, the streets' warm white (an LED's of some 3000 K). Saturated: a
+# lamp narrower than a pixel is drawn as much fainter over the night's navy
+# (Scene's lines), which a pale colour turns grey and blue
+colour = [
+  24,
+  {mix = [24, 23], t = 0.5},
+  24,
+  {mix = [26, 24], t = 0.5},
+  {mix = [24, 23], t = 0.5},
+  {mix = [26, 24], t = 0.5},
+]
+
+# How many of the lamps are drawn by distance, so that what is held and drawn
+# follows the distance the eye sees:
+# a square of `cell` tiles a side within `until` metres keeps `keep` of its
+# lamps, each lamp kept at every share it is kept at a larger one (a far
+# cell's lamps are some of a near one's), `width` of width_px across; past
+# the last, none (the haze has taken them). A dot narrower than a pixel is
+# drawn a pixel across and as much fainter: far off, where a lamp low over
+# the ground comes and goes behind what is in front of it as the eye moves,
+# it does so faintly. A square of 2 tiles keeps its share near enough to its
+# distance that with the eye over Times Square the lamps are some 64,000 in
+# 136 nodes, 37,000 of them within 3 km (14 MB of vertices: Scene's line is
+# six vertices of 36 bytes; the levels before the far ones were thinned by
+# the quarter kept 150,000, 32 MB); of 4 tiles, the near squares reach far
+# past 3 km whole; of 1, some 360 nodes.
+#
+# The near lamps (the first level) are all kept and drawn wider than a pixel:
+# the near scenery is the brightest, its lights large and steady. Past it, as
+# the distance doubles a level keeps a quarter of the one before, so the lamps a
+# pixel of the frame covers (their share kept times the ground a pixel spans,
+# which grows as the distance squared) do not grow with the distance: what dims
+# the far lights is the haze over them, as a real city's horizon is dark.
+# keep times until squared never rises from a level to the next
+# (tests/render/test_lamps.cul).
+cell = 2
+levels = [
+  {until = 3000.0, keep = 1.0, width = 1.5},
+  {until = 6000.0, keep = 0.25, width = 1.0},
+  {until = 12000.0, keep = 0.0625, width = 0.8},
+  {until = 24000.0, keep = 0.015625, width = 0.6},
+]
+
+# The windows that are lit: in a facade style's tile (facades.toml), the
+# pixels of role `role` are its windows, and `share` of the windows are lit,
+# which ones a building's own (render/facade.cul's night_tile). The lit
+# windows of a style are laid out over `bays` bays across and as many floors
+# up, which a building's walls start at a place of their own in. Each lit
+# window is one of [[windows.lights]], drawn by their weights for the style's
+# `kind` (render/lamps.cul's light_of).
+[windows]
+bays = 32
+# the share of its panes' light a mullion between two lit panes of a window
+# catches (render/facade.cul's mullions_of): about a pixel wide from some
+# 200 m off, a dark one swung between filling a pixel and straddling two as
+# the eye moved, a strong blink against their light
+mullion = 0.35
+# how many levels coarser than the size on screen picks a lit wall's
+# texture is read at (Scene's mip_bias): a window, or a wall between
+# windows, about a pixel of the frame across (a glass tower's mullion some
+# 200 m off, a near wall's windows seen slantwise) swings between filling a
+# pixel and straddling two as the eye moves, and against the night's dark
+# wall that swing is a blink. Read half a level
+# coarser, it is partly averaged with its surround first; more blurs the
+# windows of the middle distance into bands.
+mip_bias = 0.5
+# how many reads a lit wall's texture spreads along a slanted pixel's
+# footprint (Scene's anisotropy; facades.toml's for the day's walls): read
+# along it, a near wall seen slantwise keeps its windows a pixel or less
+# wide, each swinging between filling a pixel and straddling two as the eye
+# moves, which against the night's dark wall is a strong blink. Read once
+# at the level its length picks, its windows melt into the wall's lit mean, as
+# a wall afar does.
+anisotropy = 1
+
+# Which windows are lit: those where a noise is highest (render/lamps.cul's
+# lit_bays), Perlin's, a cell `bays` bays across and `floors` floors up (both
+# dividing [windows] bays), so lit windows run along a floor; plus `fine`
+# of the same at half the cell, and `jitter` of a noise of its own a window,
+# so the patches have ragged edges and a lone window here and there.
+[windows.noise]
+bays = 8
+floors = 2
+fine = 0.5
+jitter = 0.35
+
+[windows.style]
+# glass is window from floor to floor: fewer of its bays lit make as much
+# light as the punched windows of the others. An office tower's floors are
+# mostly lit at night (a cleaning crew's, a late floor's, the lights left
+# on), some half of its windows, a home's fewer. `kind`: whose lights the
+# windows are (the weights of [[windows.lights]])
+glass = {role = 'g', share = 0.4, kind = 'office'}
+office = {role = 'g', share = 0.5, kind = 'office'}
+brick = {role = 'g', share = 0.3, kind = 'home'}
+rosebrick = {role = 'g', share = 0.3, kind = 'home'}
+orangebrick = {role = 'g', share = 0.3, kind = 'home'}
+ribbon = {role = 'g', share = 0.5, kind = 'office'}
+house = {role = 'g', share = 0.35, kind = 'home'}
+masonry = {role = 'g', share = 0.25, kind = 'home'}
+whitewall = {role = 'g', share = 0.25, kind = 'home'}
+# a terminal is lit late, its glass from floor to floor; a hangar has no
+# windows to light
+terminal = {role = 'g', share = 0.25, kind = 'office'}
+
+# The lights a lit window shows, each window one of them by `home` and
+# `office`, the weights of the styles of that kind: both mostly warm lamps,
+# homes nearly all, offices with some of the white of fluorescent tubes and
+# the cool of screens among them, so the windows of one wall are not all one
+# light and a night city, its towers too, reads a warm yellow.
+[[windows.lights]]
+# a warm lamp
+colour = {mix = [26, 24], t = 0.35}
+home = 0.5
+office = 0.63
+[[windows.lights]]
+# an amber one, low
+colour = {mix = [25, 26], t = 0.4}
+home = 0.3
+office = 0.15
+[[windows.lights]]
+# a lamp behind a curtain
+colour = {mix = [24, 22], t = 0.45}
+home = 0.15
+office = 0.05
+[[windows.lights]]
+# a fluorescent tube's white
+colour = {mix = [27, 14], t = 0.3}
+home = 0.05
+office = 0.15
+[[windows.lights]]
+# a screen's or a corridor's cool, dim
+colour = {mix = [14, 15], t = 0.45}
+home = 0.0
+office = 0.02
+
+# The lit windows seen from afar (render/window_lights.cul), where the walls
+# are drawn in their colours alone (past the facades' tiles), their lit
+# windows' light in them: dots of those lights on the walls, as the street
+# lamps are dots, adding `light` of the windows' light again, so that a lit
+# city sparkles rather than glows evenly. A dot is a square `width` metres a
+# side wherever it is (Scene's lines' world widths), so it covers as much of
+# the frame as a patch of lit window that size does and adds as much light
+# at every distance and every frame, and a wall has as many dots as its lit
+# windows' light (render/facade.cul's lit_m2) over a dot's, times `light`:
+# a tower and a house, a near wall and a far one, the same light again over
+# its windows' (a dot narrower than a pixel is drawn a pixel wide and as
+# much fainter). A square of `cell` tiles a side is a node (as the street
+# lamps' are: a node a 2 km tile would be some 600 more in view), its dots
+# of the level its distance picks, each level's dots twice as wide as the
+# last's and a quarter as many, so that a dot is about two pixels of the
+# standard's frame across where its level starts and one where it ends,
+# whatever the distance, and never wider than `widest_px` of the standard's
+# frame (nearer than the first level, where the facades' tiles end short
+# of it, a dot stays that size); past the last level, none. Each dot is kept at
+# every level it is kept at a finer one (a far square's dots are some of a
+# near one's). A tile the city shows in its facades' tiles has no dots:
+# there its tiles light more of their windows (`close_more` of their share
+# again, to `close_most` of them), and where a bay is a pixel or less, their
+# lit windows' light and the dots' gather into some of the bays lit afar,
+# lit whole (render/facade.cul's night_bays). A wall lit close up as much
+# again as the dots add looks the brighter, its light even where theirs
+# sparkles, and an office's half lit all but whole is a plain wall of
+# light: so less, to the eye as bright near as far. A wall lower than `min_m` has none: a low one's
+# dots come and go behind its neighbours as the eye moves, a blink all over
+# a borough of houses, so its colour carries their light instead (as much,
+# evenly: render/facade.cul's Light). Each dot is `offset_m` out from its
+# face and faces out of it, so that from behind the face it is gone rather
+# than seen past the face's edge.
+[windows.far]
+light = 1.0
+close_more = 0.5
+close_most = 0.7
+min_m = 20.0
+widest_px = 2.0
+offset_m = 0.5
+cell = 2
+levels = [
+  {until = 3000.0, width = 6.0},
+  {until = 6000.0, width = 12.0},
+  {until = 12000.0, width = 24.0},
+  {until = 24000.0, width = 48.0},
+  {until = 48000.0, width = 96.0},
+]
+
+# The twinkle of the lights of the middle distance: the
+# street lamps and the lit windows afar from level `from_level` of their
+# levels on (the near ones, within some 3 km, are steady) vary in brightness
+# over time, as the air between and what passes in front of them make a real
+# night's lights do. A square of their dots (render/dot_squares.cul) is one
+# of `groups` phase groups, by a hash of where it is (render/twinkle.cul), so
+# no light is worked on a frame: a group's material is. A group's brightness
+# is a smooth noise in time, a new value `rate_hz` times a second, between all
+# of it and `depth` less: a small, quick, irregular variation that never puts
+# a light out. A picture kept (a fixed view) never twinkles them: every one at
+# all of it.
+[twinkle]
+from_level = 1
+groups = 4
+depth = 0.3
+rate_hz = 6.0
+
+# The red obstruction lights: on every building
+# and landmark tall enough to be lit (render/art/light_places.toml's
+# [obstruction] min_m, after FAA AC 70/7460-1M). L-864 red beacons flash 30
+# times a minute, all those of one structure together: `period_s` from the
+# start of one flash to the next.
+# The AC fixes the rate; how long a flash stays on (`on_s` of the period) is
+# a judgement, about two thirds, so the light reads as a light that blinks
+# off rather than one that blinks on. The structures are spread over
+# `groups` phases by a hash of each (render/obstruction.cul), so the city
+# does not blink as one.
+[obstruction]
+colour = 30
+# a dot of the standard's frame's pixels across, however far
+width_px = 1.0
+# a structure with a higher one within this many metres on the plan is
+# shielded and unlit (AC 70/7460-1's shielding), its neighbours alone: a
+# tower beside a taller one on its block, not one across the street from
+# it, so most of the tall buildings of a cluster carry a red light and
+# the night city shows red all over (of obstructions.bin's 2,728 tall
+# buildings and the landmarks, some 2,100 lights; within 300 m, 350)
+shield_m = 50.0
+# 30 flashes a minute (L-864); how long a flash is lit is a judgement, the
+# AC fixing the rate: half the period
+period_s = 2.0
+on_s = 1.0
+groups = 4
+# metres over the roof (or a landmark's top) the light stands
+above_m = 1.0
+# the tops of a landmark's parts within `top_m` of its top carry its lights,
+# one at the highest of each place they stand in, tops closer than
+# `merge_m` on the plan one to the next being one place: a tower of a
+# bridge (its legs, the strut between them, the saddles on them), the flat
+# top of a truss panel by panel, a mast's tip
+top_m = 3.0
+merge_m = 40.0
+
+# The cars' lights (render/car_lights.cul): a car standing
+# still in a lane of a highway, a ramp or a major road, its headlights `head`
+# seen from in front of it, its tail lights `tail` from behind, `height_m` over
+# the ground. Drawn with the street lamps ([street]: in their squares, kept by
+# their levels, as wide), so they add no node: about Midtown (the eye 500 m over
+# Times Square) some 9,700 cars, 5,000 of them within 3 km, two lights each, to
+# the lamps' 64,000.
+[cars]
+height_m = 1.0
+# by the road's class (as [street] spacing: 1 highway, 2 major road, 3
+# street, 4 ramp, 5 track), metres of a lane to a car, none for 0: an
+# evening's traffic, a highway's lane some 17 cars a kilometre, an
+# avenue's 10
+spacing = [0.0, 60.0, 100.0, 0.0, 120.0, 0.0]
+head = 27
+tail = 30
+
+# The lights a landmark's file draws (render/art/landmarks/README.md: the
+# `lights` part, a bridge's [lights]): this many pixels of the standard's frame across
+# unless the file says otherwise.
+[landmark]
+width_px = 1.0
+
+# The light lamps shed on what stands near them at a time with lamps
+# (render/landmark.cul's spill): a bridge's members, cables and walls lit
+# by its deck's lamps and its necklace, and those near a floodlit tower by
+# the light the tower gives back, so a lit tower does not stand alone in a
+# dark bridge. A lamp's light is a share of white light the sun's on a face
+# a metre off, falling off with the square of the distance; a row of lamps
+# is one light smeared along it.
+[spill]
+# a street lamp's (a bridge's deck lamps, on posts as the streets' are):
+# a high-pressure sodium lamp of some 150 W
+street = 3.0
+# a necklace lamp's, a small bulb on a bridge's cable
+necklace = 0.3
+# how many times as far from grey the colour of a lamp's light on a face is
+# as the lamp's own as it is drawn: a lamp is seen paler than its light,
+# its core too bright to show its colour (a sodium lamp's dot a pale orange,
+# its light on steel amber)
+saturation = 2.0
+# nearer a row than this, metres, a face takes as much as here: a lamp is no
+# point that close, nor a cable's bulb under its own cable
+near_m = 1.0
+# the share of its floodlights' light a floodlit stone tower gives back onto
+# what is near it, in its stone's colour: granite and limestone give back
+# much of the light on them (lit stone a pale warm grey), and a member
+# beside a face sees about half the sky as the face
+bounce = 0.6
+
+# The airports' lights (render/airport_lights.cul; where each stands is
+# world/airport_lights.cul's): a dot `width_px` of the standard's frame's pixels across,
+# the flashers (the approach lights' sequenced flashers, the REIL)
+# `flash_width_px`, the PAPI's boxes `papi_width_px`, seen by day too, a
+# rotating beacon's flash `beacon_width_px`, seen however far. The
+# runways' lights are strong ones: never thinned, each a whole pixel, seen as
+# far as a PAPI at night; a row of them along the runway whose lights close to
+# `join_px` of the standard's frame's pixels apart or less is drawn as one line.
+# The taxiways' and aprons' lights thin out with the
+# distance as the street lamps do, at their levels.
+[airport]
+width_px = 1.0
+join_px = 1.0
+flash_width_px = 1.5
+papi_width_px = 2.0
+beacon_width_px = 2.0
+# each colour's name (world/airport_lights.cul) as a palette index: the
+# aviation white, yellow, red, green and blue, the aprons' floodlights
+colour = {white = 27, yellow = 24, red = 30, green = 28, blue = 11, apron = 26}
+# the sequenced flashers fire outermost first `rate` times a second, each
+# a `steps`th of the run (a sequence of fewer is dark the rest of it); the
+# REIL's strobes `reil_rate` times a second, each lit `reil_on_s`
+flash = {rate = 2.0, steps = 15, reil_rate = 2.0, reil_on_s = 0.1}

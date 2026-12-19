@@ -1,0 +1,705 @@
+# The aircraft as the eye outside sees it: a low-poly model of
+# each aircraft, made from its file in render/art/aircraft/ (the form in its
+# README.md), coloured as the landmarks' one-colour faces are and shadowed on
+# the ground. Makes values only: the bytes Scene's mesh.load takes
+# (render/own_ship.cul puts them on screen).
+#
+#   let m = aircraft.builtin('trainer')
+#   m.groups                     # [Group]: the rigid body first, then each
+#                                # part that moves (a flap, a leg of the gear)
+#   g.positions(s)               # its vertices at state `s`'s flap and gear
+#   g.colours(s, light)          # its faces lit by facade.Light `light`
+#   g.indices                    # its triangles
+#   m.disc                       # the propeller's {positions, indices, rgb,
+#                                # opacity}, or nil
+#   m.shadow(s, light, ground)   # the shadow on the ground, or nil
+#   m.top                        # its top view: the triangles the shadow's
+#                                # texture is drawn of (render/own_ship.cul)
+#   m.shadow_uvs                 # where each corner of that mesh reads it
+#   m.lights                     # its own lights: [{kind, at, rgb, faces,
+#                                # width, key}] (render/own_ship.cul draws them)
+#   m.lit(t)                     # the keys of its lights lit at t seconds
+#                                # (nil: a picture kept, all of them)
+#   g.colours(s, light, night)   # at a time with lamps: lit too by the city
+#                                # from below and its own lights (Night)
+#
+# A model is in the body's axes about the centre of gravity, as the flight
+# model's (x forward, y right, z down, metres): its node stands as the body
+# does by render/space.cul's turn(s), so a group's vertices are worked out
+# again only when it turns about its hinge (and go to the GPU only then,
+# render/part_mesh.cul). A face is flat and of one colour, lit
+# by how its normal meets the sun (facade.Light.plain, the landmarks' rule):
+# the sun is brought into the body's axes once a frame, as the aircraft
+# turns under it.
+
+import pal from './palette.cul'
+import shadowm from './shadow.cul'
+import space from './space.cul'
+import attitude from '../sim/attitude.cul'
+import units from '../sim/units.cul'
+
+let ART = Dir.embedded('art/aircraft')
+
+# the clear margin round the top view in the shadow's texture (m)
+let TOP_MARGIN_M = 0.05
+# the shadow's pieces at most this across (m): each corner on the ground
+# under it, so the pieces follow the ground's shape
+let SHADOW_STEP_M = 1.0
+# higher than this over the ground its shadow's middle lies on (m), the
+# shadow's corners are cast onto the ground's plane there, not each onto
+# the ground under it: the shadow is at least this far from the eye on the
+# aircraft or near it (farther the lower the sun, which stretches it), small
+# in the picture, over ground drawn coarser than its heights
+let SHADOW_PLANE_M = 100.0
+
+# --- vectors and turns -----------------------------------------------------
+
+fn sub((ax, ay, az), (bx, by, bz)) {
+  (ax - bx, ay - by, az - bz)
+}
+
+fn add((ax, ay, az), (bx, by, bz)) {
+  (ax + bx, ay + by, az + bz)
+}
+
+fn scale((x, y, z), k) {
+  (x * k, y * k, z * k)
+}
+
+fn dot((ax, ay, az), (bx, by, bz)) {
+  ax * bx + ay * by + az * bz
+}
+
+fn cross((ax, ay, az), (bx, by, bz)) {
+  (ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx)
+}
+
+fn unit(v) {
+  let l = Math.sqrt(dot(v, v))
+  l > 1.0e-9 ? scale(v, 1.0 / l) : (0.0, 0.0, -1.0)
+}
+
+fn mid(pts) {
+  let n = to_float(pts.size())
+  (
+    pts.map(|p| p[0]).sum() / n,
+    pts.map(|p| p[1]).sum() / n,
+    pts.map(|p| p[2]).sum() / n,
+  )
+}
+
+# A polygon's normal by Newell's method: the sum of its edges' cross
+# products, the mean way it faces however far from flat its points lie (a
+# band between two rings that twist), unit length
+fn newell(pts) {
+  mut n = (0.0, 0.0, 0.0)
+  for k in 0..pts.size() {
+    n = add(n, cross(pts[k], pts[(k + 1) % pts.size()]))
+  }
+  unit(n)
+}
+
+fn vec3(a) {
+  (to_float(a[0]), to_float(a[1]), to_float(a[2]))
+}
+
+# The matrix (its rows) of a turn of `deg` about unit `axis`, right-handed
+# (Rodrigues)
+fn turning((kx, ky, kz), deg) {
+  let a = deg * units.D2R
+  let (c, s) = (Math.cos(a), Math.sin(a))
+  let t = 1.0 - c
+  (
+    (c + kx * kx * t, kx * ky * t - kz * s, kx * kz * t + ky * s),
+    (ky * kx * t + kz * s, c + ky * ky * t, ky * kz * t - kx * s),
+    (kz * kx * t - ky * s, kz * ky * t + kx * s, c + kz * kz * t),
+  )
+}
+
+# `v` turned by matrix `m`
+fn times((r0, r1, r2), v) {
+  (dot(r0, v), dot(r1, v), dot(r2, v))
+}
+
+# `v` turned back by matrix `m` (its transpose)
+fn times_back(((a, b, c), (d, e, f), (g, h, i)), (x, y, z)) {
+  (a * x + d * y + g * z, b * x + e * y + h * z, c * x + f * y + i * z)
+}
+
+# --- the parts -------------------------------------------------------------
+
+# How a part moves: `kind` 'rigid', 'flap' (turned down by the flaps'
+# angle) or 'gear' (turned `up` degrees as the gear comes up), about the
+# line through `pivot` along `axis`. A mirrored part's copy turns the mirror
+# way: about the mirrored axis with its sign changed, as a reflection does
+# to a turn.
+class Motion {
+  new(@kind, @pivot = (0.0, 0.0, 0.0), @axis = (0.0, 1.0, 0.0), @up = 0.0) {}
+
+  # the degrees it is turned at state `s`
+  angle(s) {
+    match @kind {
+      'flap' => s.flap,
+      'gear' => (1.0 - s.gear) * @up,
+      _ => 0.0,
+    }
+  }
+
+  # the mirror image across the body's x-z plane
+  mirrored() {
+    return self if @kind == 'rigid'
+    let (px, py, pz) = @pivot
+    let (ax, ay, az) = @axis
+    Motion(@kind, (px, -py, pz), (-ax, ay, -az), @up)
+  }
+
+  # what the faces that move together share
+  get key() {
+    "{@kind} {@pivot} {@axis} {@up}"
+  }
+}
+
+let RIGID = Motion('rigid')
+
+fn motion_of(part) {
+  return RIGID unless part.has('moves')
+  Motion(
+    part.moves,
+    vec3(part.pivot),
+    unit(vec3(part.get('axis', [0.0, 1.0, 0.0]))),
+    to_float(part.get('up', 0.0)),
+  )
+}
+
+# whether band k, edge e is what paint rule `p` names: `bands` the bands
+# (from ring k to k + 1) and `edges` the edges, all of either when left out
+fn painted(p, k, e) {
+  (!p.has('bands') || p.bands.contains(k)) &&
+    (!p.has('edges') || p.edges.contains(e))
+}
+
+# the colour role of band k, edge e of a part: its `colour`, then each rule
+# of its `paint` in turn
+fn role_of(part, k, e) {
+  mut role = part.colour
+  for p in part.get('paint', []) {
+    role = p.colour if painted(p, k, e)
+  }
+  role
+}
+
+# The faces of a model as they are made: each convex, its points
+# counter-clockwise seen from outside, its normal out; `solid` the closed
+# loft it bounds.
+class Faces {
+  new(@colours) {
+    # [{pts, n, rgb, motion, solid}]
+    @all = []
+    @solid = -1
+  }
+
+  # the (r, g, b) of colour role `role` (the file's [colours])
+  rgb(role) {
+    throw "aircraft: no colour {role}" unless @colours.has(role)
+    pal.colour(@colours[role])
+  }
+
+  # A face of points `pts` and colour role `role`, wound so that its normal
+  # points away from `inside` (a point within the solid it bounds)
+  face(pts, role, inside, motion) {
+    let n = newell(pts)
+    mut (ps, out) = (pts, n)
+    if dot(n, sub(mid(pts), inside)) < 0.0 {
+      # reverse() turns an array in place: turn a copy
+      ps = pts.map(|p| p)
+      ps.reverse()
+      out = scale(n, -1.0)
+    }
+    @all.push({pts: ps, n: out, rgb: self.rgb(role), motion, solid: @solid})
+  }
+
+  # A solid through `rings` (each of the same count), closed at both ends,
+  # coloured as `part` says (its colour, its paint)
+  loft(rings, part, motion) {
+    @solid += 1
+    let (n, m) = (rings.size(), rings[0].size())
+    # each band's own middle: a long loft that tapers is not convex whole
+    let insides = iota(n - 1).map(|k| mid([mid(rings[k]), mid(rings[k + 1])]))
+    for k in 0..n - 1 {
+      let (a, b) = (rings[k], rings[k + 1])
+      for e in 0..m {
+        let f = (e + 1) % m
+        self.face(
+          [a[e], a[f], b[f], b[e]],
+          role_of(part, k, e),
+          insides[k],
+          motion,
+        )
+      }
+    }
+    self.face(rings[0], part.colour, insides[0], motion)
+    self.face(rings[n - 1], part.colour, insides[n - 2], motion)
+  }
+}
+
+# The section of a body at station x: half width w, top zt, bottom zb, about
+# (y, z) = (cy, 0); ten points round from the top left, clockwise seen from
+# behind. Its edges: 0 the top, 1 and 9 the upper chamfers, 2 and 8 the
+# side's upper band, 3 and 7 its lower, 4 and 6 the lower chamfers, 5 the
+# bottom. `keel` narrows the bottom (a hull's V: 0 square, 1 a point).
+fn section(x, cy, w, zt, zb, keel) {
+  let h = zb - zt
+  let bw = Math.max(0.7 * w * (1.0 - keel), 0.01)
+  [
+    (x, cy - 0.6 * w, zt),
+    (x, cy + 0.6 * w, zt),
+    (x, cy + w, zt + 0.25 * h),
+    (x, cy + w, zt + 0.5 * h),
+    (x, cy + w, zt + 0.75 * h),
+    (x, cy + bw, zb),
+    (x, cy - bw, zb),
+    (x, cy - w, zt + 0.75 * h),
+    (x, cy - w, zt + 0.5 * h),
+    (x, cy - w, zt + 0.25 * h),
+  ]
+}
+
+# The rings of each kind of part, on the side its file writes it.
+#
+# A body: sections at the stations [x, half width, top, bottom] about its
+# centre line at `y`.
+fn body_rings(part) {
+  let keel = to_float(part.get('keel', 0.0))
+  let cy = to_float(part.get('y', 0.0))
+  part.stations.map(|st| {
+    let (x, w, zt, zb) = st.map(to_float)
+    section(x, cy, w, zt, zb, keel)
+  })
+}
+
+# A wing, a tail plane or a fin: sections at the stations [leading edge x,
+# trailing edge x, y, z, thickness] along its span, each a diamond whose
+# thickness lies across the span and the chord.
+fn surface_rings(part) {
+  let sts = part.stations.map(|st| st.map(to_float))
+  let (first, last) = (sts[0], sts[sts.size() - 1])
+  let across = unit(cross(
+    (0.0, last[2] - first[2], last[3] - first[3]),
+    (1.0, 0.0, 0.0),
+  ))
+  sts.map(|st| {
+    let (le, te, y, z, t) = st
+    let at = le + 0.3 * (te - le)
+    let hi = scale(across, t / 2.0)
+    [(le, y, z), add((at, y, z), hi), (te, y, z), sub((at, y, z), hi)]
+  })
+}
+
+# A strut or a leg: a beam of square section `width` from `from` to `to`.
+fn beam_rings(part) {
+  let (a, b) = (vec3(part.from), vec3(part.to))
+  let d = unit(sub(b, a))
+  let other = Math.abs(d[2]) < 0.9 ? (0.0, 0.0, 1.0) : (1.0, 0.0, 0.0)
+  let u = unit(cross(d, other))
+  let v = unit(cross(d, u))
+  let h = to_float(part.width) / 2.0
+  let ring = |c| [
+    add(c, scale(add(u, v), h)),
+    add(c, scale(sub(u, v), h)),
+    sub(c, scale(add(u, v), h)),
+    sub(c, scale(sub(u, v), h)),
+  ]
+  [ring(a), ring(b)]
+}
+
+# A wheel: an octagon `radius` round, `width` wide, its axle along y at `at`.
+fn wheel_rings(part) {
+  let (r, w) = (to_float(part.radius), to_float(part.width))
+  let (x, y, z) = vec3(part.at)
+  let ring = |yy| iota(8).map(|k| {
+    let a = (to_float(k) + 0.5) * Math.pi / 4.0
+    (x + r * Math.cos(a), y + yy, z + r * Math.sin(a))
+  })
+  [ring(-w / 2.0), ring(w / 2.0)]
+}
+
+let SHAPES = {
+  body: body_rings,
+  surface: surface_rings,
+  beam: beam_rings,
+  wheel: wheel_rings,
+}
+
+# rings mirrored across the centre line
+fn mirror(rings) {
+  rings.map(|r| r.map(|(x, y, z)| (x, -y, z)))
+}
+
+# The propeller's disc of the file's [disc]: a polygon facing along x,
+# seen from both sides (its material double-sided)
+fn disc_of(d, fs) {
+  let (cx, cy, cz) = vec3(d.at)
+  let r = to_float(d.radius)
+  let n = 24
+  let pos = [cx, cy, cz]
+  let idx = []
+  for k in 0..n {
+    let a = to_float(k) * 2.0 * Math.pi / to_float(n)
+    pos.push(cx)
+    pos.push(cy + r * Math.cos(a))
+    pos.push(cz + r * Math.sin(a))
+    idx.push(0)
+    idx.push(1 + k)
+    idx.push(1 + (k + 1) % n)
+  }
+  {
+    positions: String.pack('f32', pos),
+    indices: String.pack('u16', idx),
+    rgb: fs.rgb(d.colour),
+    opacity: to_long(d.opacity),
+  }
+}
+
+# --- its own lights --------------------------------------------------------
+
+# render/art/ship_lights.toml: each kind of light, how near a light's glow
+# stops growing, and the city's light from below (render/city_glow.cul)
+let LIGHTS = TOML.parse(Dir.embedded('art').read('ship_lights.toml'))
+let NEAR2 = LIGHTS.near_m * LIGHTS.near_m
+# the key of the lights that are always lit
+let STEADY = 'steady'
+
+# Whether a light that flashes as `flash` ({period_s, flashes: [[start,
+# length]]}) is lit at `t` seconds; nil `t` (a picture kept): lit
+fn flashing(flash, t) {
+  return true if t == nil
+  let p = flash.period_s
+  let at = t - Math.floor(t / p) * p
+  flash.flashes.any(|(a, l)| at >= a && at < a + l)
+}
+
+# The way a light that faces `deg` degrees right of the nose faces in the
+# body's axes, on the left the mirror way
+fn facing(deg, left) {
+  let a = deg * units.D2R
+  (Math.cos(a), (left ? -1.0 : 1.0) * Math.sin(a), 0.0)
+}
+
+# The lights of a model's file ([[light]]: `kind` of ship_lights.toml's
+# [kind], `at`, `mirror` a copy across the centre line), each
+# {kind, at, rgb, faces (the way it faces in the body's axes, nil all
+# round), width (pixels of the standard's frame), glow, key (its kind if it flashes,
+# else STEADY)}: on the left (y < 0) a kind's `left` colour if it has one,
+# and its facing turned the mirror way.
+fn lights_of(art) {
+  let out = []
+  for l in art.get('light', []) {
+    throw "aircraft: no kind of light {l.kind}" unless LIGHTS.kind.has(l.kind)
+    let at = vec3(l.at)
+    for p in l.get('mirror', false) ? [at, (at[0], -at[1], at[2])] : [at] {
+      let k = LIGHTS.kind[l.kind]
+      let left = p[1] < 0.0
+      let faces = k.has('faces_deg') ? facing(k.faces_deg, left) : nil
+      out.push({
+        kind: l.kind,
+        at: p,
+        rgb: pal.colour(left && k.has('left') ? k.left : k.colour),
+        faces,
+        width: k.get('width_px', LIGHTS.width_px),
+        glow: k.glow,
+        key: k.has('flash') ? l.kind : STEADY,
+      })
+    }
+  }
+  out
+}
+
+# The light `lights` ({at, rgb, glow}) give face `f` ({pts, n}), (r, g, b)
+# shares of its colour: each `glow` of its colour on a face square on to it
+# a metre off, as the square of the distance to the face's middle (never
+# nearer than ship_lights.toml's near_m), none on a face turned from it
+fn glow_on(f, lights) {
+  let c = mid(f.pts)
+  mut (r, g, b) = (0.0, 0.0, 0.0)
+  for l in lights {
+    let v = sub(l.at, c)
+    let d2 = dot(v, v)
+    let cos = dot(f.n, v) / Math.max(Math.sqrt(d2), 1.0e-9)
+    continue if cos <= 0.0 || l.glow <= 0.0
+    let k = l.glow * cos / Math.max(d2, NEAR2) / 255.0
+    let (lr, lg, lb) = l.rgb
+    r += lr * k
+    g += lg * k
+    b += lb * k
+  }
+  (r, g, b)
+}
+
+# What lights the aircraft's faces at a time with lamps besides the time's
+# own light: `below` (r, g, b), the light a face turned straight down takes
+# from the lit ground under it (render/city_glow.cul's), and `lit` the keys
+# of its own lights lit (Model.lit)
+class Night {
+  new(@below, @lit) {}
+}
+
+# --- the groups ------------------------------------------------------------
+
+# The faces that move together: their triangles, and their vertices and
+# colours as the bytes of Scene's mesh.load
+class Group {
+  # `lights` the model's own (lights_of): the light each key of them gives
+  # each face, its faces as they are at rest (a flap up, the gear down)
+  new(@motion, @faces, lights = []) {
+    @glow = {}
+    for key in lights.map(|l| l.key).to_set() {
+      let of = lights.filter(|l| l.key == key)
+      @glow[key] = @faces.map(|f| glow_on(f, of))
+    }
+    let idx = []
+    mut n = 0
+    for f in @faces {
+      let m = f.pts.size()
+      for k in 1..m - 1 {
+        idx.push(n)
+        idx.push(n + k)
+        idx.push(n + k + 1)
+      }
+      n += m
+    }
+    @indices = String.pack('u16', idx)
+    @shown = 0.0
+    @points = self.place(0.0)
+  }
+
+  # the positions with it turned `deg` about its hinge (f32 x, y, z a
+  # vertex)
+  place(deg) {
+    let xs = []
+    let m = deg == 0.0 ? nil : turning(@motion.axis, deg)
+    let pivot = @motion.pivot
+    for f in @faces {
+      for p in f.pts {
+        let (x, y, z) = m == nil ? p : add(pivot, times(m, sub(p, pivot)))
+        xs.push(x)
+        xs.push(y)
+        xs.push(z)
+      }
+    }
+    String.pack('f32', xs)
+  }
+
+  # Its vertices at state `s`: made again only when its angle changed
+  positions(s) {
+    let deg = @motion.angle(s)
+    if deg != @shown {
+      @shown = deg
+      @points = self.place(deg)
+    }
+    @points
+  }
+
+  # Its faces' colours at state `s` lit by `light` (facade.Light), u8 r, g,
+  # b, a a vertex: each face its colour as a landmark's one-colour face of
+  # that normal in the world would be. The sun is turned into the group's
+  # own axes once (the world's into the body's, then back about its hinge),
+  # where each face's normal meets it. At a time with lamps `night` (Night)
+  # adds the city's light from below, as a wide plane of light lights a
+  # face (the share of the sky under it it sees: all of it facing down, half
+  # upright, none facing up), and the glow of its own lights lit.
+  colours(s, light, night = nil) {
+    let body_sun = attitude.unrotate(s, light.x, light.y, light.z)
+    let deg = @motion.angle(s)
+    let back = deg == 0.0 ? nil : turning(@motion.axis, deg)
+    let sun = back == nil ? body_sun : times_back(back, body_sun)
+    let cs = []
+    let put = |(r, g, b), n| for _ in 0..n {
+      cs.push(r)
+      cs.push(g)
+      cs.push(b)
+      cs.push(255)
+    }
+    if night == nil {
+      for f in @faces {
+        put(light.plain(f.rgb, light.lit(dot(f.n, sun))), f.pts.size())
+      }
+      return String.pack('u8', cs)
+    }
+    let body_up = attitude.unrotate(s, 0.0, 0.0, 1.0)
+    let up = back == nil ? body_up : times_back(back, body_up)
+    let (br, bg, bb) = night.below
+    let glows = night.lit.filter(|k| @glow.has(k)).map(|k| @glow[k])
+    for i, f in @faces.enumerate() {
+      let under = (1.0 - dot(f.n, up)) / 2.0
+      mut (r, g, b) = (br * under, bg * under, bb * under)
+      for gl in glows {
+        let (gr, gg, gb) = gl[i]
+        r += gr
+        g += gg
+        b += gb
+      }
+      put(light.plain(f.rgb, light.lit(dot(f.n, sun)), (r, g, b)), f.pts.size())
+    }
+    String.pack('u8', cs)
+  }
+}
+
+# --- the top view, for the shadow -------------------------------------------
+
+# The top view of `faces`: the triangles of their upper faces (normal up, z
+# down: a closed solid's top view is theirs) that cover any of it, in the
+# body's x, y as (ax, ay, bx, by, cx, cy), and the rectangle about them that
+# the shadow's texture spans, TOP_MARGIN_M clear of them round it so its
+# outline is drawn whole: {x0, y0, x1, y1, tris}
+fn top_view(faces) {
+  let up = faces.filter(|f| f.n[2] < 0.0)
+  let tris = []
+  for f in up {
+    let p = f.pts
+    for k in 1..p.size() - 1 {
+      let (a, b, c) = (p[0], p[k], p[k + 1])
+      # none where the rings close to a point: it covers nothing
+      let area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+      tris.push((a[0], a[1], b[0], b[1], c[0], c[1])) if Math.abs(area) > 1.0e-9
+    }
+  }
+  let xs = up.flat_map(|f| f.pts.map(|q| q[0]))
+  let ys = up.flat_map(|f| f.pts.map(|q| q[1]))
+  {
+    x0: xs.min() - TOP_MARGIN_M,
+    y0: ys.min() - TOP_MARGIN_M,
+    x1: xs.max() + TOP_MARGIN_M,
+    y1: ys.max() + TOP_MARGIN_M,
+    tris,
+  }
+}
+
+# --- the shadow --------------------------------------------------------------
+
+# --- the model -------------------------------------------------------------
+
+class Model {
+  # The model a file of the form render/art/aircraft/README.md describes,
+  # as parsed (`art`): the built-in ones by builtin(), a package's alike
+  new(art) {
+    let fs = Faces(art.colours)
+    for kind, rings_of in SHAPES {
+      for part in art.get(kind, []) {
+        let motion = motion_of(part)
+        let rings = rings_of(part)
+        fs.loft(rings, part, motion)
+        fs.loft(
+          mirror(rings),
+          part,
+          motion.mirrored(),
+        ) if part.get('mirror', false)
+      }
+    }
+    @faces = fs.all
+    # the rigid faces first, then each motion's
+    let motions = {}
+    motions[RIGID.key] = RIGID
+    let by = {}
+    by[RIGID.key] = []
+    let order = [RIGID.key]
+    for f in @faces {
+      let k = f.motion.key
+      if !by.has(k) {
+        motions[k] = f.motion
+        by[k] = []
+        order.push(k)
+      }
+      by[k].push(f)
+    }
+    @lights = lights_of(art)
+    # the keys of its lights, STEADY first
+    @keys = [STEADY] +
+      @lights
+        .map(|l| l.key)
+        .filter(|k| k != STEADY)
+        .to_set()
+        .to_array()
+        .sorted()
+    @groups = order.map(|k| Group(motions[k], by[k], @lights))
+    @disc = art.has('disc') ? disc_of(art.disc, fs) : nil
+    # the shadow: the top view at rest (the flaps up, the gear down), the
+    # texture render/own_ship.cul draws of it laid on its rectangle in
+    # pieces at most SHADOW_STEP_M across: their corners (body x, y), their
+    # triangles and where each corner reads the texture, the same every frame
+    @top = top_view(@faces)
+    let (x0, y0, x1, y1) = (@top.x0, @top.y0, @top.x1, @top.y1)
+    let ni = Math.max(1, to_long(Math.ceil((x1 - x0) / SHADOW_STEP_M)))
+    let nj = Math.max(1, to_long(Math.ceil((y1 - y0) / SHADOW_STEP_M)))
+    let corners = []
+    let uvs = []
+    for i in 0..ni + 1 {
+      for j in 0..nj + 1 {
+        let (u, v) = (to_float(i) / to_float(ni), to_float(j) / to_float(nj))
+        corners.push((x0 + (x1 - x0) * u, y0 + (y1 - y0) * v))
+        uvs.push(u)
+        uvs.push(v)
+      }
+    }
+    let idx = []
+    for i in 0..ni {
+      for j in 0..nj {
+        let a = i * (nj + 1) + j
+        for k in [a, a + nj + 1, a + nj + 2, a, a + nj + 2, a + 1] {
+          idx.push(k)
+        }
+      }
+    }
+    @corners = corners
+    @shadow_indices = String.pack('u16', idx)
+    @shadow_uvs = String.pack('f32', uvs)
+  }
+
+  # The keys of its lights (Light.key) lit at `t` seconds of a clock: the
+  # steady ones, and each kind that flashes while it is lit (flashing); nil
+  # `t`, a picture kept (a fixed view, the same bytes every time): all
+  lit(t) {
+    @keys.filter(|k| k == STEADY || flashing(LIGHTS.kind[k].flash, t))
+  }
+
+  # The shadow of the aircraft at state `s` in the sun of `light`
+  # (facade.Light) on `ground` (height(x, y): world/terrain.cul's Terrain):
+  # the rectangle of its top view (`top`) at the centre of gravity, every
+  # corner of its pieces cast along the sun down to the ground under it, so
+  # the shadow lies on the ground's own shape (a runway's slight crown, a
+  # slope) and not under it; from higher than SHADOW_PLANE_M over it, onto
+  # the ground's plane there. {at (world x, y, z, where its node goes),
+  # positions (f32, Scene's axes about `at`), indices (u16, seen from both
+  # sides)}, the corners in `shadow_uvs`' order, or nil with the sun too low
+  # or down.
+  shadow(s, light, ground) {
+    return nil unless shadowm.falls(light)
+    let cg = (s.px, s.py, s.pz)
+    let at = shadowm.cast(cg, ground.height(s.px, s.py), light, ground)
+    # every corner's first guess: the ground where the middle's ray meets it
+    let h = at[2] - shadowm.LIFT_M
+    let plane = s.pz - h > SHADOW_PLANE_M
+      ? shadowm.ground_plane(at, light, ground)
+      : nil
+    let ex = attitude.rotate(s, 1.0, 0.0, 0.0)
+    let ey = attitude.rotate(s, 0.0, 1.0, 0.0)
+    let pos = []
+    for (bx, by) in @corners {
+      let w = add(cg, add(scale(ex, bx), scale(ey, by)))
+      let p = plane == nil
+        ? shadowm.cast(w, h, light, ground)
+        : shadowm.cast_plane(w, plane, light)
+      let (sx, sy, sz) = space.scene(p[0] - at[0], p[1] - at[1], p[2] - at[2])
+      pos.push(sx)
+      pos.push(sy)
+      pos.push(sz)
+    }
+    {at, positions: String.pack('f32', pos), indices: @shadow_indices}
+  }
+}
+
+# The built-in model of aircraft `name` (render/art/aircraft/<name>.toml)
+fn builtin(name) {
+  Model(TOML.parse(ART.read("{name}.toml")))
+}
+
+export {Model, Night, LIGHTS, STEADY, builtin, flashing, lights_of}

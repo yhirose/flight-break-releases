@@ -1,0 +1,62 @@
+# What tools/gazetteer.cul makes of its sources' names: the kind of a name
+# (world/gazetteer.cul KINDS) by the source's own class, and the other names
+# the game's landmarks go by.
+
+# GNIS feature classes (https://www.usgs.gov/us-board-on-geographic-names/
+# domestic-names, "Feature Class Definitions"); a class not here is 'other',
+# one mapped to "" is left out (a county or a census area: not a place to
+# fly over)
+[gnis]
+"Populated Place" = "town"
+Civil = "town"
+Census = ""
+Summit = "summit"
+Ridge = "summit"
+Range = "summit"
+Cliff = "summit"
+Lake = "water"
+Reservoir = "water"
+Bay = "water"
+Channel = "water"
+Stream = "water"
+Falls = "water"
+Gut = "water"
+Canal = "water"
+Swamp = "water"
+Island = "island"
+Cape = "island"
+Bar = "island"
+Beach = "island"
+
+# TIGER's MAF/TIGER feature class codes by their first characters, the
+# longest that matches (https://www2.census.gov/geo/pdfs/reference/
+# mtfccs2022.pdf); a code none matches is 'other'
+[mtfcc]
+K218 = "park"
+K219 = "park"
+K2451 = "airport"
+K2457 = "airport"
+C3022 = "summit"
+C3081 = "town"
+
+# The boroughs as an address names them; the other counties are TIGER's
+# name and "County"
+[counties]
+36061 = "Manhattan, New York"
+36047 = "Brooklyn"
+36081 = "Queens"
+36005 = "Bronx"
+36085 = "Staten Island"
+
+# Other names of the game's landmarks (render/art/landmarks/, by file), the
+# ones pilots and New Yorkers use
+[aliases]
+gwb = ["GWB"]
+empire_state = ["ESB"]
+one_wtc = ["Freedom Tower", "World Trade Center"]
+verrazzano = ["Verrazano Bridge"]
+liberty = ["Lady Liberty"]
+rfk = ["Triborough Bridge"]
+tappan_zee_north = ["Mario Cuomo Bridge"]
+tappan_zee_south = ["Mario Cuomo Bridge"]
+queensboro = ["59th Street Bridge", "Ed Koch Bridge"]

@@ -1,0 +1,775 @@
+# The assignment screen: which input
+# does what on each device read, changed by choosing an action and then
+# pressing the key or button, or moving the axis, to use (as MSFS and
+# X-Plane do). Makes values only: render/assign_panel.cul draws it, and the
+# tests work it headless (input/script.cul's view).
+#
+#   let a = Assign(input, view, text)  # the input polled from the view
+#   a.frame(dt)    # once a frame after the poll: 'back' once the player
+#                  # leaves it, else nil
+#   a.tabs, a.tab  # the devices read ('keyboard', 'gamepad', 'joystick',
+#                  # 'mouse'), the one shown; a.devices their names
+#   a.lines        # its rows: [{id, name, inputs, fixed, lit, shared}]
+#   a.state        # 'rows', 'row' (one row's menu) or 'listen'
+#   a.found        # the line under the devices: the input pressed last
+#
+# One screen for every device: the devices read are named across its top,
+# left and right show another, and its rows are that device's. Up and down
+# choose an action, OK opens its menu: change it (then the next input of
+# that device is bound: a key with the modifiers held as it goes down,
+# never a modifier by itself; a pad's button or axis; a joystick's button,
+# hat or axis), its axis's reverse, half, dead zone, curve and fastest move
+# (left and right), unbind it, or set it back to its default; the last row
+# sets back the whole device. While it listens the pause's input (Esc, the
+# pad's Start), which no row can take, stops it.
+# While it does not, a key or button held lights the rows it is bound to,
+# so a device with no picture can be learned by pressing: on the rows, an
+# input pressed on any device read is told under the devices (its device,
+# its name, what it does), and its device is shown, the cursor on the first
+# row bound to it, unless that device binds it to one that works the screen
+# (input/held.cul's works: the menus', the key list's, the pause's).
+# What is held and pressed is input/held.cul's Held, read once a frame.
+#
+# An input bound to two actions is allowed, and told: its rows are marked,
+# and the cursor's row says which others share it. The menus' rows, and the
+# autopilot list's, share the flight's inputs on purpose (each is read only
+# while its own is open: bindings.OVERLAID): that is no sharing. They and
+# the pause cannot be changed (bindings.FIXED): they
+# are shown, and passed over, and this screen is worked by them, so a
+# gamepad alone works it.
+#
+# What it changes is the Bindings the input reads (input/controls.cul's
+# binds), saved at once as the player's changes (bindings.cul's save to the
+# input's folder) and read again from there (Input.reload), so the flight
+# reads the new rows and there is one source of them. With no folder (a
+# script's input) a change stays in those Bindings, unread by the flight.
+
+import bindings from '../input/bindings.cul'
+import heldm from '../input/held.cul'
+import menum from './menu.cul'
+
+# The kinds of device, in the order they are named
+let KINDS = ['keyboard', 'gamepad', 'joystick', 'mouse']
+# The kinds always shown: the keyboard, and the mouse, which Scene cannot
+# tell is there or not (a desk's machine has a pointer of some kind)
+let ALWAYS = ['keyboard', 'mouse']
+# The axis fields stepped by left and right: steps a unit, and the least
+# and the most, in steps (max_rate one step past the most: none, at once)
+let STEPS = {
+  dead_zone: (100, 0, 50),
+  curve: (10, 5, 40),
+  scale: (20, 5, 20),
+  max_rate: (2, 1, 20),
+}
+# The axis fields its menu changes: the switches (reverse, half), then those
+# stepped (STEPS)
+let AXIS_ROWS = ['reverse', 'half', 'dead_zone', 'curve', 'scale', 'max_rate']
+# Where the joysticks told of are remembered, in the player's folder
+let SEEN = 'seen.toml'
+
+# A Bindings' tables: table -> its rows (Bindings.rows), made once for a
+# use rather than once for each action
+fn tables_of(b) {
+  bindings.TABLES.map(|t| (t, b.rows(t))).to_object()
+}
+
+# The inputs of `ts` (tables_of) for `action`, as (table, input), across
+# its tables
+fn inputs_of(ts, action) {
+  bindings.TABLES.flat_map(|t| ts[t].get(action, []).map(|i| (t, i)))
+}
+
+# The inputs of `kind`'s tables `ts` (tables_of) by what tells them apart
+# (bindings.input_id), each with the actions bound to it, the menus' and
+# the autopilot list's left out
+fn sharing(kind, ts) {
+  mut by = {}
+  for table in bindings.TABLES {
+    for action, ins in ts[table] {
+      continue if bindings.OVERLAID.contains(action)
+      for i in ins {
+        let id = bindings.input_id(kind, table, i)
+        by[id] ??= []
+        by[id].push(action) unless by[id].contains(action)
+      }
+    }
+  }
+  by
+}
+
+# The actions `b` binds to an input another action is bound to as well:
+# action -> [the others], in ACTIONS' order
+fn shared(b) {
+  let kind = bindings.kind(b.device)
+  let ts = tables_of(b)
+  let by = sharing(kind, ts)
+  mut out = {}
+  for table in bindings.TABLES {
+    for action, ins in ts[table] {
+      continue if bindings.OVERLAID.contains(action)
+      for i in ins {
+        for other in by[bindings.input_id(kind, table, i)] {
+          continue if other == action
+          out[action] ??= []
+          out[action].push(other) unless out[action].contains(other)
+        }
+      }
+    }
+  }
+  out
+}
+
+# The value of an axis's `field` (one of STEPS) a step `by` (-1 or 1) on
+# from `v`: the next of its steps that way (max_rate's none, at once, a
+# step past its most), else `v` where there is none. A value set between
+# the steps or outside them (a file's) steps only the way pressed: into
+# them, never away.
+fn stepped(field, v, by) {
+  let (per, least, most) = STEPS[field]
+  menum.stepped(v, by, per, least, most, none: field == 'max_rate')
+}
+
+# An axis's `field` (one of STEPS): its least and most step (max_rate's
+# none, at once, past the most)
+fn axis_span(field) {
+  let (per, least, most) = STEPS[field]
+  menum.span(per, least, most)
+}
+
+# What the axis row of `action` in the Bindings `b` has for `field` by
+# default: its device's default row's, else what a row without it reads
+fn axis_default(b, action, field) {
+  let given = b.defaults.get('axes', {}).get(action, nil)
+  let row = given == nil ? nil : bindings.inputs(given)[0]
+  row == nil ? bindings.AXIS_FIELDS[field] : bindings.field(row, field)
+}
+
+# The first axis row of `action` in the Bindings `b` with its `field` a step
+# `by` (-1 or 1) on (stepped; reverse and half switched): whether there was
+# a row to change (Bindings.set_axis_field). This screen's axis menu and the
+# strip that tunes the feel while flying (ui/tune.cul) change an axis so,
+# and keep it with Input.keep.
+fn step_axis(b, action, field, by) {
+  let rows = b.rows('axes').get(action, [])
+  return false if rows.empty()
+  let v = bindings.field(rows[0], field)
+  b.set_axis_field(action, field, STEPS.has(field) ? stepped(field, v, by) : !v)
+}
+
+# What an axis `row`'s `field` (AXIS_ROWS) is, as the rows that change it
+# say it, in `text`
+fn axis_field_label(text, row, field) {
+  let v = bindings.field(row, field)
+  match field {
+    'reverse' | 'half' => text.get(
+      "assign.{field}",
+      v: text.get(v ? 'assign.on' : 'assign.off'),
+    ),
+    'dead_zone' => text.get('assign.dead_zone', v: "{v:.2f}"),
+    'curve' => text.get('assign.curve', v: "{v:.1f}"),
+    'scale' => text.get('assign.scale', v: "{v:.2f}"),
+    'max_rate' => text.get(
+      'assign.max_rate',
+      v: v == nil
+        ? text.get('assign.at_once')
+        : text.get('assign.per_s', v: "{v:.1f}"),
+    ),
+  }
+}
+
+# What an action is called, in `text`: a menu's or the autopilot list's
+# row (bindings.OVERLAID) by its own name
+fn action_name(text, a) {
+  text.get(bindings.OVERLAID.contains(a)
+    ? "assign.names.{a}"
+    : "keys.names.{a}")
+}
+
+# Whether `input` read a device of the kind `k` at its last poll
+fn read(input, k) {
+  input.devices.any(|d| bindings.kind(d) == k)
+}
+
+# A device's name: the one it gives `view`, else its kind's `k` in
+# `text`'s language
+fn device_name(input, view, text, k) {
+  let i = input.joy_index
+  let own = match k {
+    'gamepad' => view.pad_name(),
+    'joystick' => i == nil ? '' : view.joy_name(i),
+    _ => '',
+  }
+  own.presence() ?? text.get("device.{k}")
+}
+
+# Whether an axis bound to `action` is a half axis, 0..1 from one end: the
+# actions read as a travel (bindings.TRAVEL); every other one whole
+fn half_of(action) {
+  bindings.TRAVEL.contains(action)
+}
+
+# The players' joysticks told of, from `dir`: their ids (joy_id)
+fn seen(dir) {
+  let path = FS.join(dir, SEEN)
+  return [] unless FS.exists(path)
+  try {
+    TOML.parse(FS.read(path)).get('joysticks', [])
+  } catch _ {
+    []
+  }
+}
+
+# What a joystick is remembered by: its model's USB ids, else its GUID
+fn joy_id(guid) {
+  bindings.usb_id(guid) ?? guid
+}
+
+# The first of `ins` (a Set of `kind`'s inputs of `table`, as Held names
+# them) in the order the device lists them: a keyboard's keys before its
+# modifiers, a pad's as bindings lists them, a joystick's by number, a
+# hat's ways as bindings.HAT; nil when none
+fn first(kind, table, ins) {
+  return nil if ins.empty()
+  match (kind, table) {
+    ('keyboard', _) => {
+      let mods = bindings.MODIFIERS
+      bindings.KEYS.find(|k| !mods.contains(k) && ins.contains(k)) ??
+        mods.find(|m| ins.contains(m))
+    },
+    ('gamepad', 'axes') => bindings.PAD_AXES.find(|a| ins.contains(a)),
+    ('gamepad', _) => bindings.PAD_BUTTONS.find(|b| ins.contains(b)),
+    (_, 'hat') => bindings.HAT.find(|d| ins.contains(d)),
+    _ => ins.to_array().min(),
+  }
+}
+
+# The first time a joystick of a model with no file of its own (the generic
+# joystick.toml) is read, the player is told where to set it up; told once,
+# remembered in the player's folder (none: never told)
+class Guide {
+  new(@dir) {
+    @looked = Set()  # the GUIDs looked at this run
+    @pending = nil   # {id, name} of one to tell of
+  }
+
+  # Once a frame after the poll: the joystick `input` read from `view`, if
+  # it is new
+  look(input, view) {
+    let i = input.joy_index
+    return if @dir == nil || i == nil
+    let guid = view.joy_guid(i)
+    return if @looked.contains(guid)
+    @looked.add(guid)
+    let b = input.binds('joystick')
+    return if b == nil || b.device != 'joystick'
+    let id = joy_id(guid)
+    return if seen(@dir).contains(id)
+    @pending = {id, name: view.joy_name(i).presence() ?? b.name}
+  }
+
+  # The new joystick's name, remembered as told from now on; nil when there
+  # is none to tell of
+  tell() {
+    let p = @pending
+    return nil if p == nil
+    @pending = nil
+    let all = seen(@dir)
+    FS.mkdir(@dir)
+    FS.write(
+      FS.join(@dir, SEEN),
+      TOML.stringify({joysticks: all.contains(p.id) ? all : all + [p.id]}),
+    )
+    p.name
+  }
+}
+
+class Assign {
+  # `input` (input/controls.cul) polled from `view` before each frame;
+  # `text` the player's language (ui/text.cul); the device shown first
+  # `kind`, else the one touched last
+  new(@input, @view, @text, *, kind = nil) {
+    @held = heldm.Held()
+    @lit = Set()  # the actions lit this frame
+    @state = 'rows'
+    @action = nil  # the action of the row open, or listened for
+    @told = nil    # on the rows: {kind, table, input, actions} pressed last
+    self.look()
+    @tab = kind ?? @input.last
+    @tab = 'keyboard' unless self.tabs.contains(@tab)
+    @menu = self.rows_menu(0)
+    @opened = nil
+  }
+
+  # This frame's Bindings of each device read (Input's own: a change ends
+  # in Input.reload, which makes them again; the joystick's is there again
+  # once polled)
+  look() {
+    @joy = @input.joy_index
+    @all = {}
+    for k in KINDS {
+      let b = @input.binds(k)
+      @all[k] = b if b != nil && (ALWAYS.contains(k) || self.read(k))
+    }
+  }
+
+  # whether the input read the device `k` at the last poll
+  read(k) {
+    read(@input, k)
+  }
+
+  # One frame `dt` seconds after the last, the input polled: 'back' once
+  # the player leaves the screen
+  frame(dt) {
+    self.look()
+    @held.poll(@view, dt, joy: @joy)
+    if !self.tabs.contains(@tab) {
+      # the device shown was unplugged
+      @tab = 'keyboard'
+      self.to_rows(0)
+    }
+    let out = match @state {
+      'listen' => self.on_listen(),
+      'row' => self.on_row(),
+      _ => self.on_rows(),
+    }
+    @lit = @state == 'listen' ? Set() : @held.lit(@tab, self.binds)
+    out
+  }
+
+  on_rows() {
+    return 'back' if @input.take('menu_back')
+    let by = menum.step(@input)
+    if by != 0 {
+      @tab = menum.cycle(self.tabs, @tab, by)
+      @menu = self.rows_menu(0)
+    }
+    let chosen = @menu.read(@input)
+    if chosen != nil {
+      @action = chosen
+      @state = 'row'
+      @told = nil
+      @opened = menum.Menu(self.detail_ids().map(|id| {id}))
+      return nil
+    }
+    self.find()
+    nil
+  }
+
+  on_row() {
+    if @input.take('menu_back') {
+      self.to_rows(@menu.at)
+      return nil
+    }
+    let on = @opened.rows[@opened.at].id
+    let by = menum.step(@input)
+    self.step(on, by) if by != 0 && AXIS_ROWS.contains(on)
+    match @opened.read(@input) {
+      'change' => self.listen(),
+      'clear' => {
+        let b = self.binds
+        for t in bindings.TABLES {
+          b.set(t, @action, []) if b.rows(t).has(@action)
+        }
+        self.commit()
+        self.to_rows(@menu.at)
+      },
+      'reset' => {
+        for t in bindings.TABLES {
+          self.binds.reset(t, @action)
+        }
+        self.commit()
+        self.to_rows(@menu.at)
+      },
+      'reset_all' => {
+        self.binds.reset_all()
+        self.commit()
+        self.to_rows(@menu.at)
+      },
+      'back' => self.to_rows(@menu.at),
+      nil => nil,
+      field => self.step(field, 1),
+    }
+    nil
+  }
+
+  # Back to the rows, the cursor on row `at`
+  to_rows(at) {
+    @state = 'rows'
+    @opened = nil
+    @menu = self.rows_menu(Math.min(at, self.ids().size() - 1))
+  }
+
+  # --- the rows ----------------------------------------------------------
+
+  # The actions the device shown lists: those it can read (bindings.takes),
+  # and the fixed ones it binds
+  actions() {
+    let ts = tables_of(self.binds)
+    let k = @tab
+    bindings.ACTIONS.filter(|a| bindings.FIXED.contains(a)
+      ? !inputs_of(ts, a).empty()
+      : !bindings.takes(k, a).empty())
+  }
+
+  # The rows' ids: the actions, then setting the whole device back (not the
+  # mouse's: its one row is set back as it is reversed back)
+  ids() {
+    @tab == 'mouse' ? self.actions() : self.actions() + ['reset_all']
+  }
+
+  rows_menu(at) {
+    menum.Menu(
+      self.ids().map(|id| {id, ready: !bindings.FIXED.contains(id)}),
+      at:,
+    )
+  }
+
+  # The rows of the open row's menu: the mouse's wheel only reversed
+  # (bindings.cul's MOUSE_FIELDS)
+  detail_ids() {
+    return ['reset_all', 'back'] if @action == 'reset_all'
+    return [...bindings.MOUSE_FIELDS, 'back'] if @tab == 'mouse'
+    let axis = self.axis_row(@action) == nil ? [] : AXIS_ROWS
+    ['change', ...axis, 'clear', 'reset', 'back']
+  }
+
+  # The axis rows binding `action` on the device shown; the first is the
+  # one its menu shows and steps (axis_row)
+  axis_rows(action) {
+    self.binds.rows('axes').get(action, [])
+  }
+
+  axis_row(action) {
+    let rows = self.axis_rows(action)
+    rows.empty() ? nil : rows[0]
+  }
+
+  # --- an axis's fields --------------------------------------------------
+
+  # The open row's axis (axis_row) `field` a step `by` (-1 or 1) on
+  # (step_axis)
+  step(field, by) {
+    self.commit() if step_axis(self.binds, @action, field, by)
+  }
+
+  # --- listening for the input to bind -------------------------------------
+
+  # Listen for the next input of the device shown: what is held now (the
+  # OK that began it among them) is not it, an axis is one moved from where
+  # it is now
+  listen() {
+    @state = 'listen'
+    @held.mark()
+  }
+
+  on_listen() {
+    # the pause's input stops it (and is never bound: no row can take it)
+    if @input.take('pause') {
+      @state = 'row'
+      return nil
+    }
+    let got = self.heard()
+    if got != nil {
+      self.bind(got[0], got[1])
+      self.to_rows(@menu.at)
+    }
+    nil
+  }
+
+  # The input to bind, of a table the action listened for takes, as
+  # (table, input), or nil: a key going down, with the modifiers held
+  # ("shift+e"; a modifier alone is never bound: it waits for its key); an
+  # axis moved from where it was; a button or a hat's way going down. On a
+  # pad an action read as an axis takes the triggers as axes only.
+  heard() {
+    let h = @held
+    let k = @tab
+    if k == 'keyboard' {
+      let down = h.pressed(k).buttons.diff(bindings.MODIFIERS.to_set())
+      let key = first(k, 'buttons', down)
+      return key == nil ? nil : ('buttons', h.chord(key))
+    }
+    let takes = bindings.takes(k, @action)
+    if takes.contains('axes') {
+      let a = first(k, 'axes', h.moved(k))
+      return ('axes', a) if a != nil
+    }
+    if takes.contains('buttons') {
+      let triggers = k == 'gamepad' && takes.contains('axes')
+        ? bindings.PAD_AXES
+        : []
+      let b = first(k, 'buttons', h.pressed(k).buttons.diff(triggers.to_set()))
+      return ('buttons', b) if b != nil
+    }
+    if takes.contains('hat') {
+      let d = first(k, 'hat', h.pressed(k).hat)
+      return ('hat', d) if d != nil
+    }
+    nil
+  }
+
+  # Bind the action listened for to `input` of `table` alone: its rows in
+  # the other tables unbound, an axis keeping the fields it had
+  bind(table, input) {
+    let b = self.binds
+    for t in bindings.TABLES {
+      b.set(t, @action, []) if t != table && b.rows(t).has(@action)
+    }
+    b.set(table, @action, table == 'axes' ? self.axis_value(input) : input)
+    self.commit()
+  }
+
+  # An axis row for the axis `axis`: the dead zone, curve and fastest move
+  # of the row it replaces (else of the device's default). On the replaced
+  # row's own axis its reverse and half are kept; on another, the reverse is
+  # the default's (a lever of the device reads the same way, none without
+  # one) and half the action's (half_of: the menu's Half for a device that
+  # differs).
+  axis_value(axis) {
+    let replaced = self.axis_row(@action)
+    let given = self.binds.defaults.get('axes', {}).get(@action, nil)
+    let default = given == nil ? nil : bindings.inputs(given)[0]
+    let base = replaced ?? default ?? {}
+    let same = replaced != nil && replaced.axis == axis
+    mut row = {}
+    for k, v in base {
+      row[k] = v unless ['axis', 'half', 'reverse'].contains(k)
+    }
+    row.axis = axis
+    let field = |r, f| r == nil ? bindings.AXIS_FIELDS[f] : bindings.field(r, f)
+    let reverse = field(same ? replaced : default, 'reverse')
+    let half = same ? field(replaced, 'half') : half_of(@action)
+    row.reverse = true if reverse
+    row.half = true if half
+    row
+  }
+
+  # The change saved as the player's and read again by the input
+  commit() {
+    @input.keep(self.binds)
+  }
+
+  # --- press to find it ------------------------------------------------
+
+  # The first input that went down at this frame on a device read (in
+  # KINDS' order): told on the line under the devices; unless that device
+  # binds it to one that works the screen (input/held.cul's works), its
+  # device shown and the cursor on the first row bound to it
+  find() {
+    for k in self.tabs {
+      let down = @held.pressed(k)
+      let got = bindings
+        .TABLES
+        .map(|t| (t, first(k, t, down[t])))
+        .find(|(_, x)| x != nil)
+      continue if got == nil
+      let (table, i) = got
+      let b = @all[k]
+      let does = @held.bound(k, b, table, i)
+      let input = k == 'keyboard' ? @held.chord(i) : i
+      @told = {
+        kind: k,
+        table,
+        input,
+        actions: bindings.ACTIONS.filter(|a| does.contains(a)),
+      }
+      return if @held.works(k, b, table, i)
+      if k != @tab {
+        @tab = k
+        @menu = self.rows_menu(0)
+      }
+      let ids = self.ids()
+      let row = ids.find(|id| does.contains(id))
+      @menu = self.rows_menu(ids.index_of(row)) if row != nil
+      return
+    }
+  }
+
+  # --- what is shown -------------------------------------------------------
+
+  # The Bindings of the device shown
+  get binds() {
+    @all[@tab]
+  }
+
+  # The kinds of device read, in KINDS' order
+  get tabs() {
+    KINDS.filter(|k| @all.has(k))
+  }
+
+  get tab() {
+    @tab
+  }
+
+  get state() {
+    @state
+  }
+
+  # The devices read, by name, across the top: [{kind, name, on}]
+  get devices() {
+    self.tabs.map(|k| {kind: k, name: self.device_name(k), on: k == @tab})
+  }
+
+  # A device's name: the one it gives the view, else its kind's in the
+  # player's language
+  device_name(k) {
+    device_name(@input, @view, @text, k)
+  }
+
+  # The rows: [{id, name, inputs, fixed, lit, shared}], the cursor's at `at`
+  get lines() {
+    let b = self.binds
+    let ts = tables_of(b)
+    let share = shared(b)
+    self.ids().map(fn (id) {
+      if id == 'reset_all' {
+        return {
+          id,
+          name: @text.get('assign.reset_all', device: self.device_name(@tab)),
+          inputs: '',
+          fixed: false,
+          lit: false,
+          shared: false,
+        }
+      }
+      let ins = inputs_of(ts, id).map(|(t, i)| self.input_text(t, i, id))
+      let fixed = bindings.FIXED.contains(id)
+      let bound = ins.empty() ? @text.get('assign.none') : ins.join(@text.list)
+      {
+        id,
+        name: self.action_name(id),
+        inputs: fixed ? @text.get('assign.fixed', inputs: bound) : bound,
+        fixed,
+        lit: @lit.contains(id),
+        shared: share.has(id),
+      }
+    })
+  }
+
+  get at() {
+    @menu.at
+  }
+
+  # The open row's menu: {title, ids, rows: [label], at}, nil on the rows
+  get detail() {
+    return nil if @opened == nil
+    let title = @action == 'reset_all'
+      ? @text.get('assign.reset_title')
+      : self.action_name(@action)
+    let ids = @opened.rows.map(|r| r.id)
+    {title, ids, rows: ids.map(|id| self.detail_label(id)), at: @opened.at}
+  }
+
+  detail_label(id) {
+    match id {
+      'reset_all' => @text.get(
+        'assign.reset_all',
+        device: self.device_name(@tab),
+      ),
+      'reverse' | 'half' | 'dead_zone' | 'curve' | 'scale' | 'max_rate' => axis_field_label(
+        @text,
+        self.axis_row(@action),
+        id,
+      ),
+      _ => @text.get("assign.{id}"),
+    }
+  }
+
+  # The line under the rows: what the screen is listening for, or the
+  # actions the cursor's row shares an input with; nil when neither
+  get notice() {
+    if @state == 'listen' {
+      return @text.get(
+        "assign.listen_{@tab}",
+        action: self.action_name(@action),
+      )
+    }
+    let id = self.ids()[@menu.at]
+    let others = shared(self.binds).get(id, nil)
+    return nil if others == nil
+    @text.get(
+      'assign.shared',
+      action: self.action_name(id),
+      others: others.map(|a| self.action_name(a)).join(@text.list),
+    )
+  }
+
+  # The hint's text (ui/menu.cul's hint) for the state
+  get hint_path() {
+    match @state {
+      'listen' => 'assign.hint_listen',
+      'row' => 'assign.hint_row',
+      _ => self.tabs.size() > 1 ? 'assign.hint_tabs' : 'assign.hint_rows',
+    }
+  }
+
+  # An action's name: the key list's (keys.names), the menus' their own
+  action_name(a) {
+    action_name(@text, a)
+  }
+
+  # A row's input on the device shown as the player reads it: "Shift+E",
+  # "D-pad up", "Button 3", an axis with its fields (as bound to `action`)
+  input_text(table, i, action) {
+    table == 'axes'
+      ? self.axis_text(self.input_name(@tab, table, i.axis), i, action)
+      : self.input_name(@tab, table, i)
+  }
+
+  # An input of `kind`'s `table` by itself (an axis by its id): "Shift+E",
+  # "Right stick Y", "Axis 2", "Hat up"
+  input_name(kind, table, i) {
+    match (kind, table) {
+      ('keyboard', _) => @text.chord(i),
+      ('gamepad', _) => @text.get("assign.pad.{i}"),
+      ('mouse', _) => @text.get("assign.mouse.{i}"),
+      ('joystick', 'axes') => @text.get('assign.joy_axis', n: i),
+      (
+        'joystick',
+        'hat',
+      ) => @text.get('assign.joy_hat', dir: @text.get("assign.hat.{i}")),
+      _ => @text.get('assign.joy_button', n: i),
+    }
+  }
+
+  # The line under the devices on the rows: the input pressed last, its
+  # device and what it does there; nil before one is, or off the rows
+  get found() {
+    let f = @told
+    return nil if f == nil || @state != 'rows'
+    let device = self.device_name(f.kind)
+    let input = self.input_name(f.kind, f.table, f.input)
+    return @text.get('assign.found_none', device:, input:) if f.actions.empty()
+    @text.get(
+      'assign.found',
+      device:,
+      input:,
+      actions: f.actions.map(|a| self.action_name(a)).join(@text.list),
+    )
+  }
+
+  # An axis's name, then its fields that are not left as they are: its half
+  # only where it is not `action`'s (half_of)
+  axis_text(name, row, action) {
+    let field = |f| bindings.field(row, f)
+    mut parts = []
+    parts.push(@text.get('assign.axis.reversed')) if field('reverse')
+    let half = field('half')
+    if half != half_of(action) {
+      parts.push(@text.get(half ? 'assign.axis.half' : 'assign.axis.whole'))
+    }
+    let dz = field('dead_zone')
+    parts.push(@text.get('assign.axis.dead_zone', v: "{dz:.2f}")) if dz > 0.0
+    let c = field('curve')
+    parts.push(@text.get('assign.axis.curve', v: "{c:.1f}")) if c != 1.0
+    let sc = field('scale')
+    parts.push(@text.get('assign.axis.scale', v: "{sc:.2f}")) if sc != 1.0
+    let r = field('max_rate')
+    parts.push(@text.get('assign.axis.max_rate', v: "{r:.1f}")) if r != nil
+    parts.empty()
+      ? name
+      : @text.get('assign.axis.detail', name:, parts: parts.join(@text.list))
+  }
+}
+
+export {Assign, Guide, shared, joy_id, seen, step_axis, axis_field_label, axis_span, axis_default, action_name, read, device_name}

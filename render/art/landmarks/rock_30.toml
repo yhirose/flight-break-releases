@@ -1,0 +1,28 @@
+# 30 Rockefeller Plaza: the limestone slab from Rockefeller Plaza (east)
+# toward Sixth Avenue, its ends set back again and again to the 259 m roof,
+# over the low wings of the lot.
+name = "30 Rockefeller Plaza"
+at = [40.75916, -73.97966]
+bins = [1076262]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 30]
+look = "masonry"
+tint = 0
+
+[[part]]
+kind = "setbacks"
+ring = { rect = [104, 36], at = [28, 0] }
+z = 30
+tiers = [
+  [60, 0],
+  [45, [2, 0, 2, 8]],
+  [45, [2, 6, 2, 8]],
+  [40, [2, 4, 2, 8]],
+  [36, [1, 4, 1, 6]],
+  [3, [2, 4, 2, 4]],
+]
+look = "masonry"
+tint = 0

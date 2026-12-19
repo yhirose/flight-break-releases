@@ -1,0 +1,115 @@
+# Just enough of ESRI shapefiles for the Census Bureau's TIGER/Line zips:
+# points (type 1), polylines (type 3) and polygons (type 5) from the .shp,
+# text columns from the .dbf. A polyline or polygon comes as its parts, each
+# a flat [lon, lat, lon, lat, ...] array in the file's order (a polygon's
+# outer rings and holes alike); a point as its lon and lat.
+
+# Whether the box (x0, y0)-(x1, y1) meets `box` ({south, north, west,
+# east}); any box meets nil.
+fn box_meets(box, x0, y0, x1, y1) {
+  box == nil ||
+    x0 <= box.east && x1 >= box.west && y0 <= box.north && y1 >= box.south
+}
+
+# Whether the polyline or polygon record at `body` has its bounding box
+# (xmin, ymin, xmax, ymax, after the shape type) in `box`.
+fn meets(shp, body, box) {
+  return true if box == nil
+  let b = String.unpack('f64', shp, at: body + 4, count: 4)
+  box_meets(box, b[0], b[1], b[2], b[3])
+}
+
+# Call f(record, kind, body) for every record of `shp`: its number from 0,
+# its shape type, and where its content starts (at the shape type).
+fn each_record(shp, f) {
+  mut off = 100
+  mut rec = 0
+  while off < shp.size() {
+    let len = String.unpack(
+      'i32',
+      shp,
+      at: off + 4,
+      count: 1,
+      endian: 'big',
+    )[0] *
+      2
+    let body = off + 8
+    f(rec, String.unpack('i32', shp, at: body, count: 1)[0], body)
+    off = body + len
+    rec += 1
+  }
+}
+
+# A polygon's part, which repeats its first point at the end, as an open
+# ring (the form tools/lib/clip.cul and tools/lib/polygons.cul take).
+fn open_part(part) {
+  let n = part.size()
+  part[0] == part[n - 2] && part[1] == part[n - 1] ? part.slice(0, n - 2) : part
+}
+
+# Call f(record, parts) for every polyline or polygon of `shp`; null shapes
+# and the other shape types are skipped. `record` counts from 0 and indexes
+# the rows of the matching .dbf. With `box` ({south, north, west, east}, as
+# world/area.cul latlon_box gives it), a shape whose bounding box misses it is
+# skipped unread: a national file has thousands.
+fn each_shape(shp, f, *, box = nil) {
+  each_record(shp, fn (rec, kind, body) {
+    return unless (kind == 3 || kind == 5) && meets(shp, body, box)
+    let counts = String.unpack('i32', shp, at: body + 36, count: 2)
+    let (nparts, npts) = (counts[0], counts[1])
+    let starts = String.unpack('i32', shp, at: body + 44, count: nparts)
+    let xy = String.unpack(
+      'f64',
+      shp,
+      at: body + 44 + 4 * nparts,
+      count: 2 * npts,
+    )
+    let parts = []
+    for k in 0..nparts {
+      let a = starts[k]
+      let b = k + 1 < nparts ? starts[k + 1] : npts
+      parts.push(xy.slice(2 * a, 2 * b))
+    }
+    f(rec, parts)
+  })
+}
+
+# The text column `name` of a dBASE III table: the value of every row.
+fn column(dbf, name) {
+  let n = String.unpack('u32', dbf, at: 4, count: 1)[0]
+  let lens = String.unpack('u16', dbf, at: 8, count: 2)
+  let (hlen, rlen) = (lens[0], lens[1])
+  mut at = 1  # the deletion flag comes first
+  mut fo = 32
+  while dbf.slice(fo, fo + 1) != "\r" {
+    let fname = String.from_bytes(dbf
+      .slice(fo, fo + 11)
+      .bytes()
+      .take_while(|b| b != 0)
+      .collect())
+    let flen = String.unpack('u8', dbf, at: fo + 16, count: 1)[0]
+    if fname == name {
+      return range(n)
+        .map(|r| dbf
+          .slice(hlen + r * rlen + at, hlen + r * rlen + at + flen)
+          .to_string()
+          .trim())
+        .collect()
+    }
+    at += flen
+    fo += 32
+  }
+  throw "no column {name}"
+}
+
+# Call f(record, lon, lat) for every point of `shp` (the other shape types
+# skipped), `box` as each_shape's.
+fn each_point(shp, f, *, box = nil) {
+  each_record(shp, fn (rec, kind, body) {
+    return unless kind == 1
+    let p = String.unpack('f64', shp, at: body + 4, count: 2)
+    f(rec, p[0], p[1]) if box_meets(box, p[0], p[1], p[0], p[1])
+  })
+}
+
+export {each_shape, each_point, column, open_part}

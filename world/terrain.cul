@@ -1,0 +1,136 @@
+# The height of the ground at any point of the area and its kind
+# (world/ground.cul), for the flight model's wheels, the collision with the
+# ground and the water, and the scenery (the terrain meshes are sampled from
+# it, so what is seen is what is touched).
+# heights.bin has the sea at 0 m, the lakes at their surface and the airports
+# flat (tools/heights.cul); this is a lookup into it and imports nothing of the
+# screen side. Where a line cuts a cell of the 100 m grid (the shore of a
+# lake of surfaces.bin, world/surfaces.cul; a steep road's bench,
+# world/benches.cul), the ground is that cell of the finest terrain mesh
+# (cut_cells.bin, world/cut.cul): the lake's side flat at its surface to the
+# shore, the land's side climbing from the shore to the nodes, a road level
+# across on its bench, as drawn; the grid's own cell would blend a shore
+# node with the land beside it, and lean a road with its slope. Only
+# tools/heights.cul and tools/surfaces.cul (and the preview's shading) read
+# terrain.bin, the source's raw heights.
+
+import data from './data.cul'
+import ground_mod from './ground.cul'
+import cut_mod from './cut.cul'
+
+# Around an airport the 30 m grid is finer than the 100 m one, and the two
+# differ by a metre or two: the finer one takes over smoothly over this
+# distance in from its edge, so the ground has no step.
+let BLEND_M = 300.0
+
+# The grids are bilinear over cells of 30 m and more, so the rise over this
+# distance is the slope, except within it of a cell's edge.
+let SLOPE_STEP_M = 1.0
+
+class Terrain {
+  # `cut`: a world/cut.cul CutCells, or nil for the grids alone; `ground`:
+  # a world/ground.cul Ground, or nil for a terrain of heights alone (a
+  # tool's), which has no `kind`
+  new(@grids, @cut = nil, @ground = nil) {
+    @slope = nil
+    @wall = 0.0
+    @base = @grids[0]
+    @insets = @grids.slice(1, @grids.size())
+  }
+
+  # metres above mean sea level at plane point (x, y); the area's edge
+  # continues outwards
+  height(x, y) {
+    @cut?.height(x, y) ?? self.grid_height(x, y)
+  }
+
+  # the height the 100 m grid alone gives at (x, y): for what spans hundreds
+  # of metres (a cloud's shadow), the airports' finer grids differing from
+  # it by a metre or two
+  coarse_height(x, y) {
+    @base.at(x, y)
+  }
+
+  # the height the grids give at (x, y), the cut cells or not
+  grid_height(x, y) {
+    for g in @insets {
+      let d = Math.min(
+        Math.min(x - g.x0, g.x1 - x),
+        Math.min(y - g.y0, g.y1 - y),
+      )
+      if d >= 0.0 {
+        let t = Math.clamp(d / BLEND_M, 0.0, 1.0)
+        # deep inside, the fine grid alone: the wheels on the runway
+        return g.at(x, y) if t >= 1.0
+        let w = t * t * (3.0 - 2.0 * t)
+        return @base.at(x, y) * (1.0 - w) + g.at(x, y) * w
+      }
+    }
+    @base.at(x, y)
+  }
+
+  # The most the ground can rise within `reach` metres of a point: what the
+  # steepest cell of any grid, or triangle of a cut cell, climbs over that
+  # distance, and the highest wall of the cut cells (world/cut.cul, a dam
+  # between two lakes, a bench's retaining wall) besides. A cell's steepest way up can be its
+  # diagonal, where the rises along its sides add up: sqrt(2) times the
+  # steepest side. (The blend between two grids adds under 0.02 m per metre,
+  # which the 0.4 over the side leaves room for.) Read from the data on the
+  # first ask.
+  rise(reach) {
+    if @slope == nil {
+      let (cut_slope, wall) = @cut?.rises ?? (0.0, 0.0)
+      @slope = Math.max(
+        Math.sqrt(2.0) * @grids.map(|g| g.max_slope()).max(),
+        cut_slope,
+      )
+      @wall = wall
+    }
+    @slope * reach + @wall
+  }
+
+  # The kind of the ground at (x, y) (world/kinds.cul): world/ground.cul's.
+  kind(x, y) {
+    @ground.kind(x, y)
+  }
+
+  # The unit normal (x, y, z; up) of the ground at (x, y), where the height
+  # is `h` (`height(x, y)`, which a caller about to ask has already got).
+  # From the rise over SLOPE_STEP_M east and north of it: the same lookup
+  # as `height`, so the normal is that of the ground the wheels meet.
+  normal(x, y, h) {
+    let gx = (self.height(x + SLOPE_STEP_M, y) - h) / SLOPE_STEP_M
+    let gy = (self.height(x, y + SLOPE_STEP_M) - h) / SLOPE_STEP_M
+    let nz = 1.0 / Math.sqrt(1.0 + gx * gx + gy * gy)
+    (-gx * nz, -gy * nz, nz)
+  }
+}
+
+# The terrain of heights.bin and cut_cells.bin, and the kind of its ground.
+fn load() {
+  let grids = data.terrain(data.load('heights.bin'))
+  let meta = TOML.parse(data.load('terrain_mesh.meta.toml'))
+  Terrain(
+    grids,
+    cut_mod.CutCells(
+      data.Tiled('cut_cells.bin'),
+      grids[0].step,
+      (meta.cut_rise, meta.cut_wall_m),
+    ),
+    ground_mod.load(),
+  )
+}
+
+# The terrain load() reads, read once on this thread, when first asked for
+# (about 0.1 s and tens of MB of grids), and shared by all that ask after: a
+# flight's ground (every flight, a restart's too), the landmarks' feet and the
+# street lamps. What a Terrain keeps between calls are caches of its own
+# values, so sharing it changes no answer.
+mut shared_terrain = nil
+
+fn shared() {
+  shared_terrain = shared_terrain ?? load()
+  shared_terrain
+}
+
+export {Terrain, load, shared}

@@ -1,0 +1,10 @@
+# The mouse: its stick (input/mouse.cul) is fixed, its
+# travel and curve not set here; its wheel turns the elevator's trim, rolled
+# toward the player to raise the nose. The player may reverse the wheel on
+# the assignment screen, for a system that turns the wheel's motion round
+# (macOS's natural scrolling, a touchpad's scroll direction), which the game
+# cannot ask every system about. The wheel's row takes no other field.
+name = "Mouse"
+
+[axes]
+trim_rate = { axis = "wheel" }

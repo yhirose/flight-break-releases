@@ -1,0 +1,28 @@
+# Things handed out a few at a time: `left` is how many remain, `read(n)` the
+# next n. A list of them (a test's, or a tile's all at once) is this; others
+# read them as they are asked for (world/data.cul's BuildingReader,
+# render/city.cul's Stood), and what makes something of them a few at a time
+# (render/city.cul's Job, render/dot_squares.cul) takes either.
+
+class Listed {
+  new(@list) {
+    @at = 0
+  }
+
+  get left() {
+    @list.size() - @at
+  }
+
+  read(n) {
+    let out = @list.slice(@at, Math.min(@at + n, @list.size()))
+    @at += out.size()
+    out
+  }
+}
+
+# `things` as Listed hands them out, unless they are handed out so already
+fn reader(things) {
+  type_of(things) == 'Array' ? Listed(things) : things
+}
+
+export {Listed, reader}

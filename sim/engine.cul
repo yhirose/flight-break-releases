@@ -1,0 +1,343 @@
+# The engines an aircraft's table can name: what turns,
+# how fast it follows the throttle, and the thrust and moments it gives.
+#
+# `engine_of(t)` builds the one the table's `[engine] kind` names. Every
+# kind answers the same calls:
+#
+#   run(s, throttle, dt, u, w, qbar, rho, o)
+#                                  one step (Model.step calls it once):
+#                                  advance s.rpm toward where the throttle
+#                                  sets it, with the flow (u, w) through
+#                                  the body (m/s), dynamic pressure `qbar`
+#                                  and density `rho`; returns (thrust along
+#                                  body x in N, and its roll, pitch and yaw
+#                                  moments in N m), and writes the engine's
+#                                  share of its full output into o.power
+#   tail_dq                        what the slipstream adds to the dynamic
+#                                  pressure over the tail's controls, per
+#                                  newton of `run`'s thrust (Pa / N)
+#   steady_rpm(throttle, u, rho)   the rpm `run` settles at (a turbofan's
+#                                  within its take-off thrust's time)
+#   steady_power(throttle, u, rho) the o.power it settles at
+#   mct_throttle(rho)              the lever that asks for the most it may
+#                                  run at for good (a turbofan's MCT; a
+#                                  piston's full: it has no such limit)
+#   rpm_idle, rpm_max              the ends of the rpm's range
+#   rpm_name, rpm_unit             what a cockpit calls the rpm and the unit
+#                                  it writes after the number
+#   kind                           the table's kind: 'piston' or 'turbofan'
+#
+# Every kind keeps its rotation in State.rpm, in the unit of its table's
+# rpm_idle and rpm_max: a propeller's revolutions a minute, a turbofan's fan
+# speed (N1) in percent of its rated speed; a turbofan keeps its take-off
+# thrust's clock in State.takeoff_s as well. The thrust acts along body x at
+# `thrust_z` metres below the CG (negative above it), which pitches the
+# nose with the power.
+
+import envm from './env.cul'
+import units from './units.cul'
+
+let RHO0 = envm.RHO0
+
+# A piston engine turning a fixed-pitch propeller in front of it.
+class PistonProp {
+  new(t) {
+    let e = t.engine
+    let pr = t.propeller
+    @power = e.power
+    # thrust's constants: power x efficiency, and 1 / T_static^3
+    @ua_scale = e.prop_efficiency * @power
+    @ts3 = (1.0 / e.static_thrust) ** 3
+    @prop_drag = e.prop_drag_area
+    @rpm_idle = e.rpm_idle
+    @rpm_max = e.rpm_max
+    @rpm_name = 'RPM'
+    @rpm_unit = ''
+    @rpm_tau = e.rpm_tau
+    @thrust_z = e.thrust_z
+    # what the cockpit hears its periods by (sim/sound.cul); the model never
+    # reads them: a four-stroke's cylinders, the crankshaft's revolutions
+    # to each of the propeller's (the rpm is the propeller's), and the
+    # propeller's blades
+    @kind = 'piston'
+    @cylinders = e.cylinders
+    @gear_ratio = e.gear_ratio
+    @blades = pr.blades
+    @prop_radius = pr.diameter / 2.0
+    @torque_roll = pr.torque_roll
+    # The engine's torque at full throttle at sea level, and the propeller's
+    # torque coefficient CP(J) = cp0 + cp1 J + cp2 J^2: it takes the torque
+    # CP rho n^2 D^5 / 2 pi (n in revolutions a second, J = V / (n D)). cp0
+    # is set so that full throttle standing still balances at the static rpm
+    # and the idling engine's torque (what holds rpm_idle on the ground)
+    # comes with it; cp1 and cp2 scale with it.
+    let diam = pr.diameter
+    let n_static = e.static_rpm / 60.0
+    let n_idle = @rpm_idle / 60.0
+    @q_full = @power / (e.rpm_power * Math.pi / 30.0)
+    @cp0 = 2.0 *
+      Math.pi *
+      @q_full /
+      (RHO0 * diam ** 5 * (n_static ** 2 - n_idle ** 2))
+    @cp1 = @cp0 * pr.torque_j1 / diam
+    @cp2 = @cp0 * pr.torque_j2 / (diam * diam)
+    @cp1_sq = @cp1 * @cp1
+    @cp0_4 = 4.0 * @cp0
+    @q_idle = @cp0 * RHO0 * diam ** 5 * n_idle ** 2 / (2.0 * Math.pi)
+    # 2 pi / D^5: from a torque to the CP rho n^2 it balances
+    @q_to_k = 2.0 * Math.pi / diam ** 5
+    # The slipstream. Momentum theory: far
+    # behind the disc its dynamic pressure is the free stream's and T / A
+    # (A the disc's area). The share of the tail's controls in it,
+    # `tail_in_slipstream`, takes that much more, so the elevator and the
+    # rudder bite harder with the power, and standing still too.
+    let disc = Math.pi * @prop_radius * @prop_radius
+    @tail_dq = pr.tail_in_slipstream / disc
+    # Its swirl: the torque's angular momentum, turning with the slipstream
+    # as a solid body, meets a fin standing on the axis's one side at a
+    # mean angle of Q / (2 q_s A R) with q_s the slipstream's dynamic
+    # pressure; the share of the fin in it turns the nose as a sideslip of
+    # that angle would turn the fin (`cn_beta_fin` of the wing's area and
+    # span), q_s cancelling: a yaw in proportion to the torque, whatever
+    # the speed, the way the swirl pushes the fin's side above the axis.
+    # `swirl_at_fin` is what of that is left at the fin: the share of the
+    # swirl the wing has not taken back (a tractor's wing takes back what
+    # passes over it, not what passes over the fuselage to the fin), times
+    # the mean height above the axis of the fin's area in the slipstream
+    # over a fin's standing wholly above it, R / 2 (how much of the fin is
+    # in it is `tail_in_slipstream`'s). A fin across the axis takes the
+    # swirl on both sides, which
+    # push it opposite ways, so a fin with more of it below the axis is
+    # turned the other way (a negative `swirl_at_fin`).
+    @swirl_yaw = pr.tail_in_slipstream *
+      pr.swirl_at_fin *
+      t.yaw.cn_beta_fin *
+      t.geometry.wing_area *
+      t.geometry.span /
+      (2.0 * disc * @prop_radius)
+    @p_factor_arm = pr.p_factor * @prop_radius
+    # the way it turns seen from the cockpit, which turns the tendencies'
+    # way: 1 clockwise (left-turning), -1 counter-clockwise (right-turning)
+    let cw = pr.clockwise
+    throw "[propeller] needs clockwise = true or false: the way it turns" unless cw ==
+      true ||
+      cw == false
+    @turn = cw ? 1.0 : -1.0
+  }
+
+  # The engine's torque above what idling makes (N m): full throttle's, less
+  # in thinner air (the same fall as the power's), in proportion to the
+  # throttle. The power it delivers is this times the rpm, so a propeller
+  # the air turns faster gives more.
+  torque(throttle, rho) {
+    @q_full *
+      Math.max((rho / RHO0 - 0.12) / 0.88, 0.0) *
+      Math.clamp(throttle, 0.0, 1.0)
+  }
+
+  # The share of the table's power the engine makes with torque `q_net`
+  # above idling at `rpm`.
+  power_share(q_net, rpm) {
+    q_net * rpm * Math.pi / 30.0 / @power
+  }
+
+  # The rpm at which the propeller takes exactly the engine's torque
+  # (`q_net` and what idling makes) with the air `u` m/s along its axis at
+  # density `rho`: the root of cp0 n^2 + cp1 V n + cp2 V^2 = 2 pi Q / (rho
+  # D^5) (see `new`). With the throttle closed in a glide it is where the
+  # air drives the prop as fast as the engine's idling holds it back.
+  balanced_rpm(q_net, u, rho) {
+    let v = Math.max(u, 0.0)
+    let k = @q_to_k * (@q_idle + q_net) / rho
+    let disc = @cp1_sq * v * v + @cp0_4 * (k - @cp2 * v * v)
+    30.0 * (Math.sqrt(disc) - @cp1 * v) / @cp0
+  }
+
+  steady_rpm(throttle, u, rho) {
+    self.balanced_rpm(self.torque(throttle, rho), u, rho)
+  }
+
+  # Full: a piston engine may run at full throttle for good
+  mct_throttle(rho) {
+    1.0
+  }
+
+  steady_power(throttle, u, rho) {
+    self.power_share(
+      self.torque(throttle, rho),
+      self.steady_rpm(throttle, u, rho),
+    )
+  }
+
+  # Thrust along the body x axis (N), with the engine making `share` of the
+  # table's power. A fixed-pitch propeller gives its static thrust standing
+  # still and tends to power x efficiency / speed when fast; 1/T^3 =
+  # 1/T_static^3 + (V / P)^3 joins the two, close to each limit away from
+  # where they meet. The windmilling prop's drag is there as far as the
+  # throttle is closed: the air turning the prop at idle makes no thrust,
+  # only drag.
+  thrust(throttle, share, u, qbar) {
+    let ua = Math.max(u, 0.0) / @ua_scale
+    share / (@ts3 + ua ** 3) ** (1.0 / 3.0) -
+      qbar * @prop_drag * (1.0 - Math.clamp(throttle, 0.0, 1.0))
+  }
+
+  # The rpm follows the rpm the engine's torque and the propeller's balance
+  # at with a lag; the power and the thrust follow the torque. Then the
+  # propeller's turning tendencies, left for one turning clockwise seen
+  # from the cockpit and right for one turning the other way (`@turn`):
+  # torque rolls against the propeller and the slipstream's swirl on the
+  # fin yaws with it (`new`); P-factor (the descending blade's side pulls
+  # harder) yaws with the thrust. P-factor follows the inflow ratio (flow
+  # across the disc / tip speed), not alpha, so it fades as the aircraft
+  # stops. The swirl is the engine's torque above idling's: it grows
+  # with the throttle from none at idle, where the air turns the prop.
+  run(s, throttle, dt, u, w, qbar, rho, o) {
+    let q_net = self.torque(throttle, rho)
+    s.rpm += (self.balanced_rpm(q_net, u, rho) - s.rpm) * dt / @rpm_tau
+    let share = self.power_share(q_net, s.rpm)
+    o.power = share
+    let t = self.thrust(throttle, share, u, qbar)
+    let omega = s.rpm * Math.pi / 30.0
+    let inflow = Math.clamp(w / (omega * @prop_radius), -0.3, 0.3)
+    (
+      t,
+      -@turn * @torque_roll * (@q_idle + q_net),
+      @thrust_z * t,
+      -@turn * (@swirl_yaw * q_net + Math.max(t, 0.0) * @p_factor_arm * inflow),
+    )
+  }
+}
+
+# A turbofan: the fan's rpm (N1) lags toward where the throttle sets it,
+# between idle and full, and the thrust follows it. Idle gives
+# `idle_share` of `max_thrust`, in proportion to the air's density.
+#
+# Full is what the engine's control (its FADEC) allows, the two ratings a
+# flight manual gives: take-off thrust (T/O) for `takeoff_s` seconds, and
+# the maximum continuous thrust (MCT) for ever. Each falls with height its
+# own way (a turbofan is held by its turbine's temperature and its fan's
+# speed, not by the density alone), so the table gives both by pressure
+# altitude, `ratings`: rows of (ft, T/O, MCT), the static thrust at ISA
+# over `max_thrust`. Between the rows the thrust is linear in the density;
+# above the top row it goes with the density. A lever asking for more than
+# MCT runs the T/O clock (State.takeoff_s), and one at MCT or below clears
+# it; once the clock passes `takeoff_s`, the FADEC holds the engine at MCT
+# however far forward the lever is. `steady_rpm` and `steady_power` are
+# the lever's own, within T/O's time.
+#
+# The thrust falls with its Mach number: the air it takes in arrives with
+# the aircraft's speed and leaves it as ram drag. That fall is linear in
+# the Mach number, to `thrust_m04` of the static thrust at Mach 0.4 (Poll
+# and Schumann 2024, eq. 37: 0.97 (0.825 - 0.018 BPR) at sea level; their
+# engines are fitted from Mach 0.2 up, so take-off speeds are a straight
+# line from the static thrust). The speed of sound is ISA's at the density
+# (env.cul).
+class Turbofan {
+  new(t) {
+    let e = t.engine
+    @max_thrust = e.max_thrust
+    @idle_share = e.idle_share
+    @rpm_idle = e.rpm_idle
+    @rpm_max = e.rpm_max
+    @rpm_name = 'N1'
+    @rpm_unit = '%'
+    @rpm_tau = e.rpm_tau
+    @rpm_span = @rpm_max - @rpm_idle
+    @thrust_z = e.thrust_z
+    @thrust_m04 = e.thrust_m04
+    @takeoff_s = e.takeoff_s
+    # its jet leaves under and behind the tail
+    @tail_dq = 0.0
+    @kind = 'turbofan'
+    # the share of the thrust lost per unit of Mach number
+    @lapse_per_mach = (1.0 - @thrust_m04) / 0.4
+    # the ratings' rows: the density, falling row by row, and T/O's and
+    # MCT's static thrust (N)
+    let rows = e.ratings
+    @ratings = rows
+    throw "{t.name}: [engine] ratings has no row" if rows.empty()
+    for i in range(rows.size()) {
+      let r = rows[i]
+      # below sea level ISA's density is sea level's: two rows would meet
+      throw "{t.name}: [engine] ratings start at sea level or above" if r[0] <
+        0.0
+      throw "{t.name}: [engine] ratings must climb row by row" if i > 0 &&
+        r[0] <= rows[i - 1][0]
+      throw "{t.name}: [engine] ratings: T/O under MCT at {r[0]} ft" if r[1] <
+        r[2]
+    }
+    @rho_at = rows.map(|r| envm.isa_density(r[0] * units.FT))
+    @takeoff_at = rows.map(|r| r[1] * @max_thrust)
+    @mct_at = rows.map(|r| r[2] * @max_thrust)
+  }
+
+  # A rating's static thrust (N) at the density `rho`, from its rows `at`.
+  rated(at, rho) {
+    let n = @rho_at.size()
+    return at[0] if rho >= @rho_at[0]
+    for i in range(1, n) {
+      if rho >= @rho_at[i] {
+        let f = (@rho_at[i - 1] - rho) / (@rho_at[i - 1] - @rho_at[i])
+        return at[i - 1] + (at[i] - at[i - 1]) * f
+      }
+    }
+    at[n - 1] * rho / @rho_at[n - 1]
+  }
+
+  # The static thrust (N) at idle, at T/O and at MCT where the density is
+  # `rho`.
+  idle_thrust(rho) {
+    @idle_share * @max_thrust * rho / RHO0
+  }
+
+  takeoff_thrust(rho) {
+    self.rated(@takeoff_at, rho)
+  }
+
+  mct_thrust(rho) {
+    self.rated(@mct_at, rho)
+  }
+
+  # The lever (0 idle .. 1 T/O) that asks for MCT where the density is
+  # `rho`.
+  mct_throttle(rho) {
+    let idle = self.idle_thrust(rho)
+    (self.mct_thrust(rho) - idle) / (self.takeoff_thrust(rho) - idle)
+  }
+
+  steady_rpm(throttle, u, rho) {
+    @rpm_idle + @rpm_span * Math.clamp(throttle, 0.0, 1.0)
+  }
+
+  steady_power(throttle, u, rho) {
+    Math.clamp(throttle, 0.0, 1.0)
+  }
+
+  # o.power is the fan's share of its range above idle, T/O at the top.
+  run(s, throttle, dt, u, w, qbar, rho, o) {
+    let lever = Math.clamp(throttle, 0.0, 1.0)
+    let at_mct = self.mct_throttle(rho)
+    s.takeoff_s = lever > at_mct ? s.takeoff_s + dt : 0.0
+    let set = s.takeoff_s > @takeoff_s ? at_mct : lever
+    s.rpm += (self.steady_rpm(set, u, rho) - s.rpm) * dt / @rpm_tau
+    let x = Math.clamp((s.rpm - @rpm_idle) / @rpm_span, 0.0, 1.0)
+    o.power = x
+    let idle = self.idle_thrust(rho)
+    let mach = Math.max(u, 0.0) / envm.speed_of_sound(rho)
+    let t = Math.max(1.0 - @lapse_per_mach * mach, 0.0) *
+      (idle + (self.takeoff_thrust(rho) - idle) * x)
+    (t, 0.0, @thrust_z * t, 0.0)
+  }
+}
+
+# The engine the table's `[engine] kind` names.
+fn engine_of(t) {
+  match t.engine.kind {
+    'piston' => PistonProp(t),
+    'turbofan' => Turbofan(t),
+    k => throw "{t.name}: no engine of kind '{k}' (piston, turbofan)",
+  }
+}
+
+export {PistonProp, Turbofan, engine_of}

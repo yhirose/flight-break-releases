@@ -1,0 +1,348 @@
+# The blocks the boxes afar are made by:
+# in each tile, the ground the roads and the water leave, cut into blocks,
+# each building put in the block under its outline's vertex average, and each
+# block's way (the way its buildings' edges run) and span along it and
+# across it. Written to
+# world/data/blocks.bin (layout: world/data/README.md); render/city.cul makes
+# a box a block (or a piece of one) from it.
+#
+#   culebra --jit tools/blocks.cul                 every tile, written
+#   culebra --jit tools/blocks.cul --tiles 812,1340
+#                                                  those tiles only, measured
+#                                                  and not written
+#
+# A tile is drawn in the ground images' grid (area.GROUND_PX pixels a side,
+# about 4 m): the roads but tunnels each in a band of its
+# width, at least half a pixel's diagonal to each side, so the band is
+# 8-connected and the ground either side of it does not meet through a
+# corner (render/road_field.cul's least_radius, as the ground images paint
+# them); and the water, by the pixels whose centres lie in its polygons, as
+# the ground images have it, so the banks of a canal or a narrow river are
+# two blocks. The rest is cut into 4-connected pieces. A building whose
+# vertex average falls on a road or the water goes in the piece nearest it.
+# Reads the assets through world/data.cul; the same assets give the same
+# bytes.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import poly from '../world/polygon.cul'
+import fields from '../render/road_field.cul'
+import city from '../render/city.cul'
+import common from './lib/common.cul'
+import tiled from './lib/tiled.cul'
+import notes from './lib/notes.cul'
+import raster from './lib/raster.cul'
+
+let ARGS = Args.parse(
+  Sys.argv,
+  {
+    name: 'blocks',
+    doc: 'cut every tile into the blocks its roads and water leave',
+    args: [
+      {
+        name: 'tiles',
+        type: 'String',
+        default: '',
+        doc: 'only these tiles, comma separated, measured and not written',
+      },
+      {
+        name: 'png',
+        type: 'Bool',
+        default: false,
+        doc: 'with --tiles, draw each tile cut to build/blocks/<tile>.png',
+      },
+    ],
+  },
+)
+
+let TILES = ARGS.tiles.empty()
+  ? area.TILES
+  : ARGS.tiles.split(',').map(|t| to_long(t.trim()))
+let strays = TILES.filter(|k| !area.TILES.contains(k))
+throw "--tiles: {strays} are no tiles of world/area.cul" unless strays.empty()
+
+let SIZE = area.GROUND_PX
+let RES = area.TILE / to_float(SIZE)
+# a pixel of a road or the water, and one not yet given a piece
+let (WALL, FREE) = (-2, -1)
+# how far a building on a road or the water looks for a piece, pixels
+let SEEK = 64
+
+let layers = {roads: data.load('roads.bin'), water: data.load('water.bin')}
+let PARTS = data.BUILDING_FILES.map(data.load)
+
+# Tile k's pixels, WALL on a road or the water, else FREE.
+fn walls(k) {
+  let (ox, oy) = area.tile_origin(k)
+  let oy_top = oy + area.TILE
+  let px = repeat(SIZE * SIZE, FREE)
+  for r in data.roads(layers.roads, k) {
+    # every road parts blocks but a tunnel and a track (the woods' and the
+    # fields', no street the houses stand along)
+    continue if r.tunnel || r.class == data.ROAD_TRACK
+    let half = fields.least_radius(r.width / 2.0, RES)
+    let p = r.pts
+    for i in 0..p.size() / 2 - 1 {
+      fields.band_pixels(SIZE, ox, oy_top, RES, p[2 *
+        i], p[2 * i +
+        1], p[2 * i + 2], p[2 * i + 3], half, 0.0, |j, d| if d <= 0.0 {
+        px[j] = WALL
+      })
+    }
+  }
+  for w in data.polygons(layers.water, k) {
+    let rings = w.rings.map(|ring| raster.project(ring, ox, oy_top, RES))
+    raster.spans(SIZE, SIZE, rings, fn (row, c0, c1) {
+      for col in c0..=c1 {
+        px[row * SIZE + col] = WALL
+      }
+    })
+  }
+  px
+}
+
+# Number the 4-connected pieces of the FREE pixels of `px` in place, 0 up, in
+# the order of their first pixel; returns how many.
+fn pieces(px) {
+  mut n = 0
+  let stack = []
+  for i0 in 0..SIZE * SIZE {
+    continue if px[i0] != FREE
+    px[i0] = n
+    stack.push(i0)
+    while !stack.empty() {
+      let i = stack.pop()
+      let (col, row) = (i % SIZE, i / SIZE)
+      if col > 0 && px[i - 1] == FREE {
+        px[i - 1] = n
+        stack.push(i - 1)
+      }
+      if col + 1 < SIZE && px[i + 1] == FREE {
+        px[i + 1] = n
+        stack.push(i + 1)
+      }
+      if row > 0 && px[i - SIZE] == FREE {
+        px[i - SIZE] = n
+        stack.push(i - SIZE)
+      }
+      if row + 1 < SIZE && px[i + SIZE] == FREE {
+        px[i + SIZE] = n
+        stack.push(i + SIZE)
+      }
+    }
+    n += 1
+  }
+  n
+}
+
+# The piece nearest pixel (col, row) of `px` within SEEK pixels, the nearer
+# by the centres' distance, then the first in the pixels' order; nil if none.
+fn nearest(px, col, row) {
+  mut best = nil
+  mut best_d2 = SEEK * SEEK + 1
+  for r in 1..=SEEK {
+    break if r * r > best_d2
+    for dr in -r..=r {
+      let y = row + dr
+      continue if y < 0 || y >= SIZE
+      let step = dr == -r || dr == r ? 1 : 2 * r
+      mut dc = -r
+      while dc <= r {
+        let x = col + dc
+        if x >= 0 && x < SIZE {
+          let v = px[y * SIZE + x]
+          let d2 = dr * dr + dc * dc
+          if v >= 0 &&
+              (d2 < best_d2 ||
+                best != nil && d2 == best_d2 && y * SIZE + x < best.at) {
+            best = {at: y * SIZE + x, piece: v}
+            best_d2 = d2
+          }
+        }
+        dc += step
+      }
+    }
+  }
+  best?.piece
+}
+
+# Tile k cut into blocks: {record (the packed bytes), buildings, blocks,
+# off (buildings whose vertex average was on a road or the water), lost
+# (those that found no piece within SEEK, a block each)}.
+fn cut(k) {
+  let (ox, oy) = area.tile_origin(k)
+  let oy_top = oy + area.TILE
+  let px = walls(k)
+  pieces(px)
+  # piece -> block, the blocks numbered as their first building comes
+  let block_of = {}
+  let ways = []
+  let numbers = []
+  mut (off, lost) = (0, 0)
+  let reader = data.Buildings(PARTS).reader(k)
+  while reader.left > 0 {
+    for b in reader.read(256) {
+      let p = b.pts
+      let n = p.size() / 2
+      mut (sx, sy) = (0.0, 0.0)
+      for v in 0..n {
+        sx += p[2 * v]
+        sy += p[2 * v + 1]
+      }
+      let col = Math.clamp(
+        to_long(Math.floor((sx / n - ox) / RES)),
+        0,
+        SIZE - 1,
+      )
+      let row = Math.clamp(
+        to_long(Math.floor((oy_top - sy / n) / RES)),
+        0,
+        SIZE - 1,
+      )
+      mut piece = px[row * SIZE + col]
+      if piece < 0 {
+        off += 1
+        piece = nearest(px, col, row)
+      }
+      mut block = 0
+      if piece == nil {
+        lost += 1
+        block = ways.size()
+        ways.push((0.0, 0.0))
+      } else {
+        if !block_of.has(piece) {
+          block_of[piece] = ways.size()
+          ways.push((0.0, 0.0))
+        }
+        block = block_of[piece]
+      }
+      numbers.push(block)
+      let ((c, s), (dc, ds)) = (ways[block], poly.edge_sums(p))
+      ways[block] = (c + dc, s + ds)
+    }
+  }
+  picture(k, px, block_of, numbers) if ARGS.png
+  let steps = ways.map(|(c, s)| data.way_steps(c, s))
+  let record = numbers.empty()
+    ? ''
+    : String.pack('u16', [numbers.size(), ways.size()]) +
+      String.pack('u16', numbers) +
+      String.pack('u16', steps) +
+      String.pack('i16', block_spans(k, numbers, steps))
+  {record, buildings: numbers.size(), blocks: ways.size(), off, lost}
+}
+
+# Each block's span along its way and across it (world/data.cul's
+# tile_blocks): the bounds of its buildings' corners, from the tile's
+# south-west corner, whole metres round them, as [u0, u1, v0, v1, ...].
+fn block_spans(k, numbers, steps) {
+  let (ox, oy) = area.tile_origin(k)
+  let axes = steps.map(|q| {
+    let a = to_float(q) * data.WAY_STEP
+    (Math.cos(a), Math.sin(a))
+  })
+  let bounds = steps.flat_map(|_| [Math.inf, -Math.inf, Math.inf, -Math.inf])
+  let reader = data.Buildings(PARTS).reader(k)
+  mut at = 0
+  while reader.left > 0 {
+    for b in reader.read(256) {
+      let block = numbers[at]
+      at += 1
+      continue if b.pts.empty()
+      let (ux, uy) = axes[block]
+      # the places render/city.cul cuts the block's pieces by
+      let (_, _, _, u0, u1, v0, v1) = city.spans(b.pts, ox, oy, ux, uy)
+      let i = 4 * block
+      bounds[i] = Math.min(bounds[i], u0)
+      bounds[i + 1] = Math.max(bounds[i + 1], u1)
+      bounds[i + 2] = Math.min(bounds[i + 2], v0)
+      bounds[i + 3] = Math.max(bounds[i + 3], v1)
+    }
+  }
+  # a block whose buildings have no corners (none has) spans nothing
+  bounds.enumerate().map(|(i, e)| cond {
+    Math.abs(e) == Math.inf => 0,
+    i % 2 == 0 => Math.floor(e),
+    _ => Math.ceil(e),
+  }).collect()
+}
+
+# Tile k's cut as build/blocks/<tile>.png, to look at: the roads and the
+# water dark, each block in a colour of its own and its buildings darker in
+# it, the pieces no building went in pale.
+fn picture(k, px, block_of, numbers) {
+  let (ox, oy) = area.tile_origin(k)
+  let colour = |b, dim| {
+    let h = (b + 1) * 2654435761 % 4294967296
+    let c = |v| (110 + v % 140) * dim / 4
+    (c(h), c(h >> 8), c(h >> 16))
+  }
+  let img = Scene.Image.new(SIZE, SIZE)
+  for i in 0..SIZE * SIZE {
+    let v = px[i]
+    let (
+      r,
+      g,
+      b,
+    ) = v < 0
+      ? (40, 40, 48)
+      : block_of.has(v) ? colour(block_of[v], 4) : (225, 225, 225)
+    img.pixel(i % SIZE, i / SIZE, r, g, b)
+  }
+  let reader = data.Buildings(PARTS).reader(k)
+  mut at = 0
+  while reader.left > 0 {
+    for bld in reader.read(256) {
+      let (r, g, b) = colour(numbers[at], 3)
+      raster.fill(
+        img,
+        [raster.project(bld.pts, ox, oy + area.TILE, RES)],
+        r,
+        g,
+        b,
+      )
+      at += 1
+    }
+  }
+  FS.mkdir('build/blocks')
+  FS.write("build/blocks/{k:04}.png", img.to_png())
+}
+
+let t0 = Time.monotonic()
+let made = Parallel.map(TILES, fn (k) {
+  let t = Time.monotonic()
+  let r = cut(k)
+  {k, ...r, seconds: Time.monotonic() - t}
+})
+let wall = Time.monotonic() - t0
+let sum = |f| made.map(f).sum()
+let (
+  buildings,
+  blocks,
+  off,
+  lost,
+) = (sum(|m| m.buildings), sum(|m| m.blocks), sum(|m| m.off), sum(|m| m.lost))
+let busy = sum(|m| m.seconds)
+if !ARGS.tiles.empty() {
+  for m in made {
+    println("tile {m.k}: {m.buildings} buildings in {m.blocks} blocks, {m.off} on a road or the water ({m.lost} found no block), {m.seconds:.2f} s")
+  }
+  println("{TILES.size()} tiles, {busy:.1f} s of work, {wall:.1f} s of wall")
+} else {
+  let buckets = tiled.empty()
+  for m in made {
+    buckets[m.k].push(m.record) unless m.record.empty()
+  }
+  FS.write("{common.DATA}/blocks.bin", tiled.pack(buckets))
+  notes.write(
+    'blocks',
+    {
+      source: 'made of roads.bin, water.bin, buildings.bin and buildings_out.bin',
+      buildings,
+      blocks,
+      on_road_or_water: off,
+      found_no_block: lost,
+    },
+  )
+  println("blocks: {buildings} buildings in {blocks} blocks, {off} on a road or the water ({lost} found no block), {FS.stat("{common.DATA}/blocks.bin").size} bytes, {busy:.0f} s of work, {wall:.0f} s of wall")
+}

@@ -1,0 +1,716 @@
+# The clouds on screen (they decorate the sky and never
+# matter to the flight). render/cloudscape.cul bakes a kind of
+# sky.
+#
+# Its cumulus within the far plane stand in the air (render/cloud_field.cul),
+# which the wind at their base carries: a node of its own, moved by how far
+# the air has gone since the flight began (drift). A group of them is a
+# mesh of cards, each an upright quad where its heap stands, facing the eye
+# it was pictured for, its picture in the group's image; the eye passes
+# them, under them and round them, and as it goes round one its group is
+# pictured again on a thread of its own (render/cloud_worker.cul) and put
+# on screen in place of the last. Pictured is a part of the scenery's making
+# (render/budget.cul's: choose, wrong, make and warp): the first making of
+# a sky, and one with no deadline (a shot), pictures every group at once for
+# the eye; a warp pictures every one again. The blocks far off fade away
+# toward the far plane (FADE_M), where the heaps go on, past it, on rings
+# that follow the eye's position, each ring at the far plane, risen by its
+# share of the eye's height, so a heap there is seen as high as it would be
+# where it is: those stay with the eye, as the sky does.
+#
+# A card is the heap seen from where the eye was, flat where the heap
+# stands, so near it the eye would see it turn, stand before it, or pass
+# under and through it: a heap alone some of which is within BODY_M of the
+# eye (cloud_field's near) is drawn as its body too (render/cloud_body.cul,
+# made by the worker), its spheres as meshes cut by its base, over its
+# plate, the face the cut leaves on a mesh on the base. The body
+# stands still in the air, right seen from beside it, under it or in it, and
+# is never pictured again. Its body and its card take each other's place as
+# the eye comes from BODY_M of it to BAND_M nearer (cloud_field's share): a
+# dither the same over the whole of both, each pixel of the body's share
+# showing it and the card's the rest, whatever its distance, so neither
+# shows where both should not; its card is not pictured again while the body
+# is whole. An eye that goes up through the plate into the heap, or into it
+# from the side, sees white, as through fog by its shortest way out of the
+# heap (cloudscape's plate_depth and whiteness), on a sphere round it drawn
+# over all the rest of the picture (graded with it), and clears as it comes
+# out; the flight never knows.
+#
+# A heap's outline thins in dots, its body's and its card's alike, so the
+# swap between them does not jump: each pixel is kept by how squarely the
+# heap faces the eye there (cloudscape's EDGE), the body's spheres by their own normals, what is
+# behind a pixel dropped showing, a card's texel by its alpha, the most of the
+# spheres its line goes into (cloudscape's faced), by the dither the share of
+# the body shown is: either way a pixel stays as squarely as the most of the
+# spheres on its line faces the eye, and a sphere in front of another shows
+# no outline. Where the eye looks toward the sun behind a heap, its card's
+# edge is lit in dots of the sun's light (cloudscape's rim), none with the
+# sun down: the card's, whose facing is the whole line's, so only the heap's
+# outline is lit, not a sphere's in front of another as its body's would
+# be; not on the rings, whose haze is in their tones. Its plate's outline,
+# the flat base, stays sharp.
+#
+# The heaps within the far plane cast their shadows on the ground
+# (render/cloud_shadow.cul), a mesh for each of the field's blocks under the
+# air's node, so they go with the heaps; a block is laid on the ground again
+# as the air carries it, by the making too.
+#
+# Its high sheet is an image of the sky from one elevation to another, put
+# on a band of a sphere `radius` metres out, its columns along the azimuth
+# and its rows along the elevation, following the eye's position, not its
+# turn, so it stays put in the sky as the aircraft turns and banks. The
+# clouds are point sampled, so they keep the pixel grid, and cut out hard.
+#
+#   let clouds = Clouds(view, radius, 'auto', seed, t)  # a kind by its weight, or a kind's name;
+#                                  # t: the time of day it is lit by (render/daytime.cul's of)
+#   clouds.kind                    # the kind shown
+#   clouds.follow(ex, ey, ez)      # every frame, the eye in Scene's axes
+#   clouds.drift(dx, dy)           # every frame, how far the air has gone (world metres)
+#   clouds.shade(terrain, beyond, bias)  # their shadows on world/terrain.cul's
+#                                  # ground and world/far.cul's beyond it, by
+#                                  # the depth bias (render/scenery.cul's)
+#   Budget([..., ('clouds', clouds)])  # pictured, and their shadows laid, by the making
+#   clouds.show('cirrus', 3)       # another sky
+
+import cloudscape from './cloudscape.cul'
+import cloud_field from './cloud_field.cul'
+import cloud_worker from './cloud_worker.cul'
+import cloud_shadow from './cloud_shadow.cul'
+import shadowm from './shadow.cul'
+import budget from './budget.cul'
+import pngw from './png.cul'
+import units from '../sim/units.cul'
+
+# quads round the band: a chord of 360 / 128 degrees stays within a few
+# hundredths of a degree of the circle
+let SEGMENTS = 128
+# the high sheet's draw order: after the sky's dome (-1000)
+let ORDER = -999
+# the heaps of the blocks are whole to FADE_M from the eye, and faded away by
+# the far plane's FAR_M, past which the rings' go on
+let FADE_M = cloudscape.FAR_M - 8000.0
+# a dither as wide as this, metres, is the same share of pixels at any
+# distance the eye sees (shares)
+let WIDE_M = 1e7
+# the white round an eye in a heap: a sphere this wide, metres, past the
+# frame's near plane (render/frame.cul's NEAR), drawn after all the rest
+let MIST_R = 10.0
+let MIST_ORDER = 999
+
+# The fade (gone, whole) of a material's distance_fade that keeps a share
+# `f` of its pixels at any distance the eye sees, or, `rest`, the others
+# (so a pair keeps each pixel once); off when it keeps them all
+fn shares(f, rest) {
+  return (0.0, 0.0) if (rest ? 1.0 - f : f) >= 1.0
+  rest ? ((1.0 - f) * WIDE_M, -f * WIDE_M) : (-f * WIDE_M, (1.0 - f) * WIDE_M)
+}
+
+class Clouds {
+  new(@view, @radius, kind, seed, @time) {
+    @sheet = nil
+    # the rings' nodes: [(rise, node)]
+    @stands = []
+    @kind = nil
+    @seed = seed
+    @at = (0.0, 0.0, 0.0)
+    # the air's node, under which the groups stand, and how far it has gone
+    # (world x, y)
+    @air = view.add_node()
+    @gone = (0.0, 0.0)
+    # the eye the making last chose for, in the air (x, y, z)
+    @eye = (0.0, 0.0, 0.0)
+    @hidden = false
+    # the heaps within the far plane (cloud_field.Field), nil with none;
+    # what pictures them (cloud_worker.painter) and the worker, made when
+    # first asked; the groups' nodes {id: {node, mat}}; the requests sent
+    # and not yet taken; whether a making has pictured them all
+    @field = nil
+    @painter = nil
+    @worker = nil
+    @groups = {}
+    # the heaps drawn as their bodies, {heap id: {node, mats, map
+    # (cloudscape's plate_map), f (the share of it shown)}}, and those asked
+    # of the worker and not yet taken
+    @bodies = {}
+    @asked = {}
+    # the white an eye in a heap sees, the share of it
+    @mist_mat = view
+      .add_material()
+      .unlit()
+      .depth_test(false)
+      .depth_write(false)
+      .fog(false)
+      .casts_shadow(false)
+      .double_sided(true)
+    @mist = view.add_sphere(MIST_R).material(@mist_mat).order(MIST_ORDER).hide()
+    @white = 0.0
+    @out = 0
+    @started = false
+    # the ground the shadows fall on (shade: cloud_shadow.Grids) and the
+    # depth bias they take; the shadows (cloud_shadow.Shadows), nil with
+    # none, and their blocks' nodes {id: {node, mat, uvs, indices}}
+    @ground = nil
+    @bias = nil
+    @shadows = nil
+    @shades = {}
+    @show(kind, seed)
+  }
+
+  get kind() {
+    @kind
+  }
+
+  # Cast the heaps' shadows on `terrain` (world/terrain.cul's Terrain) and
+  # the ground beyond the area `beyond` (world/far.cul's Ground), in front of
+  # them by the depth bias `bias` ((slope, units)), laid by the making from
+  # its next make on.
+  shade(terrain, beyond, bias) {
+    @ground = cloud_shadow.Grids(terrain, beyond)
+    @bias = bias
+    @shadows = @cast()
+  }
+
+  # Hide the clouds (`on` false), or show them again, as they are: the sky
+  # without them, nothing pictured again (a viewer's).
+  visible(on) {
+    @hidden = !on
+    for n in [@sheet, @air] + @stands.map(|(_, n)| n) {
+      continue if n == nil
+      on ? n.show() : n.hide()
+    }
+    @mist_on()
+  }
+
+  # The white round the eye shown as much as it is in a heap, unless the
+  # clouds are hidden
+  mist_on() {
+    @white > 0.0 && !@hidden ? @mist.show() : @mist.hide()
+    @mist.opacity(Math.round(@white * 255.0))
+  }
+
+  # Show the sky `kind` (a kind's name, or 'auto' for one drawn by weight)
+  # for a flight with `seed`, in place of the one shown, at the time it was
+  # made for: its heaps within the far plane pictured by the making's next
+  # make, for the eye it chooses.
+  show(kind, seed) {
+    @take_off()
+    @kind = kind == 'auto' ? cloudscape.pick(seed) : kind
+    @seed = seed
+    let c = cloudscape.kind_of(@kind).get('cumulus', nil)
+    @painter = c == nil ? nil : cloud_worker.painter(@kind, seed, @time.name)
+    if @painter != nil {
+      let (r, g, b) = cloudscape.inside_colour(@painter.lt)
+      @mist_mat.rgb(r, g, b)
+    }
+    let sky = cloudscape.bake(@kind, seed, @time, eddies: @painter?.eddies)
+    @sheet = sky.high == nil ? nil : @band(sky.high)
+    @stands = sky.cards.empty() ? [] : @stand(sky.cards)
+    @field = c == nil
+      ? nil
+      : cloud_field.Field(c, cloudscape.streams(seed).cells)
+    @shadows = @cast()
+    @started = false
+    @visible(!@hidden)
+    let (ex, ey, ez) = @at
+    @follow(ex, ey, ez)
+  }
+
+  # Take the clouds off the view, the air's node with them, and let the
+  # worker go.
+  unload() {
+    @take_off()
+    @view.remove(@air)
+    @view.remove(@mist)
+  }
+
+  # The sky's clouds off the view, the air's node kept for the next, and
+  # the worker let go.
+  take_off() {
+    @view.remove(@sheet) if @sheet != nil
+    for (_, n) in @stands {
+      @view.remove(n)
+    }
+    @clear()
+    @let_worker_go()
+    @sheet = nil
+    @stands = []
+    @field = nil
+    @shadows = nil
+  }
+
+  # The worker gone, and what was asked of it (a new one is made when next
+  # asked)
+  let_worker_go() {
+    @worker?.close()
+    @worker = nil
+    @out = 0
+    @asked = {}
+  }
+
+  # How far the air has gone since the flight began, (dx, dy) world metres
+  # east and north: the wind at the heaps' base times the flight's time.
+  drift(dx, dy) {
+    @gone = (dx, dy)
+    @air.move(dx, 0.0, -dy)
+  }
+
+  # The making (render/budget.cul): the eye at world `eye` (x, y, z) it
+  # pictures for, in the air
+  choose(eye, _fwd) {
+    let (x, y, z) = eye
+    let (dx, dy) = @gone
+    @eye = (x - dx, y - dy, z)
+    @field?.pass(@eye)
+  }
+
+  # a group never on screen is a heap missing from it, as is a block's
+  # shadows never built or laid; a block's shadows the air has carried
+  # LATE_M lie on ground it has long left; one pictured for another look is
+  # a heap a few degrees off, one carried less a shadow a little off the
+  # hills
+  wrong() {
+    return budget.FINER if @field == nil
+    let late = @shadows != nil &&
+      (@shadows.holes(@field.blocks) ||
+        @shadows.behind(@gone) >= cloud_shadow.LATE_M)
+    @field.holes() || late ? budget.WRONG : budget.FINER
+  }
+
+  # The groups and the blocks' shadows the field has let go off the view;
+  # then, the first making of a sky or with no deadline (a shot), every
+  # group due pictured and every block's shadows built here at once, else
+  # the worker's next answer put on screen and what is due asked of it while
+  # there is room and time: the blocks' shadows to build first (a block's
+  # changes as the eye goes into new cells, a few each kilometres), then
+  # the bodies of the heaps near the eye, then the groups, the most wrong
+  # first, but a heap's whose body is whole and will be while one is asked
+  # (PASS_M nearer). Last, the shadows due laid where the air has carried
+  # them (render/cloud_shadow.cul).
+  make(until) {
+    return if @field == nil
+    for id in @field.let_go() {
+      @ungroup(id)
+    }
+    let body = |hid| {
+      let h = @field.heaps[hid]
+      {body: {id: hid, w: h.w, h: h.h, key: h.key}}
+    }
+    let lack = @field.near(@eye).filter(|hid| !@bodies.has(hid))
+    let st = @shadows?.stale(@field.blocks) ?? {build: [], gone: []}
+    for id in st.gone {
+      @shadows.drop(id)
+      @unshade(id)
+    }
+    let build = |id| @shadows.ask(@field.blocks[id], @field.heaps)
+    let all = until == Math.inf || !@started
+    if all {
+      # (a body the worker has yet to answer made here too, its answer
+      # let go when it comes)
+      let reqs = st.build.map(build) +
+        lack.map(body) +
+        @field.due(@eye, every: true).map(|id| @field.ask(id, @eye))
+      for a in cloud_worker.made_here(reqs, @painter) {
+        @take(a)
+      }
+      @started = true
+    } else {
+      # an answer a frame: putting one on screen is a texture and a mesh
+      # sent to the GPU, a millisecond or two, and the worker makes far
+      # fewer than a frame's
+      if @out > 0 {
+        let a = @worker.take()
+        if a != nil {
+          @out -= 1
+          @take(a)
+        }
+      }
+      let room = || @out < cloud_worker.DEPTH && Time.monotonic() < until
+      let send = fn (req) {
+        @worker ??= cloud_worker.Worker(@kind, @seed, @time.name)
+        @worker.send(req)
+        @out += 1
+      }
+      for id in st.build {
+        break unless room()
+        send(build(id))
+      }
+      for hid in lack.filter(|hid| !@asked.has(hid)) {
+        break unless room()
+        @asked[hid] = true
+        send(body(hid))
+      }
+      # (what is due weighed only when one can be asked)
+      if room() {
+        let whole = @bodies
+          .keys()
+          .filter(|hid| cloud_field.share(@bodies[hid].d +
+            cloud_field.PASS_M) >=
+            1.0)
+          .map(|hid| @field.heaps.get(hid, nil)?.group)
+        for id in @field.due(@eye).filter(|id| !whole.contains(id)) {
+          break unless room()
+          send(@field.ask(id, @eye))
+        }
+      }
+    }
+    return if @shadows == nil
+    for id in @shadows.due(@gone, every: until == Math.inf) {
+      let sh = @shades[id]
+      let laid = @shadows.lay(id, @gone, @ground)
+      sh.node.load(
+        laid.positions,
+        sh.indices,
+        uvs: sh.uvs,
+        colours: laid.colours,
+      )
+      sh.node.show()
+    }
+  }
+
+  # the eye jumped: what was on screen taken off at once (a part after one
+  # that makes without a limit is not asked to make that frame), the field
+  # made again for it from nothing and all of it pictured, and every block's
+  # shadows built and laid, at the next make (as at the first), the worker
+  # let go with what was asked of it
+  warp() {
+    @clear()
+    @field?.forget()
+    @shadows = @cast()
+    @let_worker_go()
+    @started = false
+  }
+
+  # The groups' and the shadows' nodes off the view
+  clear() {
+    for id in @groups.keys() {
+      @ungroup(id)
+    }
+    for id in @shades.keys() {
+      @unshade(id)
+    }
+    for hid in @bodies.keys() {
+      @unbody(hid)
+    }
+    @white = 0.0
+    @mist_on()
+  }
+
+  # The answer `a` (render/cloud_worker.cul's) taken: a block's shadows to
+  # lay, or a group's cards on screen.
+  take(a) {
+    cond {
+      a.has('block') => @shade(a),
+      a.has('body') => @embody(a),
+      _ => @put(a),
+    }
+  }
+
+  # The heap's body `a` (render/cloud_worker.cul's) taken, unless the eye
+  # is no longer near it: its spheres' meshes in their image, over its
+  # plate, its image on its mesh at the heights the heap begins at, facing
+  # down; shown in place of its card as near as the eye is (blend).
+  embody(a) {
+    @asked.remove(a.body)
+    return if @bodies.has(a.body) || !@field.heaps.has(a.body)
+    # (one asked for an eye that has since gone)
+    return unless cloud_field.held(@field.apart(a.body, @eye))
+    let h = @field.heaps[a.body]
+    let node = @air.add_node().move(h.x, @field.base_m, -h.y).hide()
+    let under = @material(0.5)
+      .texture(@texture(Scene.Image.from_png(a.plate.png), 'clamp'))
+      .double_sided(false)
+    let pm = a.plate.mesh
+    node.add_mesh().material(under).load(pm.positions, pm.indices, uvs: pm.uvs)
+    # thinned by its spheres' own normals (render/cloud_body.cul)
+    let edge = cloudscape.EDGE
+    let skin = @material(0.5)
+      .edge_fade(edge.gone, edge.whole)
+      .texture(@texture(Scene.Image.from_png(a.skin.png), 'clamp'))
+    for m in a.skin.meshes {
+      node
+        .add_mesh()
+        .material(skin)
+        .load(m.positions, m.indices, uvs: m.uvs, normals: m.normals)
+    }
+    @bodies[a.body] = {
+      node,
+      mats: [under, skin],
+      map: a.map,
+      mut d: Math.inf,
+      mut f: -1.0,
+    }
+  }
+
+  # The heap `hid`'s body off the view, its card whole again
+  unbody(hid) {
+    let b = @bodies.get(hid, nil)
+    return if b == nil
+    b.node.remove()
+    for mat in b.mats {
+      mat.texture(nil)
+    }
+    @bodies.remove(hid)
+    @card(@field.heaps.get(hid, nil)?.group)
+  }
+
+  # The group `id`'s card, if it is a heap alone's, showing what its heap's
+  # body does not
+  card(id) {
+    let g = @groups.get(id, nil)
+    return if g == nil || @field.groups[id].block
+    let f = @bodies.get(@field.groups[id].heaps.keys()[0], nil)?.f ?? 0.0
+    let (gone, whole) = shares(Math.max(f, 0.0), true)
+    g.mat.distance_fade(gone, whole)
+  }
+
+  # Each body as near as the eye is to its heap (cloud_field's apart): let
+  # go once it is no longer held (or its heap gone), else its share
+  # (cloud_field's share) drawn with its card's when it moves; and how white
+  # the eye sees, as deep as it is in the deepest heap it is within the
+  # reach of
+  blend() {
+    let (ex, ey, ez) = @eye
+    @white = 0.0
+    for hid in @bodies.keys() {
+      let b = @bodies[hid]
+      let h = @field.heaps.get(hid, nil)
+      let d = h == nil ? Math.inf : @field.apart(hid, @eye)
+      if !cloud_field.held(d) {
+        @unbody(hid)
+        continue
+      }
+      b.d = d
+      if d == 0.0 {
+        let (x, y, z) = (ex - h.x, ez - @field.base_m, h.y - ey)
+        @white = Math.max(
+          @white,
+          cloudscape.whiteness(cloudscape.plate_depth(b.map, (x, y, z))),
+        )
+      }
+      let f = cloud_field.share(d)
+      continue if f == b.f
+      b.f = f
+      f > 0.0 ? b.node.show() : b.node.hide()
+      let (gone, whole) = shares(f, false)
+      for mat in b.mats {
+        mat.distance_fade(gone, whole)
+      }
+      @card(h.group)
+    }
+    @mist_on()
+  }
+
+  # The block's shadows `a` (render/cloud_shadow.cul's built) taken, unless
+  # stale: its image on its node's material, its mesh's texture coordinates
+  # and triangles kept for its laying, which is due at once.
+  shade(a) {
+    let b = @shadows.take(a)
+    return if b == nil
+    let tex = shadowm.texture(@view, Scene.Image.from_png(b.png))
+    if !@shades.has(a.block) {
+      # seen from above only (each piece turns its face up): from under
+      # one, an eye low in a hollow under a piece spanning it, it would
+      # darken what lies behind it, the sky too
+      let mat = shadowm.material(@view, tex, @bias, both: false)
+      let (ox, oy) = a.middle
+      let node = @air.add_mesh().material(mat).move(ox, 0.0, -oy)
+      node.hide()
+      @shades[a.block] = {node, mat, mut uvs: nil, mut indices: nil}
+    }
+    let sh = @shades[a.block]
+    sh.mat.texture(tex)
+    sh.uvs = b.uvs
+    sh.indices = b.indices
+  }
+
+  # The group `id`'s cards off the view
+  ungroup(id) {
+    let g = @groups.get(id, nil)
+    return if g == nil
+    g.node.remove()
+    g.mat.texture(nil)
+    @groups.remove(id)
+  }
+
+  # The shadows of the block `id` off the view
+  unshade(id) {
+    let sh = @shades.get(id, nil)
+    return if sh == nil
+    sh.node.remove()
+    sh.mat.texture(nil)
+    @shades.remove(id)
+  }
+
+  # The heaps' shadows, or nil with no ground given, no heap, or the sun
+  # too low or down
+  cast() {
+    return nil if @ground == nil ||
+      @field == nil ||
+      !cloud_shadow.falls(@time.light)
+    cloud_shadow.Shadows(@time.light, @field.base_m)
+  }
+
+  # The answer `a` (render/cloud_worker.cul's) on screen, unless stale: its
+  # group's mesh and image, in place of the last.
+  put(a) {
+    let m = @field.put(a)
+    return if m == nil
+    if !@groups.has(m.group) {
+      let mat = @card_material()
+      let r = cloudscape.rim(@time.light)
+      mat.rim(r.way[0], r.way[1], r.way[2], r.rgb[0], r.rgb[1], r.rgb[2], r.k)
+      # (the heaps alone are within ALONE_M, never near the fade)
+      if @field.groups[m.group].block {
+        mat.distance_fade(cloudscape.FAR_M, FADE_M)
+      }
+      let node = @air.add_mesh().material(mat).culling(false)
+      @groups[m.group] = {node, mat}
+      @card(m.group)
+    }
+    let g = @groups[m.group]
+    let tex = @texture(Scene.Image.from_png(a.png), 'clamp')
+    g.mat.texture(tex)
+    let (ox, oy) = m.origin
+    g.node.load(m.positions, m.indices, uvs: m.uvs).move(ox, 0.0, -oy)
+  }
+
+  # Put the clouds round the eye at (ex, ey, ez), in Scene's axes: the band
+  # on it, and the rings under it, each risen by its share of the eye's
+  # height.
+  follow(ex, ey, ez) {
+    @at = (ex, ey, ez)
+    @blend() if @field != nil
+    @mist.move(ex, ey, ez)
+    @sheet.move(ex, ey, ez) if @sheet != nil
+    for (rise, n) in @stands {
+      n.move(ex, ey * rise, ez)
+    }
+  }
+
+  # A point-sampled texture of the image `img` (a Scene.Image).
+  texture(img, wrap) {
+    @view.texture(img, false, true).filter('point').wrap(wrap)
+  }
+
+  # A material that keeps the texels whose alpha is at least `cutout` (0 to
+  # 1) and cuts out the rest; its texture given after.
+  material(cutout) {
+    @view
+      .add_material()
+      .unlit()
+      .cutout(cutout)
+      .casts_shadow(false)
+      .double_sided(true)
+  }
+
+  # A material for cards pictured by cloudscape (picture_of), whose texels'
+  # alpha is the facing (faced): thinned toward a heap's outline by it
+  # (cloudscape's EDGE); its texture given after.
+  card_material() {
+    @material(0.5).edge_fade(
+      cloudscape.EDGE.gone,
+      cloudscape.EDGE.whole,
+      alpha: true,
+    )
+  }
+
+  # A mesh node of `positions`, `uvs` and `indices` (flat lists), in `mat`.
+  mesh(positions, uvs, indices, mat) {
+    let m = @view.add_mesh()
+    m.load(
+      String.pack('f32', positions),
+      String.pack('u16', indices),
+      uvs: String.pack('f32', uvs),
+    )
+    m.material(mat).culling(false)
+  }
+
+  # The node of the high sheet `l`: its image on the band from l.e0 to l.e1,
+  # a vertex row every degree, behind all but the dome. Scene's axes are x
+  # east, y up, z south (render/space.cul).
+  band(l) {
+    let mat = @material(0.5)
+      .texture(@texture(Scene.Image.from_png(pngw.image(l)), 'repeat'))
+      .fog(false)
+      .depth_write(false)
+    let n = to_long(Math.ceil(l.e1 - l.e0))
+    let es = range(n + 1).map(|k| Math.min(l.e0 + k, l.e1)).collect()
+    let (positions, uvs, indices) = ([], [], [])
+    for e in es {
+      let (up, out) = (Math.sin(e * units.D2R), Math.cos(e * units.D2R))
+      let v = (l.e1 - e) / (l.e1 - l.e0)
+      for s in range(SEGMENTS + 1) {
+        let a = s * 2.0 * Math.pi / SEGMENTS
+        positions.extend([
+          @radius * out * Math.sin(a),
+          @radius * up,
+          -@radius * out * Math.cos(a),
+        ])
+        uvs.extend([to_float(s) / SEGMENTS, v])
+      }
+    }
+    for k in range(n) {
+      for s in range(SEGMENTS) {
+        let (lo, hi) = (k * (SEGMENTS + 1) + s, (k + 1) * (SEGMENTS + 1) + s)
+        indices.extend([lo, hi, hi + 1, lo, hi + 1, lo + 1])
+      }
+    }
+    @mesh(positions, uvs, indices, mat).order(ORDER)
+  }
+
+  # The nodes of the rings' cards `cs` (farthest first, as cloudscape bakes
+  # them): [(rise, node)], one for each ring that holds any, whose node
+  # rises by the share `rise` of the eye's height (the cards' `place`), so a
+  # heap there is seen at the height it would be seen at where it is. Each
+  # card is one quad of its picture's texels from the atlas, where it
+  # stands, in metres round the node's origin. The rings all stand at one
+  # radius, so they are drawn in order, the farthest first, before the heaps
+  # within the far plane, writing no depth: each covers the farther, and the
+  # heaps within, drawn after, cover them all, however near the depth.
+  stand(cs) {
+    let pics = cs.map(|c| c.pic)
+    let atlas = cloudscape.atlas(pics)
+    let tex = @texture(Scene.Image.from_png(pngw.image(atlas)), 'clamp')
+    let mat = @card_material().texture(tex).depth_write(false)
+    let size = (to_float(atlas.w), to_float(atlas.h))
+    # the node of the cards `ks` (indices into cs)
+    let quads = fn (ks) {
+      let (positions, uvs) = ([], [])
+      for k in ks {
+        let (c, p) = (cs[k], pics[k])
+        # out toward the heap
+        let a = c.az * units.D2R
+        let scale = c.s * c.place.scale
+        let foot = c.place.foot + p.lo * c.place.scale
+        cloudscape.card_quad(
+          positions,
+          uvs,
+          (Math.sin(a) * c.place.d, -Math.cos(a) * c.place.d),
+          c.az,
+          p.w * scale / 2.0,
+          foot,
+          foot + p.h * scale,
+          atlas.at[k],
+          (p.w, p.h),
+          size,
+        )
+      }
+      @mesh(positions, uvs, cloudscape.card_indices(ks.size()), mat)
+    }
+    # the cards of each ring: farthest first, the cards of a ring come
+    # together, the farthest ring's first
+    let runs = []
+    for k in range(cs.size()) {
+      if runs.empty() || cs[runs[-1][0]].ring != cs[k].ring {
+        runs.push([])
+      }
+      runs[-1].push(k)
+    }
+    range(runs.size()).map(fn (n) {
+      let ks = runs[n]
+      (cs[ks[0]].place.rise, quads(ks).order(n - runs.size()))
+    }).collect()
+  }
+}
+
+export {Clouds}

@@ -1,0 +1,435 @@
+# The heaps within the far plane, where they are in the air, and when each
+# is pictured again. Makes values only:
+# render/cloud_worker.cul pictures the heaps, render/clouds.cul puts them
+# on screen.
+#
+# The air the wind at the heaps' base carries is a frame of its own: a heap
+# stands still in it, and the eye goes through it (render/clouds.cul gives
+# the eye in it: the world's, less how far the air has gone since the
+# flight began). The heaps are made a cell of the air at a time
+# (cloudscape.cell_heaps), the cells within FAR_M of the eye, and let go a
+# cell past it; which heaps the eye wants is looked over each PASS_M it goes
+# through the air (pass).
+#
+# A heap is pictured as the eye sees it (cloudscape.look_at), on a card
+# facing the eye, and pictured again once the eye has gone round it or up or
+# down by DEG, or nearer or farther by SCALE of its texels (wrong): a heap 3
+# km off, passed at 60 m/s, every second or two; one 30 km off, every half
+# minute. The cards are drawn in groups, a mesh and an image each: a heap
+# within ALONE_M of the eye alone, as its picture changes the most often and
+# is the largest; the farther heaps of a block of BLOCK x BLOCK cells
+# together, whose pictures change seldom and are small. A group is pictured
+# again whole, but each of its heaps whose look has not gone wrong keeps the
+# look it was pictured for, and its picture (the worker keeps it).
+#
+# Which groups are due is weighed in turns: the heaps alone every call, the
+# blocks a share of them a call (SLICES), so the weighing costs a few hundred
+# heaps a frame however many the sky holds.
+#
+#   let f = Field(c, key)            # a kind's cumulus; cloudscape.streams' cells
+#   f.pass((x, y, z))                # every frame: the eye in the air
+#   f.let_go()                       # the groups let go since asked: their ids
+#   f.holes()                        # whether a group with heaps was never pictured
+#   for id in f.due((x, y, z)) {     # the groups to picture again, the most wrong first
+#                                    # (every: true, all weighed: no deadline)
+#     let req = f.ask(id, (x, y, z)) # {group, serial, heaps: [{id, w, h, key, look}], gone}
+#   }
+#   f.put(answer)                    # the worker's answer: a mesh (cards), or nil when stale
+#   f.forget()                       # a warp: every cell let go, made again at the next pass
+#   f.blocks                         # {id: {id, middle, heaps, made}}: the heaps made, by block
+
+import cloudscape from './cloudscape.cul'
+import cumulus from './cumulus.cul'
+import detail from './detail.cul'
+import geo from '../world/geo.cul'
+import units from '../sim/units.cul'
+
+let FAR_M = cloudscape.FAR_M
+let CELL_M = cloudscape.CELL_M
+# how far the eye goes through the air between two looks over the heaps it
+# wants: a heap past FAR_M by as much is faded away (render/clouds.cul)
+let PASS_M = 250.0
+# a heap nearer than ALONE_M is drawn alone, and goes back to its block past
+# LEAVE of it, so one at the edge does not go to and fro
+let ALONE_M = 8000.0
+let LEAVE = 1.15
+# a heap alone some of which is within BODY_M of the eye is drawn as its
+# body (render/cloud_body.cul), its card past it (render/clouds.cul), the
+# one coming in for the other over the BAND_M metres within it (share); its
+# body is kept to LEAVE past it (held), where it is always alone (asserted
+# in its test)
+let BODY_M = 3000.0
+let BAND_M = 500.0
+# the cells a side of a block
+let BLOCK = 4
+# a heap is pictured again once the eye has gone round it, up or down by
+# DEG degrees, or its texels have grown or shrunk by SCALE
+let DEG = 3.0
+let SCALE = 1.15
+# a heap of a group asked again is pictured anew once it is this share of
+# the way to wrong (ask)
+let AHEAD = 0.5
+# the blocks are weighed a SLICES-th of them a call
+let SLICES = 8
+
+# How wrong the look `was` is for a heap the eye sees as `now` (look_at's):
+# 1 where it is to be pictured again, more the more wrong
+fn wrong(was, now) {
+  let turn = Math.abs(geo.diff_deg(now.az, was.az))
+  let tilt = Math.abs(now.pitch - was.pitch) * units.R2D
+  let grown = Math.abs(Math.log(cloudscape.look_texel_m(now.d) /
+    cloudscape.look_texel_m(was.d)))
+  Math.max(Math.max(turn, tilt) / DEG, grown / Math.log(SCALE))
+}
+
+# How far the cell (i, j) is from (x, y): from its nearest point
+fn cell_off(i, j, x, y) {
+  detail.distance((x, y, 0.0), i * CELL_M, j * CELL_M, CELL_M)
+}
+
+# A block's id and middle, of the cell (i, j)
+fn block_of(i, j) {
+  let bi = to_long(Math.floor(to_float(i) / BLOCK))
+  let bj = to_long(Math.floor(to_float(j) / BLOCK))
+  let side = BLOCK * CELL_M
+  ("b:{bi}:{bj}", ((bi + 0.5) * side, (bj + 0.5) * side))
+}
+
+class Field {
+  # `c` a kind's cumulus (render/art/clouds.toml), `key` the stream its
+  # cells draw from (cloudscape.streams' cells)
+  new(@c, @key) {
+    # the cells made: {"i:j": [heap ids]}
+    @cells = {}
+    # the heaps made: {id: {id, x, y, w, h, key, cell, group (its group's
+    # id, nil while past FAR_M), look (pictured for, nil: never)}}
+    @heaps = {}
+    # the groups: {id: {id, origin (x, y), heaps ({id: true}), block (a
+    # block's, not a heap alone), serial (the last asked, 0 none), shown
+    # (the serial on screen, 0 none), changed (its heaps have changed since
+    # asked), looks (the heaps' looks asked: {id: look_at's}), wrong (as last
+    # weighed)}}
+    @groups = {}
+    # the blocks of the cells made, whatever the eye (their heaps' shadows
+    # are laid a block at a time: render/cloud_shadow.cul): {id: {id,
+    # middle (x, y), heaps ({id: true}), made (the field's change its heaps
+    # last changed at: a block let go and made again is not the same)}}
+    @blocks = {}
+    @changes = 0
+    # the eye the heaps were last looked over for
+    @passed = nil
+    @serial = 0
+    # the heaps let go since the last ask, and the groups
+    @gone = []
+    @dropped = []
+    # the next slice of the blocks weighed
+    @slice = 0
+  }
+
+  get groups() {
+    @groups
+  }
+
+  get heaps() {
+    @heaps
+  }
+
+  get blocks() {
+    @blocks
+  }
+
+  # the heaps' base, metres up
+  get base_m() {
+    @c.base_m
+  }
+
+  # The eye at (x, y, z) in the air: once it has gone PASS_M since the last
+  # look, the cells within FAR_M made, those past FAR_M + CELL_M let go, and
+  # each heap put in the group it wants (none past FAR_M).
+  pass((x, y, _)) {
+    if @passed != nil {
+      let (px, py) = @passed
+      return if (x - px) * (x - px) + (y - py) * (y - py) < PASS_M * PASS_M
+    }
+    @passed = (x, y)
+    let (i0, j0) = cloudscape.cell_of(x - FAR_M, y - FAR_M)
+    let (i1, j1) = cloudscape.cell_of(x + FAR_M, y + FAR_M)
+    for j in j0..j1 + 1 {
+      for i in i0..i1 + 1 {
+        let id = "{i}:{j}"
+        if !@cells.has(id) && cell_off(i, j, x, y) <= FAR_M {
+          @make_cell(i, j)
+        }
+      }
+    }
+    for id in @cells.keys() {
+      let (i, j) = @cell_place(id)
+      @drop_cell(id) if cell_off(i, j, x, y) > FAR_M + CELL_M
+    }
+    for h in @heaps.values() {
+      let d = Math.sqrt((h.x - x) * (h.x - x) + (h.y - y) * (h.y - y))
+      let alone = h.group == "h:{h.id}"
+      let want = d > FAR_M
+        ? nil
+        : d < ALONE_M * (alone ? LEAVE : 1.0) ? "h:{h.id}" : h.block
+      @regroup(h, want) if want != h.group
+    }
+  }
+
+  # (i, j) of the cell `id` ("i:j")
+  cell_place(id) {
+    let (i, j) = id.split_once(':')
+    (to_long(i), to_long(j))
+  }
+
+  make_cell(i, j) {
+    let hs = cloudscape.cell_heaps(@c, @key, i, j)
+    let (block, middle) = block_of(i, j)
+    @cells["{i}:{j}"] = hs.map(|h| h.id)
+    return if hs.empty()
+    if !@blocks.has(block) {
+      @blocks[block] = {id: block, middle, heaps: {}, mut made: 0}
+    }
+    let b = @blocks[block]
+    @changes += 1
+    b.made = @changes
+    for h in hs {
+      @heaps[h.id] = {...h, block, middle, mut group: nil, mut look: nil}
+      b.heaps[h.id] = true
+    }
+  }
+
+  drop_cell(id) {
+    for hid in @cells[id] {
+      let h = @heaps[hid]
+      @regroup(h, nil)
+      let b = @blocks[h.block]
+      b.heaps.remove(hid)
+      @changes += 1
+      b.made = @changes
+      @blocks.remove(b.id) if b.heaps.empty()
+      @heaps.remove(hid)
+      @gone.push(hid)
+    }
+    @cells.remove(id)
+  }
+
+  # The heap `h` out of its group and into the group `want` (nil: none),
+  # made if it is not; a group left with no heap is let go.
+  regroup(h, want) {
+    if h.group != nil {
+      let g = @groups[h.group]
+      g.heaps.remove(h.id)
+      g.changed = true
+      if g.heaps.empty() {
+        @groups.remove(g.id)
+        @dropped.push(g.id)
+      }
+    }
+    h.group = want
+    return if want == nil
+    if !@groups.has(want) {
+      let block = want.starts_with('b:')
+      let origin = block ? h.middle : (h.x, h.y)
+      @groups[want] = {
+        id: want,
+        origin,
+        heaps: {},
+        block,
+        mut serial: 0,
+        mut shown: 0,
+        mut changed: true,
+        mut looks: nil,
+        mut wrong: Math.inf,
+      }
+    }
+    let g = @groups[want]
+    g.heaps[h.id] = true
+    g.changed = true
+  }
+
+  # The groups let go since this was last asked: their ids
+  let_go() {
+    let out = @dropped
+    @dropped = []
+    out
+  }
+
+  # Whether a group with heaps has never been on screen
+  holes() {
+    @groups.values().any(|g| g.shown == 0)
+  }
+
+  # How far the eye at (x, y, z) (in the air) is from the heap `hid`'s
+  # reach (cumulus.extent's: its side of its middle, from its base up to its
+  # top), metres: 0 within it.
+  apart(hid, (x, y, z)) {
+    let h = @heaps[hid]
+    let (side, top) = cumulus.extent(h.w, h.h)
+    let (dx, dy) = (h.x - x, h.y - y)
+    let across = Math.max(Math.sqrt(dx * dx + dy * dy) - side, 0.0)
+    let up = Math.max(Math.max(@c.base_m - z, z - @c.base_m - top), 0.0)
+    Math.sqrt(across * across + up * up)
+  }
+
+  # The heaps alone within BODY_M of the eye at `eye` (in the air: apart),
+  # their ids: those to be drawn as their bodies (render/clouds.cul).
+  near(eye) {
+    @groups
+      .values()
+      .filter(|g| !g.block)
+      .flat_map(|g| g.heaps.keys())
+      .filter(|hid| @apart(hid, eye) < BODY_M)
+      .collect()
+  }
+
+  # How the eye at (x, y, z) sees the heap `h`
+  look(h, (x, y, z)) {
+    cloudscape.look_at(@c, h.x, h.y, x, y, z)
+  }
+
+  # How wrong the group `g` is for the eye `eye`: Math.inf when its heaps
+  # have changed since it was asked (or it was never asked), else the most
+  # wrong of its heaps' looks (wrong); 0 while an answer is due, unchanged
+  weigh(g, eye) {
+    return Math.inf if g.changed
+    return 0.0 if g.serial != g.shown
+    mut most = 0.0
+    for hid in g.heaps.keys() {
+      let h = @heaps[hid]
+      most = Math.max(
+        most,
+        h.look == nil ? Math.inf : wrong(h.look, @look(h, eye)),
+      )
+    }
+    most
+  }
+
+  # The groups to picture again for the eye at (x, y, z) (in the air), the
+  # most wrong first, the nearer first among those as wrong: the heaps alone
+  # weighed now, the blocks as last weighed in their turn (`every`: all of
+  # them now, for a making with no deadline).
+  due(eye, *, every = false) {
+    let blocks = @groups.values().filter(|g| g.block).collect()
+    for k in range(blocks.size()) {
+      let g = blocks[k]
+      g.wrong = @weigh(g, eye) if every || g.changed || k % SLICES == @slice
+    }
+    @slice = (@slice + 1) % SLICES
+    let (x, y, _) = eye
+    let off = |g| {
+      let (ox, oy) = g.origin
+      (ox - x) * (ox - x) + (oy - y) * (oy - y)
+    }
+    @groups.values().map(fn (g) {
+      g.wrong = @weigh(g, eye) unless g.block
+      g
+    }).filter(|g| g.wrong >=
+      1.0).collect().sorted_by(|g| (-g.wrong, off(g))).map(|g| g.id)
+  }
+
+  # The request that pictures the group `id` again for the eye at (x, y, z)
+  # (in the air): {group, serial, heaps: [{id, w, h, key, look}], gone (the
+  # heaps let go since the last ask, whose pictures the worker forgets)}.
+  # Each heap's look as it was pictured for, unless that has gone AHEAD of
+  # the way to wrong for the eye, or it was never pictured; the eye's now:
+  # the heaps of a group go wrong one after another as the eye goes, and
+  # those near it are pictured with the one that is, not each in a request
+  # of its own.
+  ask(id, eye) {
+    let g = @groups[id]
+    @serial += 1
+    g.serial = @serial
+    g.changed = false
+    g.wrong = 0.0
+    let looks = {}
+    let heaps = []
+    for hid in g.heaps.keys() {
+      let h = @heaps[hid]
+      let now = @look(h, eye)
+      let look = h.look == nil || wrong(h.look, now) >= AHEAD ? now : h.look
+      looks[hid] = look
+      heaps.push({id: hid, w: h.w, h: h.h, key: h.key, look})
+    }
+    g.looks = looks
+    let gone = @gone
+    @gone = []
+    {group: id, serial: @serial, heaps, gone}
+  }
+
+  # Every cell let go as the eye's going lets one go (its heaps' pictures
+  # forgotten by the worker, its groups let go), so that the next pass
+  # makes the field as from nothing, whatever it held (the cells a cell past
+  # the far plane, the heaps alone up to LEAVE past ALONE_M): a warp, after
+  # which a picture is its own, whatever was drawn before it. An
+  # answer asked before is stale (serials and changes go on counting).
+  forget() {
+    for id in @cells.keys() {
+      @drop_cell(id)
+    }
+    @passed = nil
+  }
+
+  # The answer `a` (render/cloud_worker.cul's: {group, serial, w, h, png,
+  # cards: [{id, w, h, lo, s, at}]}) put on its group: its cards' mesh,
+  # {group, origin (x, y), count, positions, uvs, indices (packed)}; nil when
+  # its group is let go or asked again since.
+  put(a) {
+    let g = @groups.get(a.group, nil)
+    return nil if g == nil || a.serial != g.serial
+    g.shown = a.serial
+    let (ox, oy) = g.origin
+    # farthest first from the eye they were asked for: in a mesh, tens of
+    # kilometres out the depth buffer cannot tell apart cards some 60 m from
+    # each other, and at a tie Scene's depth test (less or equal) lets the
+    # one drawn last keep the pixel, so the nearer stays in front
+    # (a heap gone to another group since, or let go, is not its)
+    let cards = a
+      .cards
+      .filter(|cd| g.heaps.has(cd.id))
+      .map(|cd| (cd, g.looks[cd.id]))
+      .sorted_by(|(_, l)| -l.d)
+    let atlas = (to_float(a.w), to_float(a.h))
+    let (positions, uvs) = ([], [])
+    for (cd, look) in cards {
+      let h = @heaps[cd.id]
+      h.look = look
+      let foot = look.base + cd.lo
+      cloudscape.card_quad(
+        positions,
+        uvs,
+        (h.x - ox, -(h.y - oy)),
+        look.az,
+        cd.w * cd.s / 2.0,
+        foot,
+        foot + cd.h * cd.s,
+        cd.at,
+        (cd.w, cd.h),
+        atlas,
+      )
+    }
+    let indices = cloudscape.card_indices(cards.size())
+    {
+      group: g.id,
+      origin: (ox, oy),
+      count: cards.size(),
+      positions: String.pack('f32', positions),
+      uvs: String.pack('f32', uvs),
+      indices: String.pack('u16', indices),
+    }
+  }
+}
+
+# The share of a heap alone's body an eye `d` metres from it (Field's
+# apart) sees, the rest its card's: none from BODY_M, whole BAND_M nearer
+fn share(d) {
+  Math.clamp((BODY_M - d) / BAND_M, 0.0, 1.0)
+}
+
+# Whether a heap's body is kept for an eye `d` metres from it (Field's
+# apart): to LEAVE past BODY_M, so one at the edge is not made to and fro
+fn held(d) {
+  d < BODY_M * LEAVE
+}
+
+export {Field, ALONE_M, BODY_M, BAND_M, LEAVE, DEG, PASS_M, SLICES, share, held}

@@ -1,0 +1,36 @@
+args = []
+culebra = "culebra 0.10.1-48-g979354f0 (vm+jit)"
+machine = "Darwin arm64"
+rewrites = []
+tool = "tools/heights.cul"
+
+[cache]
+
+[code]
+"sim/units.cul" = "c037b8bb72dccf856cfdb1312ec5be9391bb114447919188d420ed5645a63a96"
+"tools/heights.cul" = "b4d65ce14dd75b5981a661f81c37fab969ec37d15be5d5ecc224976f15e880eb"
+"tools/lib/clip.cul" = "f76349494d0a7cc808674fa33e0e2eff2dba8955b3702de4f98c5036961a0a33"
+"tools/lib/common.cul" = "52e42d4ec01957dc542163ada77695b72a232be2da80ba3b83b1cdb689dc05a9"
+"tools/lib/grids.cul" = "5b33b0ed5c00bce6624cbe3b0b294d277bc4163fc387d0f02373ebc246dd46de"
+"tools/lib/notes.cul" = "db7e2f6ef864e02eb6e0e8d8132d429e29c6f10bbb8b09025e7aa3ddb3df536e"
+"world/airports.cul" = "442053b00eb15ced0fd63bcd2ae9d1063291ebdf2cae1b0bc5f01346c4f898e7"
+"world/area.cul" = "20c59ca119ab7435bfaf800b5de00bd9f967e9c15f56e2a18a60f417163624b7"
+"world/data.cul" = "6d19b5a05e549901eb0b16708729da3497c6649b373d27dfef8c989606a37ec7"
+"world/data_dir.cul" = "d1c5cd19bce7562a6b252ec842eb2ec005a5ab717530c18fb2f306ac09f217ca"
+"world/geo.cul" = "f22d2b51c8947752f4460526f7c6d150f302652f208f74d3e161b2bd2e38e365"
+"world/markings.cul" = "3ade43ea9c97d3e1ef12622954c9332ed814b6ed9895e597de4c1073df0c1804"
+"world/polygon.cul" = "63aaefd19418f19843bd15236db0c8093b424f8d70da2c82fa300663bb614e06"
+"world/runways.cul" = "720f3b6c1dfcc1510ce894d8e2addc6d18fe693c28f746f9b4e56014d3bb4eaf"
+"world/surfaces.cul" = "84d132092719a952b6fa437da396b7dcad3c7f4f757d2be934fca7359322ca72"
+
+[inputs]
+"world/data/pavement.bin" = "6b8cced4fbe6ba1a2a5bb72b36dba663d3c3531f"
+"world/data/rofa.toml" = "toml cff52f624cf3df4574b10ef7dd39f66e62bbec3012ffbbf9e6cc85085300730d"
+"world/data/runways.toml" = "toml 646a734dd304add4a530e66cca323d71f915235ba2bf51dab7a96b7344790ec0"
+"world/data/surfaces.bin" = "8eb04b68678b9326837d69f6d50f81e9bf8b94d9"
+"world/data/terrain.bin" = "4767a85f6e62e48d8d1031c08cab412e84476be2"
+"world/data/water.bin" = "a0cfffec4010461b4b823c4ffc6f9d604d254612"
+
+[outputs]
+"world/data/heights.bin" = "c65f4512fb3ebb452a2783fffa42f1c2b5d85aa2"
+"world/data/heights.meta.toml" = "toml 7af0a278a4db9f9f52c3c21999b6bb120522ca9f271347a0b1b3fcc558c6e253"

@@ -1,0 +1,844 @@
+# Bake the ground of every tile into an image: what is under the buildings
+# and around the roads. The land and the parks give the base, painted in
+# materials (render/art/ground.toml, tools/lib/ground_base.cul) by noise fixed
+# to the plane; over it go rows of roofs where the city has no footprints, the
+# streams, the roads, the
+# street trees, the water and the bridges, in the order bake() draws them
+# (which goes under what is the point of that order). The shore is the water
+# polygons', never the terrain's 0 to 2 m. Written to
+# world/data/ground/<tile>.png, indexed (tools/lib/png.cul).
+#
+#   culebra --vm tools/bake.cul ground  (just update runs it, when the store
+#                                      has no set of the checkout as it is)
+#   culebra --jit tools/ground.cul --tiles 812,1340
+#                                      those tiles only, over the images there:
+#                                      to look at a change of the art before
+#                                      the whole bake (the far images and the
+#                                      store stay as they were)
+#
+# Each image is area.GROUND_PX pixels a side for the 2 km tile of
+# world/area.cul (north up, row 0 is the tile's north edge), every pixel a
+# palette colour or a shade inside a family (render/art/ground.toml: a mix of
+# two, or the water's darker step), so the same image serves the palette look
+# and, as albedo, the full-colour looks. The tiles are
+# baked in parallel, each on its own. Reads the assets through
+# world/data.cul; the same assets give the same images.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import art from '../render/ground_art.cul'
+import fields from '../render/road_field.cul'
+import common from './lib/common.cul'
+import tiled from './lib/tiled.cul'
+import clip from './lib/clip.cul'
+import keepouts from './lib/keepouts.cul'
+import sk from './lib/source_key.cul'
+import shake from '../tests/lib/reach.cul'
+import poly from '../world/polygon.cul'
+import png from './lib/png.cul'
+import noise from '../world/noise.cul'
+import street_trees from '../render/street_trees.cul'
+import raster from './lib/raster.cul'
+import ground_base from './lib/ground_base.cul'
+import grounds from '../world/airport_grounds.cul'
+
+let ARGS = Args.parse(
+  Sys.argv,
+  {
+    name: 'ground',
+    doc: 'bake the ground image of every tile',
+    args: [{
+      name: 'tiles',
+      type: 'String',
+      default: '',
+      doc: 'only these tiles, comma separated (default all)',
+    }],
+  },
+)
+
+# the tiles to bake, checked before the work that every tile shares
+let TILES = ARGS.tiles.empty()
+  ? area.TILES
+  : ARGS.tiles.split(',').map(|t| to_long(t.trim()))
+let strays = TILES.filter(|k| !area.TILES.contains(k))
+throw "--tiles: {strays} are no tiles of world/area.cul" unless strays.empty()
+
+let SIZE = area.GROUND_PX
+let RES = area.TILE / to_float(SIZE)  # metres a pixel
+
+let ground = art.ART
+let colour_of = art.colour
+# role -> (r, g, b)
+let COLOUR = ground.role.keys().map(|r| (r, colour_of(r))).to_object()
+
+# The heights and the land cover, as the base reads them
+# (tools/lib/ground_base.cul's grids, which its key follows); the houses
+# read the land cover too
+let grids = ground_base.grids()
+let land = grids.land
+
+# Every isolate that bakes reads the grids. They are frozen (Shared), so they
+# cross as one copy all share: sent as Arrays, they would be copied a node an
+# element (about 1 KB each), and the land alone is 14 million.
+let layers = {
+  water: data.load('water.bin'),
+  streams: data.load('streams.bin'),
+  roads: data.load('roads.bin'),
+  trees: data.load('trees.bin'),
+}
+
+# What the ground keeps off (tools/lib/keepouts.cul), as world/data/
+# keepouts.bin holds it: the rings of the bridges built as landmarks and of
+# the airports' flat ground, read as bytes so that this bake follows the
+# rings and not the landmarks' and the airports' code.
+let KEEP_OFF = keepouts.unpack(data.load('keepouts.bin'))
+
+# Where the bridges built as landmarks stand (tools/lib/decks.cul): their
+# deck is the road there, so the bridge road is not painted under it.
+# Each ring with its box, as clip.extent gives it. The
+# approaches' ramps and their piers are in it too: a bridge road crossing
+# under one would be cut as well (none does: the bridge pieces across a ramp
+# are the bridges' own, as the Williamsburg Bridge's short ones at its
+# anchorages and the Queensboro Bridge's split ramps; the Tappan Zee and the
+# Bayonne Bridge's New Jersey end are outside the City, and the Hell Gate
+# Bridge carries no road). Outside the
+# City the bridge's road is a class 1 highway on the ground, which is cut the
+# same way (the Pulaski Skyway's, Goethals').
+let DECKS = KEEP_OFF.decks.map(|r| {ring: r, box: clip.extent(r)})
+
+# The airports' flat ground (runways' grids and pavement, tools/lib/
+# flats.cul), which the towns keep off; an airport apart, as
+# world/airports.cul has it.
+let FLATS = KEEP_OFF.flats.map(|rings| poly.Near(rings, 100.0))
+
+# Whether a road centred at (x, y) and `half` metres to each side is under a
+# deck: inside it, or near enough its edge that the road painted there would
+# show beside it.
+fn on_deck(x, y, half) {
+  DECKS.any(|d| {
+    let r = d.ring
+    let n = r.size() / 2
+    let edge = |i| {
+      let j = (i + 1) % n
+      poly.seg_dist(x, y, r[2 * i], r[2 * i + 1], r[2 * j], r[2 * j + 1]) <=
+        half
+    }
+    clip.boxes_near((x, x, y, y), d.box, half) &&
+      (data.inside([r], x, y) || range(n).any(edge))
+  })
+}
+
+# The pieces of polyline `pts`, a road `half` metres to each side, off every
+# deck where `cut(x, y)` (all of it, by default), each a polyline: a line
+# that comes near none is itself, one that does is walked in steps of half a
+# pixel.
+fn off_decks(pts, half, cut = |_x, _y| true) {
+  let box = clip.extent(pts)
+  return [pts] unless DECKS.any(|d| clip.boxes_near(box, d.box, half))
+  let n = pts.size() / 2
+  let pieces = []
+  mut piece = []
+  for i in 0..n - 1 {
+    let (
+      ax,
+      ay,
+      bx,
+      by,
+    ) = (pts[2 * i], pts[2 * i + 1], pts[2 * i + 2], pts[2 * i + 3])
+    let steps = Math.max(
+      1,
+      to_long(Math.ceil(Math.sqrt((bx - ax) ** 2 + (by - ay) ** 2) /
+        (RES / 2.0))),
+    )
+    # a segment's first point is the last one's end
+    for s in (i == 0 ? 0 : 1)..steps + 1 {
+      let t = to_float(s) / steps
+      let (x, y) = (ax + (bx - ax) * t, ay + (by - ay) * t)
+      if on_deck(x, y, half) && cut(x, y) {
+        pieces.push(piece) if piece.size() >= 4
+        piece = []
+      } else {
+        piece.push(x)
+        piece.push(y)
+      }
+    }
+  }
+  pieces.push(piece) if piece.size() >= 4
+  pieces
+}
+
+# The street trees over tile k (world/data/trees.bin): each crown a disc, the
+# pixels whose centres it covers (the one under the trunk at least), in a
+# colour picked by the trunk's place.
+let STREET = street_trees.STREET
+let CROWNS = street_trees.COLOURS
+# trees.bin files a tree for every tile within its reach: farther than
+# that, its crown's distance (the crown's at least as wide as least_radius,
+# and fields.REACH beyond) would end at a tile's edge
+let REACH = TOML.parse(FS.read("{common.DATA}/trees.meta.toml")).reach
+let CROWN_REACH = fields.least_radius(STREET.crown.max / 2.0, RES) +
+  fields.REACH
+throw "street_trees.crown.max {STREET.crown.max} m reaches {CROWN_REACH} m, past trees.bin's reach {REACH} m (tools/trees.cul)" if CROWN_REACH >
+  REACH
+
+# The crowns over tile k: {x, y, r (metres), colour (an index of CROWNS)}, by
+# the rule the trees a tile near the eye stands up follow too
+# (render/street_trees.cul).
+fn crowns(k) {
+  street_trees.of(layers.trees, k)
+}
+
+# --- houses where the city has no footprints ----------------------------------
+
+let HOUSES = ground.houses
+# class of the land (0..255, world/data.cul `land`) -> the kind of house it
+# asks for, nil for none
+let KIND = repeat(256, nil)
+for c in HOUSES.kind.keys() {
+  let h = HOUSES.kind[c]
+  KIND[to_long(c)] = {...h, colours: h.colours.map(colour_of)}
+}
+# no house stands in a park's polygon, whose land the base paints the park
+# (tools/lib/ground_base.cul), nor on an airport's grounds, whose built-up
+# land is its forecourts and car parks; a point reads
+# its own tile's parks, so every tile answers the same
+let parks_of = {}
+fn in_park(x, y) {
+  let t = area.tile_of(x, y)
+  return false if t == nil
+  parks_of[t] ??= data.polygons(grids.parks, t).map(fn (p) {
+    let (x0, x1, y0, y1) = poly.extent(p.rings.flat_map(|r| r))
+    {rings: p.rings, box: (x0, x1, y0, y1)}
+  })
+  parks_of[t].any(|p| clip.boxes_near((x, x, y, y), p.box, 0.0) &&
+    data.inside(p.rings, x, y))
+}
+fn kind_at(x, y) {
+  let kind = KIND[to_long(land.cell(x, y))]
+  kind == nil || in_park(x, y) || grounds.on_grounds(x, y) ? nil : kind
+}
+let SKIP_SEED = noise.seed('houses.skip')
+let ROOF_SEED = noise.seed('houses.colour')
+
+# Whether each FOOT_CELL cell of the area is within clear_of_buildings of a
+# building's footprint (its corners' average): every tile's buildings, the
+# tiles shared among the cores, then grown by the distance.
+let FOOT_CELL = 50.0
+let {
+  x0: FOOT_X0,
+  y0: FOOT_Y0,
+  nx: FOOT_NX,
+  ny: FOOT_NY,
+} = area.lattice_grid(FOOT_CELL)
+fn foot_cell(x, y) {
+  let i = Math.clamp(to_long((x - FOOT_X0) / FOOT_CELL), 0, FOOT_NX - 1)
+  let j = Math.clamp(to_long((y - FOOT_Y0) / FOOT_CELL), 0, FOOT_NY - 1)
+  j * FOOT_NX + i
+}
+fn near_buildings() {
+  let parts = 20
+  # each file of buildings on its own: the cells want no one container
+  let cells = Parallel.map(range(parts).collect(), fn (part) {
+    data.BUILDING_FILES.flat_map(fn (name) {
+      let bytes = data.load(name)
+      area.TILES.filter(|k| k % parts ==
+        part).flat_map(|k| data.buildings(bytes, k).map(fn (b) {
+        let (cx, cy) = clip.centroid(b.pts)
+        foot_cell(cx, cy)
+      }))
+    })
+  })
+  let has = repeat(FOOT_NX * FOOT_NY, false)
+  for part in cells {
+    for c in part {
+      has[c] = true
+    }
+  }
+  # grown by the distance, a square of cells: rows, then columns
+  let r = to_long(Math.ceil(HOUSES.clear_of_buildings / FOOT_CELL))
+  let grow = fn (src, along_x) {
+    let out = repeat(FOOT_NX * FOOT_NY, false)
+    for j in range(FOOT_NY) {
+      for i in range(FOOT_NX) {
+        continue unless src[j * FOOT_NX + i]
+        for d in -r..=r {
+          let (ii, jj) = along_x ? (i + d, j) : (i, j + d)
+          out[jj * FOOT_NX +
+            ii] = true if ii >= 0 && ii < FOOT_NX && jj >= 0 && jj < FOOT_NY
+        }
+      }
+    }
+    out
+  }
+  grow(grow(has, true), false)
+}
+let NEAR_BUILDINGS = Shared.new(near_buildings())
+
+# The water polygons of tile k, each with its box.
+fn water_of(k) {
+  data
+    .polygons(layers.water, k)
+    .map(|p| {rings: p.rings, box: clip.extent(p.rings.flat_map(|r| r))})
+}
+
+# Whether point (x, y) lies in one of `water` (water_of's).
+fn in_water(water, x, y) {
+  water.any(|p| clip.boxes_near((x, x, y, y), p.box, 0.0) &&
+    data.inside(p.rings, x, y))
+}
+
+# The streams and the water polygons of tile k, each with its box: what
+# `wet` looks at.
+fn waters(k) {
+  {
+    streams: data
+      .streams(layers.streams, k)
+      .map(|s| {pts: s.pts, box: clip.extent(s.pts)}),
+    water: water_of(k),
+  }
+}
+
+# Whether a house centred at (x, y), `reach` metres from its centre to a
+# corner, stands in the water or within `clear_of_water` of a stream:
+# `waters_of(tile)` gives a tile's waters. A tile holds its streams only a
+# few metres past its edge, so the streams are those of every tile within
+# that distance; the water polygons, those of the tile the centre is in.
+fn wet(x, y, reach, waters_of) {
+  let gap = reach + HOUSES.clear_of_water
+  let here = (x, x, y, y)
+  let near = |s| clip.boxes_near(here, s.box, gap) &&
+    poly.line_dist(x, y, s.pts) < gap
+  area
+    .tiles_over(x - gap, x + gap, y - gap, y + gap)
+    .any(|k| waters_of(k).streams.any(near)) ||
+    in_water(waters_of(area.tile_of(x, y)).water, x, y)
+}
+
+# The kinds of house, in a fixed order
+# The kinds of house, the larger lots first: where the land changes from one
+# kind to another, the larger's lot keeps its place and the smaller's next to
+# it gives way.
+let KINDS = HOUSES.kind.keys().map(|c| KIND[to_long(c)]).sorted_by(|h| -h.lot)
+
+# Whether a lot of `kind` at `t` metres along the segment from (x0, y0),
+# direction (ux, uy), `run` metres along its road at the start, gives way to a
+# lot of a larger kind whose land asks for it within half their two widths.
+# It reads only the road and the land, so every tile answers the same.
+fn gives_way(kind, t, x0, y0, ux, uy, run) {
+  let at = run + t
+  KINDS.slice(0, KINDS.index_of(kind)).any(fn (other) {
+    let reach = (kind.width + other.width) / 2.0
+    mut s = Math.ceil((at - reach) / other.lot) * other.lot
+    while s < at + reach {
+      let u = s - run
+      return true if kind_at(x0 + ux * u, y0 + uy * u) == other
+      s += other.lot
+    }
+    false
+  })
+}
+
+# The houses of tile k's streets, each a ring of four corners and a colour: a
+# roof on each lot along both sides of a street, of the kind the land cover
+# asks for. The lots of a kind lie every `lot` metres along the whole road
+# from its start (roads.bin gives each piece's place along its road), so
+# every tile that holds a piece of the road puts them in the same places; a
+# lot is kept by the one tile the street is in at its front, and is kept clear
+# of the road's ends and out of the water around its house (`wet`;
+# `waters_of(tile)` shared among the calls). A street on a bridge or in a
+# tunnel has none: no house stands on its lots.
+fn houses_of(k, waters_of) {
+  let out = []
+  let streets = data
+    .roads(layers.roads, k)
+    .filter(|r| HOUSES.streets.contains(r.class) && data.on_ground(r))
+  for road in streets {
+    let p = road.pts
+    let front = fields.outer_half(road) + HOUSES.setback
+    # along the whole road to the segment's start
+    mut run = road.along
+    for s in range(p.size() / 2 - 1) {
+      let (
+        x0,
+        y0,
+        x1,
+        y1,
+      ) = (p[2 * s], p[2 * s + 1], p[2 * s + 2], p[2 * s + 3])
+      let len = Math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2)
+      continue if len == 0.0
+      let (ux, uy) = ((x1 - x0) / len, (y1 - y0) / len)
+      for kind in KINDS {
+        mut at = Math.ceil(run / kind.lot) * kind.lot
+        while at < run + len {
+          let t = at - run
+          at += kind.lot
+          let (mx, my) = (x0 + ux * t, y0 + uy * t)
+          continue unless kind_at(mx, my) == kind &&
+            area.tile_of(mx, my) == k &&
+            t + run > HOUSES.end_gap &&
+            t + run < road.length - HOUSES.end_gap &&
+            !gives_way(kind, t, x0, y0, ux, uy, run)
+          for side in [-1.0, 1.0] {
+            let (nx, ny) = (-uy * side, ux * side)
+            let back = front + kind.depth / 2.0
+            let (cx, cy) = (mx + nx * back, my + ny * back)
+            let i = to_long(Math.floor(cx / kind.lot))
+            let j = to_long(Math.floor(cy / kind.lot))
+            continue if noise.lattice(SKIP_SEED, i, j) < kind.skip
+            continue if kind_at(cx, cy) == nil
+            continue if NEAR_BUILDINGS[foot_cell(cx, cy)]
+            continue if FLATS.any(|f| f.dist(cx, cy, HOUSES.clear_of_airports) <
+              HOUSES.clear_of_airports)
+            let (hw, hd) = (kind.width / 2.0, kind.depth / 2.0)
+            continue if area.tile_of(cx, cy) == nil
+            continue if wet(cx, cy, Math.sqrt(hw * hw + hd * hd), waters_of)
+            let ring = [
+              (-hw, -hd),
+              (hw, -hd),
+              (hw, hd),
+              (-hw, hd),
+            ].flat_map(fn ((a, b)) {
+              [cx + ux * a + nx * b, cy + uy * a + ny * b]
+            })
+            let colour = kind.colours[noise.pick(
+              ROOF_SEED,
+              i,
+              j,
+              kind.colours.size(),
+            )]
+            out.push((ring, colour))
+          }
+        }
+      }
+      run += len
+    }
+  }
+  out
+}
+
+# The houses over tile k: those of its own and its eight neighbours that
+# reach into it, so a house across a tile's edge is whole on both sides.
+fn houses(k) {
+  let (ox, oy) = area.tile_origin(k)
+  let tile = (ox, ox + area.TILE, oy, oy + area.TILE)
+  let made = {}
+  let waters_of = |t| made[t] ??= waters(t)
+  let out = []
+  for n in area.around(k) {
+    for h in houses_of(n, waters_of) {
+      out.push(h) if clip.boxes_near(clip.extent(h[0]), tile, 0.0)
+    }
+  }
+  out
+}
+
+# --- the ground under the airports' buildings ----------------------------------
+
+# An airport's buildings stand on pavement: the ground
+# under each outline and `pad` metres round it is painted
+# the aprons' colour, so no strip of the grounds' grass shows between a wall
+# and an apron's edge that the airport diagram draws a little off it. The
+# outlines of the buildings that stand on the grounds (as the facades tell
+# them, world/airport_grounds.cul), each with its box; a building is filed in
+# the tile of its vertex average, which is on the grounds, so the tiles over
+# the outlines' boxes hold them all. A thousand or so outlines, which each
+# isolate reads of those tiles alone.
+let PAD = ground.airport_buildings
+let PAD_RGB = colour_of(PAD.colour)
+fn airport_buildings() {
+  let src = data.load_buildings()
+  grounds
+    .OUTLINES
+    .flat_map(|o| area.tiles_over(o.x0, o.x1, o.y0, o.y1))
+    .to_set()
+    .to_array()
+    .flat_map(|k| src.of(k))
+    .filter(|b| grounds.building_on_grounds(b.pts))
+    .map(|b| {pts: b.pts, box: clip.extent(b.pts)})
+}
+let AIRPORT_BUILDINGS = airport_buildings()
+
+# Paint the pads of the airports' buildings over the tile whose top-left
+# corner is (ox, oy_top): every pixel whose centre is within PAD.pad of an
+# outline, or inside it.
+fn pads(img, ox, oy_top) {
+  let reach = PAD.pad
+  let tile = (ox, ox + area.TILE, oy_top - area.TILE, oy_top)
+  let (r, g, b) = PAD_RGB
+  let col = |x| Math.clamp(to_long(Math.floor((x - ox) / RES)), 0, SIZE - 1)
+  let row = |y| Math.clamp(to_long(Math.floor((oy_top - y) / RES)), 0, SIZE - 1)
+  for building in AIRPORT_BUILDINGS {
+    continue unless clip.boxes_near(building.box, tile, reach)
+    let near = poly.Near([building.pts], reach)
+    let (x0, x1, y0, y1) = building.box
+    for j in row(y1 + reach)..=row(y0 - reach) {
+      let y = oy_top - (to_float(j) + 0.5) * RES
+      for i in col(x0 - reach)..=col(x1 + reach) {
+        let x = ox + (to_float(i) + 0.5) * RES
+        img.pixel(i, j, r, g, b) if near.dist(x, y, reach) < reach
+      }
+    }
+  }
+}
+
+# The pixels of a tile whose top-left corner is (ox, oy_top) whose centres
+# lie in its `water` (water_of's): {runs, wet}, the runs [(row, c0, c1)]
+# water() paints, and by pixel (row * SIZE + col) whether it is one, what
+# the distance images leave uncovered.
+fn shore(water, ox, oy_top) {
+  let runs = []
+  let wet = repeat(SIZE * SIZE, false)
+  let px = |pts| raster.project(pts, ox, oy_top, RES)
+  for p in water {
+    raster.spans(SIZE, SIZE, p.rings.map(px), fn (row, c0, c1) {
+      runs.push((row, c0, c1))
+      for col in c0..=c1 {
+        wet[row * SIZE + col] = true
+      }
+    })
+  }
+  {runs, wet}
+}
+
+# The water over `runs` (shore's) of the tile whose top-left corner is (ox,
+# oy_top): the water colour with ripples (ground.toml's [water]), noise fixed
+# to the plane like the land's, so the ripples run on across the tiles'
+# edges. Under the share it is the darker step, over 1 - share the lighter
+# one, so the two come in the same share and average to the water.
+let RIPPLE_SEED = noise.seed('water.ripples')
+let WATER = art.water()
+fn water(img, runs, ox, oy_top) {
+  return if runs.empty()
+  let f = noise.Field(RIPPLE_SEED, ground.water.size, ox, oy_top, RES, SIZE)
+  let (lo, hi) = (ground.water.share, 1.0 - ground.water.share)
+  for (row, c0, c1) in runs {
+    for col in c0..=c1 {
+      let v = f.at(col, row)
+      let (r, g, b) = WATER[v < lo ? 0 : v > hi ? 2 : 1]
+      img.pixel(col, row, r, g, b)
+    }
+  }
+}
+
+# A stream's half width, in the ground image and its distance images alike:
+# a pixel wide, at least half a pixel's diagonal (road_field.cul's
+# least_radius), so it is never lost between pixels
+let STREAM_HALF = fields.least_radius(RES / 2.0, RES)
+
+# The tiles' bases (tools/lib/ground_base.cul, most of a bake's work) follow
+# less than the rest: the heights, the land cover and the parks, the art they
+# are painted with as values, and the base's code. A bake keeps them in the
+# store under a key of those (BASE_KEY) and reads back the bases of its key,
+# painting only the rest. A fresh bake (FLIGHT_BAKE_FRESH=1, tools/lib/bakes.cul)
+# paints every base, keeping none (which also finds an input the key
+# misses).
+let BASE_VERSION = 3
+let BASE = 'tools/lib/ground_base.cul'
+# the files ground_base.grids() reads
+let BASE_INPUTS = ['heights.bin', 'land.bin', 'landcover.bin', 'parks.bin']
+# the base sets kept, the least recently used going past this many
+let BASES_KEPT = 4
+fn base_key() {
+  let ast = sk.parses([BASE])
+  let reached = shake.reach(sk.closure([BASE]), ast, whole: [BASE])
+  # the area's centres move the noise's frame (world/area.cul), and follow
+  # world/data/runways.toml, which the base does not read
+  let centres = area.CENTRES.map(|c| String.pack('f64', [c.x, c.y])).join('')
+  sk.key({
+    version: "{BASE_VERSION}",
+    code: sk.code(reached.keys(), reached),
+    data: sk.digest(BASE_INPUTS, |f| data.load(f)),
+    art: sk.sha(JSON.stringify(ground_base.values())),
+    centres: sk.sha(centres),
+  })
+}
+let BASES_DIR = "{common.STORE}/ground/.base"
+let BASES = Sys.env('FLIGHT_BAKE_FRESH') == '1'
+  ? ''
+  : "{BASES_DIR}/{base_key()}"
+if !BASES.empty() {
+  FS.mkdir(BASES)
+  # used now; past BASES_KEPT the least recently used go (a set is some
+  # 100 MB)
+  Proc.run(['touch', BASES], check: true)
+  let sets = FS
+    .list_dir(BASES_DIR)
+    .map(|d| "{BASES_DIR}/{d}")
+    .filter(|d| FS.is_dir(d))
+    .sorted_by(|d| -FS.stat(d).mtime)
+  sets
+    .slice(Math.min(BASES_KEPT, sets.size()), sets.size())
+    .for_each(|d| FS.remove(d, recursive: true))
+}
+
+# The base of tile k (tools/lib/ground_base.cul): read back from BASES, or
+# painted, and kept there (written whole, then named, so a bake cut short
+# leaves no part of one). The PNG is indexed and reads back the same pixels.
+fn base_of(k) {
+  let kept = "{BASES}/{k:04}.png"
+  return Scene.Image.from_png(FS.read(kept)) if !BASES.empty() &&
+    FS.exists(kept)
+  let img = Scene.Image.new(SIZE, SIZE)
+  ground_base.paint(img, k, grids)
+  if !BASES.empty() {
+    FS.write("{kept}.tmp", png.indexed(img))
+    FS.rename("{kept}.tmp", kept)
+  }
+  img
+}
+
+fn bake(k) {
+  let (ox, oy) = area.tile_origin(k)
+  let oy_top = oy + area.TILE
+  let img = base_of(k)
+  let px = |pts| raster.project(pts, ox, oy_top, RES)
+
+  for (ring, (r, g, b)) in houses(k) {
+    raster.fill(img, [px(ring)], r, g, b)
+  }
+  pads(img, ox, oy_top)
+
+  # the near image: the ground under the
+  # streams, the roads and the street trees, which the distance images draw
+  # over it (render/road_field.cul's LAYERS), near the eye by the GPU and
+  # here, at each pixel's centre, into the tile's own image
+  let polygons = water_of(k)
+  let sea = shore(polygons, ox, oy_top)
+  water(img, sea.runs, ox, oy_top)
+  let fs = fields.road_fields(
+    SIZE,
+    ox,
+    oy_top,
+    RES,
+    road_parts(k, polygons, sea.wet),
+  )
+  let full = img.copy()
+  paint_layers(full, fs)
+  mark_water(full, sea.wet)
+  mark_water(img, sea.wet)
+  {full, near: img, roads: fs.map_images(field_image)}
+}
+
+# An image's mark of where its water is:
+# its alpha, 255 on the water's pixels (`wet`, shore's) that are still the
+# water's colours (not a road painted over it), 0 on the rest. Near
+# the eye it is where the fine ripples go, at every level where the water
+# mirrors the sky (render/terrain.cul); the area's far levels take its mean,
+# the share of a block that is water (tools/ground_far.cul).
+let WATER_RGB = WATER.map(art.hex).to_set()
+fn mark_water(img, wet) {
+  for i in 0..SIZE * SIZE {
+    let (col, row) = (i % SIZE, i / SIZE)
+    let p = img.get(col, row)
+    continue if wet[i] && WATER_RGB.contains(p >> 8)
+    img.pixel(col, row, p >> 24 & 255, p >> 16 & 255, p >> 8 & 255, 0)
+  }
+}
+
+# --- the roads near the eye -----------------------------------------------------
+
+# The colours of the tags of the others' and the carriageways' distance
+# images: a road's by its role (render/ground_art.cul's ROAD_ROLES, as
+# road_role gives it: how a road looks is decided there alone), the
+# streams', then the crowns' (a crown of CROWNS[c] is tagged CROWN + c).
+let FIELD_COLOURS = art.ROAD_ROLES.map(colour_of) + [COLOUR.stream] + CROWNS
+let STREAM = art.ROAD_ROLES.size()
+let CROWN = STREAM + 1
+
+# The tag road `road`'s carriageway is drawn in, its piece on rock or not
+# (`on_rock`): its role's.
+fn road_tag(road, *, on_rock = false) {
+  art.ROAD_ROLES.index_of(art.road_role(road.class, road.surface, on_rock:))
+}
+
+# The squares a road's tag is one in: a grid this many metres across from
+# the area's corner, whose lines the tiles' borders are on.
+let ROCK_STEP_M = 20.0
+
+# Polyline `pts` of road `road`, in pieces each with the tag it is drawn
+# in (road_tag), on the ground on rock in a square of ROCK_STEP_M whose
+# middle is where the base paints rock, so a paved road shows on the stone.
+# A piece's tag is its square's
+# alone, so every tile a road is in tags it alike there, wherever its own
+# piece of the road ends. [(polyline, tag)], the squares in a row with one
+# tag one polyline; the pieces are the polyline's own segments cut where
+# they cross the squares' sides, so a distance image draws them as the
+# polyline. A bridge's road is one piece, its deck no rock.
+fn road_pieces(road, pts) {
+  let own = road_tag(road)
+  # a bridge's, or a road its role does not change on rock (an unpaved
+  # track), is one piece
+  return [(pts, own)] if road.bridge || road_tag(road, on_rock: true) == own
+  let out = []
+  # the piece of a segment from (ax, ay) to (bx, by), inside one square
+  let put = fn (ax, ay, bx, by) {
+    let i = Math.floor(((ax + bx) / 2.0 - area.X0) / ROCK_STEP_M)
+    let j = Math.floor(((ay + by) / 2.0 - area.Y0) / ROCK_STEP_M)
+    # where the base paints over half the pixels rock
+    let rock = ground_base.is_rock(
+      grids.heights,
+      area.X0 + (to_float(i) + 0.5) * ROCK_STEP_M,
+      area.Y0 + (to_float(j) + 0.5) * ROCK_STEP_M,
+      0.5,
+    )
+    let tag = rock ? road_tag(road, on_rock: true) : own
+    if !out.empty() && out[-1][1] == tag {
+      out[-1][0].extend([bx, by])
+    } else {
+      out.push(([ax, ay, bx, by], tag))
+    }
+  }
+  for k in 0..pts.size() / 2 - 1 {
+    let (
+      ax,
+      ay,
+      bx,
+      by,
+    ) = (pts[2 * k], pts[2 * k + 1], pts[2 * k + 2], pts[2 * k + 3])
+    # where it crosses the squares' sides, in order along it
+    let ts = [0.0, 1.0]
+    for (a, b, origin) in [(ax, bx, area.X0), (ay, by, area.Y0)] {
+      continue if a == b
+      let (
+        u0,
+        u1,
+      ) = (
+        (Math.min(a, b) - origin) / ROCK_STEP_M,
+        (Math.max(a, b) - origin) / ROCK_STEP_M,
+      )
+      for l in to_long(Math.floor(u0)) + 1..to_long(Math.ceil(u1)) {
+        let t = (origin + to_float(l) * ROCK_STEP_M - a) / (b - a)
+        ts.push(t) if t > 0.0 && t < 1.0
+      }
+    }
+    let at = |t| t == 0.0
+      ? (ax, ay)
+      : t == 1.0 ? (bx, by) : (ax + t * (bx - ax), ay + t * (by - ay))
+    let sorted = ts.sorted()
+    for q in 0..sorted.size() - 1 {
+      continue if sorted[q + 1] <= sorted[q]
+      let ((px, py), (qx, qy)) = (at(sorted[q]), at(sorted[q + 1]))
+      put(px, py, qx, qy)
+    }
+  }
+  out
+}
+
+# What tile k's distance images are made of (render/road_field.cul's
+# road_fields, which decides what goes over what), `water` its water
+# (water_of's) and `wet` by pixel (shore's): the bands of its streets' sidewalks (fields.sidewalk_of),
+# its streams, its street trees' crowns, and each painted way's carriageways
+# tagged by their colour (road_pieces), cut at the landmark bridges'
+# outlines (off_decks): a street, with its sidewalks, only over the water,
+# where a road under a deck is the deck's own (a part of its road the data
+# does not call a bridge); on land a street under one is on the ground
+# beneath it.
+fn road_parts(k, water, wet) {
+  let over_water = |x, y| in_water(water, x, y)
+  let roads = {}
+  let sidewalks = []
+  for r in data.roads(layers.roads, k) {
+    let way = fields.painted_as(r)
+    continue if way == nil
+    let half = fields.painted_half(r.width)
+    roads[way] ??= []
+    mut pieces = nil
+    if way == 'street' {
+      let outer = half + fields.sidewalk_of(r)
+      pieces = off_decks(r.pts, outer, over_water)
+      for piece in pieces {
+        sidewalks.push((piece, outer))
+      }
+    } else {
+      pieces = off_decks(r.pts, half)
+    }
+    for piece in pieces {
+      for (pts, tag) in road_pieces(r, piece) {
+        roads[way].push((pts, half, tag))
+      }
+    }
+  }
+  {
+    sidewalks,
+    streams: data
+      .streams(layers.streams, k)
+      .map(|s| (s.pts, STREAM_HALF, STREAM)),
+    crowns: crowns(k).map(|t| (
+      t.x,
+      t.y,
+      fields.least_radius(t.r, RES),
+      CROWN + t.colour,
+    )),
+    wet,
+    roads,
+  }
+}
+
+# The colour of tag `t` of the others' or the carriageways' image: a
+# road's, the streams', a crown's.
+fn tag_colour(t) {
+  FIELD_COLOURS[t]
+}
+
+# The layers (road_field.cul's LAYERS) of the fields `fs` (RoadFields),
+# painted on the tile's image `img` where each keeps a pixel's centre: what
+# the GPU keeps of them over a tile near the eye, read at that centre, as
+# their 8-bit alpha holds it.
+fn paint_layers(img, fs) {
+  for i in 0..SIZE * SIZE {
+    let c = fs.colour(i, tag_colour)
+    continue if c == nil
+    let (r, g, b) = c
+    img.pixel(i % SIZE, i / SIZE, r, g, b)
+  }
+}
+
+# Distance image `tag`'s field `f` as an image: each pixel's alpha its
+# distance's, its colour that of its tag where a layer draws the image in
+# its own colours (fields.LAYERS' role nil), so the colour read between two
+# pixels near an edge is the thing's; white where its layers have roles.
+fn field_image(tag, f) {
+  let own = fields.LAYERS.any(|l| l.tag == tag && l.role == nil)
+  let colour = own ? tag_colour : (|_| (255, 255, 255))
+  let img = Scene.Image.new(SIZE, SIZE).fill(255, 255, 255, 0)
+  for row in 0..SIZE {
+    for col in 0..SIZE {
+      let i = row * SIZE + col
+      let t = f.tag(i)
+      continue if t < 0
+      let (r, g, b) = colour(t)
+      img.pixel(col, row, r, g, b, fields.alpha(f.at(i)))
+    }
+  }
+  img
+}
+
+let FULL_DIR = tiled.tile_dir("{common.DATA}/ground", 'png')
+tiled.tile_dir("{common.DATA}/{fields.NEAR_DIR}", 'png')
+# a tile's distance images, where it has them: those of the tiles baked go
+# first, so a tile that has one no longer keeps none
+let ROAD_DIR = "{common.DATA}/{fields.DIR}"
+FS.mkdir(ROAD_DIR)
+for f in FS.list_dir(ROAD_DIR) {
+  FS.remove("{ROAD_DIR}/{f}") if ARGS.tiles.empty() ||
+    TILES.any(|k| f.starts_with("{k:04}"))
+}
+let t0 = Time.monotonic()
+# every tile on its own: one isolate a core
+let bytes = Parallel.map(TILES, fn (k) {
+  let made = bake(k)
+  let full = png.indexed(made.full, alpha: true)
+  FS.write("{FULL_DIR}/{k:04}.png", full)
+  let near = png.indexed(made.near, alpha: true)
+  FS.write("{common.DATA}/{fields.near_name(k)}", near)
+  mut n = full.size() + near.size()
+  for tag in made.roads.keys() {
+    let img = made.roads[tag]
+    let b = img.to_png()
+    FS.write("{common.DATA}/{fields.image_name(k, tag)}", b)
+    n += b.size()
+  }
+  n
+}).sum()
+println("{TILES.size()} tiles, {bytes} bytes of PNG, {Time.monotonic() - t0:.1f} s")
+println('the far images are as they were, and the ledger of the ground is not (just update takes the set of this checkout back)') unless ARGS.tiles.empty()

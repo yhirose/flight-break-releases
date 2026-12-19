@@ -1,0 +1,122 @@
+# The Manhattan Bridge: x from Manhattan to Brooklyn. Towers of four steel
+# columns in a row across, braced into one lattice from the masonry piers to
+# 102 m, 448 m apart; the double deck's trusses at 41 to 49 m, hung over the
+# side spans (221 m) to the granite anchorages; all of it Manhattan blue, its
+# four cables over its four trusses.
+#
+# On the middle of its bridge roads (roads.bin, class 5) between its towers,
+# and along them.
+name = "Manhattan Bridge"
+at = [40.706965, -73.990460]
+angle = -67.26
+kind = "suspension"
+main = 448
+side = 221
+
+# The upper deck: a roadway of two lanes each side between an inner and an
+# outer truss, over the subway tracks; its middle between the inner trusses
+# open over the lower roadway (photographed: Commons HAER NY,31-NEYO,164-6,
+# "'BARREL SHOT' TOWARDS MANHATTAN", and 164-10, "HELICOPTER VIEW WEST OF
+# ROADWAY AND MANHATTAN TOWER", 1991). The walks below are out past its
+# edges.
+[deck]
+# to the outer trusses' outer faces (estimated: their planes 14.6 m out,
+# the towers' outer legs, and the chords' half)
+width = 29.6
+z = [48, 49]
+look = "blue"
+# between the inner trusses (the towers' inner legs, 40 ft apart: Wikipedia,
+# Manhattan Bridge)
+open = 12.2
+roadways = [
+  # between the inner and the outer truss; their width estimated, two lanes
+  # of 3.5 m
+  { y = -10.35, width = 7.0, lanes = 2, way = 1 },
+  { y = 10.35, width = 7.0, lanes = 2, way = -1 },
+]
+strips = [
+  # the steel railings along the inner and the outer trusses' tops (the
+  # photographs above); their height estimated
+  { y = -14.65, width = 0.3, z = [0, 1.1], look = "steel" },
+  { y = -6.4, width = 0.3, z = [0, 1.1], look = "steel" },
+  { y = 6.4, width = 0.3, z = [0, 1.1], look = "steel" },
+  { y = 14.65, width = 0.3, z = [0, 1.1], look = "steel" },
+]
+
+# The lower deck: one roadway of three lanes to Manhattan, 34 to 35 ft
+# (10.4 to 10.7 m) between the inner trusses (Wikipedia), the subway tracks
+# beside it under the upper roadways, and outside the outer trusses the
+# walk on the south side (-y) and the bikeway on the north (+y), 10 to
+# 12 ft (3.0 to 3.7 m) wide (Wikipedia), behind a lattice railing and a
+# fence of mesh curving in, about 2.5 to 3 m high in all (photographed:
+# Commons "Manhattan Bridge pedestrian walkway vc.jpg"): carried out past
+# the deck's edges, to the bridge's 120 ft (36.6 m: Wikipedia); their
+# depth and step estimated, their fences not drawn (a strip starts from
+# the deck's edge).
+[lower]
+z = [41, 42]
+look = "blue"
+roadways = [
+  { y = 0, width = 10.5, lanes = 3, way = -1 },
+]
+strips = [
+  { y = -16.55, width = 3.5, z = [-0.4, 0.2], look = "concrete", road = "sidewalk" },
+  { y = 16.55, width = 3.5, z = [-0.4, 0.2], look = "concrete", road = "sidewalk" },
+]
+
+# The stiffening trusses: big triangles. Four, under the towers' four
+# columns (Wikipedia: the cables over the trusses), the upper deck on them,
+# the lower within them.
+[truss]
+y = [-14.6, -6.1, 6.1, 14.6]
+z = [42, 48]
+panel = 10
+diagonals = "v"
+radius = { chord = 0.5, web = 0.3 }
+look = "blue"
+
+[approach]
+ends = [[[610, 0, 13]], [[480, 0, 21]]]
+look = "steel"
+
+[tower]
+type = "legged"
+legs = [-14.6, -6.1, 6.1, 14.6]
+foot = [4.3, 2.0]
+head = [6.7, 2.0]
+top = 102
+struts = [[14, 102, 3]]
+look = "blue"
+pier = { top = 14, look = "stone" }
+
+# each column a lattice of beams and diagonals, and the bracing between them
+[tower.lattice]
+of = ["legs", "struts"]
+panel = 6
+posts = true
+diagonals = "v"
+radius = { chord = 0.5, web = 0.25 }
+look = "blue"
+
+# one over each truss and column (Wikipedia, Manhattan Bridge; Commons HAER
+# NY,31-NEYO,164-10: two a side from the air)
+[cables]
+y = [-14.6, -6.1, 6.1, 14.6]
+top = 100
+low = 52
+anchor = 41
+segments = 6
+radius = 0.5
+look = "blue"
+
+[anchorage]
+length = 72
+width = 55
+look = "stone"
+
+# At night (render/art/landmarks/README.md, [lights]): the necklace of cool
+# white lamps along the main cables, and the deck's lamps along its edges,
+# the highways' orange (render/art/lights.toml's street lamps)
+[lights]
+cables = { every = 20, colour = { mix = [27, 12], t = 0.3 } }
+deck = { every = 40, colour = 25 }

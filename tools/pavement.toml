@@ -1,0 +1,69 @@
+# The FAA airport diagrams tools/pavement.cul takes the taxiways and aprons
+# from, and where each runway's ends are on them.
+#
+# `cycle` is the d-TPP edition the diagrams are of. aeronav.faa.gov keeps the
+# current edition and the one before only, so the diagrams of `cycle` are
+# kept in git, in tools/faa/d-tpp/<cycle>/ (US Government works, about a
+# MB): every machine makes the same pavement from them, long after the FAA
+# drops the edition. To take a new edition: set `cycle` to it, run
+# tools/pavement.cul (it downloads the diagrams into their new directory), and
+# if it stops on a runway end off the fit, measure that airport's `ends` again
+# as below; look at the pavement's diff and the views it changes, then remove
+# the old edition's directory.
+#
+# `fill` is the grey the diagram fills its pavement with. `ends` are the two
+# ends of a runway's centreline on the diagram, in page points (y up), in the
+# order of `idents`: the middle of the black bar's short side, measured once
+# from the bar's long edges. A new edition can move the drawing: the tool
+# stops when the ends no longer fit runways.toml.
+
+cycle = '2612'
+
+[[airport]]
+name = 'JFK'
+chart = '00610AD'
+fill = [0.812, 0.812, 0.812]
+runways = [
+  {idents = ['13R', '31L'], ends = [[149.69, 113.72], [310.14, 383.26]]},
+  {idents = ['13L', '31R'], ends = [[75.68, 272.54], [186.23, 458.26]]},
+  {idents = ['04L', '22R'], ends = [[357.20, 300.44], [132.75, 434.01]]},
+  {idents = ['04R', '22L'], ends = [[330.36, 391.87], [174.26, 484.77]]},
+]
+
+[[airport]]
+name = 'TEB'
+chart = '00890AD'
+fill = [0.812, 0.812, 0.812]
+runways = [
+  {idents = ['1', '19'], ends = [[200.64, 109.52], [220.51, 464.84]]},
+  {idents = ['6', '24'], ends = [[61.07, 258.36], [289.04, 462.41]]},
+]
+
+[[airport]]
+name = 'LGA'
+chart = '00289AD'
+fill = [0.812, 0.812, 0.812]
+runways = [
+  {idents = ['13', '31'], ends = [[112.49, 225.43], [269.40, 475.73]]},
+  {idents = ['04', '22'], ends = [[314.18, 159.99], [64.20, 317.01]]},
+]
+
+[[airport]]
+name = 'EWR'
+chart = '00285AD'
+fill = [0.812, 0.812, 0.812]
+runways = [
+  {idents = ['4L', '22R'], ends = [[123.07, 122.23], [276.55, 439.32]]},
+  {idents = ['4R', '22L'], ends = [[169.31, 147.91], [308.80, 436.16]]},
+  {idents = ['11', '29'], ends = [[111.89, 442.25], [326.46, 423.54]]},
+]
+
+# 4N1 and N89 have no airport diagram: their runways only
+[[airport]]
+name = 'SWF'
+chart = '00450AD'
+fill = [0.812, 0.812, 0.812]
+runways = [
+  {idents = ['09', '27'], ends = [[235.99, 101.67], [162.49, 459.10]]},
+  {idents = ['16', '34'], ends = [[119.66, 348.27], [279.18, 442.72]]},
+]

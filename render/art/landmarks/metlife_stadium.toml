@@ -1,0 +1,25 @@
+# MetLife Stadium in the Meadowlands, where the data has no footprints: at
+# its outline's middle in OpenStreetMap (© OpenStreetMap contributors), x
+# along the field, its long axis. Grey stands all round the field to the
+# aluminium louvres of its rim, 48 m.
+name = "MetLife Stadium"
+at = [40.813555, -74.074316]
+angle = -69.4
+ground = 2.0
+
+[[part]]
+kind = "stands"
+ring = { oval = [141, 116] }
+tiers = [
+  { scale = [0.55, 0.72], height = 15, look = "grey" },
+  { scale = [0.72, 0.86], height = 32, look = "grey" },
+  { scale = [0.86, 1.0], height = 48, look = "steel" },
+]
+field = "dark"
+
+# the field
+[[part]]
+kind = "prism"
+ring = { rect = [110, 50] }
+z = [0, 0.5]
+look = "grass"

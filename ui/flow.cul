@@ -1,0 +1,482 @@
+# The game's way to a flight and back:
+# the title, the flight's settings, and the flight they set. It reads the
+# menus' actions once a frame while no flight is on, and draws nothing:
+# ui/title_screen.cul draws the title and the settings, ui/flight.cul the
+# flight; since it draws nothing, the tests walk it headless (a script's
+# devices).
+#
+#   let flow = Flow(input, view)        # at the title, the last settings,
+#                                       # in the language kept
+#   Flow(input, view, lang: 'ja')       # in Japanese whatever was kept
+#   Flow(input, view, voices: ['en', 'ja'])  # the languages recorded
+#                                       # (audio/voice.cul's languages)
+#   Flow(input, view, at: air)          # the same, a first flight set off
+#                                       # at once from ui/settings.cul's
+#                                       # air_at, the settings unsaved
+#                                       # (but for a guide switched, below)
+#   flow.frame()                        # once a frame while no flight is on
+#   flow.state                          # 'title' or 'settings'
+#   flow.text                           # the game's text (ui/text.cul), in
+#                                       # the language the title's row has,
+#                                       # its callouts in the voice the row
+#                                       # under it has
+#   flow.take_flight()                  # the flight chosen, once: nil, or
+#                                       # ui/settings.cul's flight_of
+#   flow.quit                           # the player left the game
+#   flow.restart                        # the game is to be started again to
+#                                       # draw the detail or the screen
+#                                       # chosen (main.cul):
+#                                       # the settings kept, at the title
+#   flow.back(play.outcome)             # after a flight: 'title' or 'settings'
+#   flow.keep_guide(play.approach_guide)  # as a flight switched it: kept
+#   flow.pointer(hit, moved:, pressed:)   # the pointer on the title or the
+#                                         # settings, over what was drawn
+#
+#   title     Quick Flight flies the last settings, Flight
+#   Settings opens them, Quit; under them the language, its own name: left
+#             and right (or OK, the next) another of the tables' (ui/i18n/,
+#             by code), its text at once and kept for the next start;
+#             under it, where the language has its own recordings and is
+#             not English, the voice: left, right or OK the language's own
+#             or English's, kept with it
+#   settings  up and down a row, left and right its
+#             value, OK on a row its next value; Fly saves them and flies,
+#             Back (or the pause key) leaves them as set for the title
+#             (unsaved till flown). Left with a scenery's detail or a screen
+#             other than the one drawn, either way, they are saved and the
+#             game is to start again (`restart`)
+#   pointer   on the title and the settings, moved over a row it takes the
+#             cursor there; a left click is OK on that row, or on its < or >
+#             (a setting's, the language's, the voice's) a step back or on
+#   map       the cursor moved by the cross, the stick or the pointer; OK
+#             starts there; the search key opens its search (ui/search.cul,
+#             `flow.search` while open), whose choice moves the cursor there
+#
+# Each flight draws its wind and its sky from its own seed: the first the
+# one given, each next one on.
+
+import menum from './menu.cul'
+import settings from './settings.cul'
+import searchm from './search.cul'
+import marks from '../render/package_marks.cul'
+import profile from '../render/profile.cul'
+import textm from './text.cul'
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import gaz from '../world/gazetteer.cul'
+import geo from '../world/geo.cul'
+
+# the map's cursor, metres a second: held, it speeds up from MAP_SPEED by
+# as much again each second, to MAP_TOP_SPEED
+let MAP_SPEED = 1500.0
+let MAP_TOP_SPEED = 8000.0
+
+class Flow {
+  # `input` the devices' actions (input/controls.cul) read from `devices`
+  # (a Scene view, or a script's); `path` where the settings are kept,
+  # `seed` the first flight's; `at` (settings.air_at's) a first flight in
+  # the air there, chosen at once, the settings kept as they were; `lang`
+  # the language, a table's code in `tables` (nil: the one kept, English
+  # where its table is gone); `voices` the languages whose callouts are
+  # recorded (the others' said in English's)
+  new(
+    @input,
+    @devices,
+    *,
+    lang = nil,
+    tables = textm.I18N,
+    @voices = ['en'],
+    @path = settings.user_path(),
+    @seed = 0,
+    at = nil,
+    # the player's scenery packages laid (render/package_marks.cul's
+    # Kept), shared with each flight's start
+    @packages = marks.Kept(),
+  ) {
+    @settings = settings.load(@path)
+    let kept = @settings.language
+    let known = textm.languages(tables).any(|l| l.code == kept)
+    let code = lang ?? (known ? kept : settings.DEFAULTS.language)
+    @text = textm.Text(
+      code,
+      tables,
+      voice: settings.voice_of(code, @settings.voice, @voices),
+    )
+    @chosen = nil
+    @quit = false
+    @restart = false
+    @at = 0
+    @cursor = (0.0, 0.0)
+    @moving = 0.0
+    # the map's search while it is open; the names it finds, read when it
+    # first opens (data/gazetteer.bin is 15 MB) and kept
+    @search = nil
+    @gazetteer = nil
+    self.to_title()
+    self.set_off(at) if at != nil
+  }
+
+  # One frame `dt` seconds after the last: the devices, then what the
+  # screen does with them; the devices' text input on while the search is
+  # open, from the frame it opens (what is typed before the next frame is
+  # its)
+  frame(dt = 1.0 / 60.0) {
+    @input.poll(@devices, dt)
+    menum.fullscreen(@input, @devices)
+    match @state {
+      'title' => self.on_title(),
+      'settings' => self.on_settings(),
+      'map' => self.on_map(dt),
+    }
+    @devices.text_input(@search != nil)
+  }
+
+  # (left and right step the language or the voice on its row, and are
+  # let go on the others, as the settings' are)
+  on_title() {
+    let id = @menu.read(@input)
+    let by = menum.step(@input)
+    self.step_title(@menu.rows[@menu.at].id, by) if by != 0
+    self.on_title_row(id)
+  }
+
+  # Title row `id` chosen (nil: none): the language's and the voice's step
+  # on to the next
+  on_title_row(id) {
+    match id {
+      'quick' => self.fly(),
+      'settings' => self.to_settings(),
+      'quit' => @quit = true,
+      'language' | 'voice' => self.step_title(id, 1),
+      _ => nil,
+    }
+  }
+
+  # The title's row `id` stepped `by` on (1) or back (-1), where it is the
+  # language's or the voice's
+  step_title(id, by) {
+    match id {
+      'language' => self.to_language(by),
+      'voice' => self.to_voice(by),
+      _ => nil,
+    }
+  }
+
+  # The language `by` tables on (1) or back (-1), round from the last to
+  # the first: its text at once, and kept alone (the flight's settings as
+  # they were saved)
+  to_language(by) {
+    let codes = @text.languages.map(|l| l.code)
+    let code = codes[Math.wrap(codes.index_of(@text.code) + by, codes.size())]
+    @text = @text.as(
+      code,
+      voice: settings.voice_of(code, @settings.voice, @voices),
+    )
+    @settings = {...@settings, language: code}
+    settings.keep({language: code}, @path)
+    self.to_title()
+  }
+
+  # The voice `by` on or back between the language's own and English's
+  # (settings.VOICES): said so at once, and kept alone
+  to_voice(by) {
+    let vs = settings.VOICES
+    let voice = vs[Math.wrap(vs.index_of(@settings.voice) + by, vs.size())]
+    @settings = {...@settings, voice: voice}
+    @text = @text.as(
+      @text.code,
+      voice: settings.voice_of(@text.code, voice, @voices),
+    )
+    settings.keep({voice: voice}, @path)
+    self.to_title()
+  }
+
+  # a step back goes back to the title, as the Back row does
+  on_settings() {
+    if @input.take('menu_back') {
+      self.leave(|| self.to_title())
+      return
+    }
+    let rows = self.rows
+    @at = Math.wrap(@at - 1, rows.size()) if @input.take('menu_up')
+    @at = Math.wrap(@at + 1, rows.size()) if @input.take('menu_down')
+    let by = menum.step(@input)
+    self.on_row(by, @input.take('menu_ok'))
+  }
+
+  # The settings' row under the cursor given a step `by` (-1, 0, 1) or OK
+  on_row(by, ok) {
+    let id = self.rows[@at]
+    if id == 'fly' {
+      self.leave(|| self.fly()) if ok
+    } else if id == 'back' {
+      self.leave(|| self.to_title()) if ok
+    } else if id == 'place' && ok {
+      self.to_map()
+    } else {
+      let step = by != 0 ? by : ok ? 1 : 0
+      @settings = settings.step(@settings, id, step) if step != 0
+      # a step may show or hide rows above (the start's, the runway's): the
+      # cursor stays on the row stepped
+      @at = self.rows.index_of(id)
+    }
+  }
+
+  # The pointer on the title or the settings: `hit` what
+  # it is over, {row (the index among the rows drawn), by (-1 on the row's
+  # <, 1 on its >, else 0)}, or nil; `moved` it moved this frame (one at
+  # rest leaves the keys' cursor), `pressed` its left button went down
+  pointer(hit, *, moved, pressed) {
+    return if hit == nil || !(moved || pressed)
+    match @state {
+      'title' => {
+        @menu.point(hit.row)
+        return unless pressed
+        if hit.by != 0 {
+          self.step_title(@menu.rows[hit.row].id, hit.by)
+        } else {
+          self.on_title_row(@menu.rows[hit.row].id)
+        }
+      },
+      'settings' => {
+        @at = hit.row
+        self.on_row(hit.by, hit.by == 0) if pressed
+      },
+      _ => nil,
+    }
+  }
+
+  # The map: the cursor moved by the cross or the stick while they are held
+  # (faster the longer), or put by the pointer (aim); OK picks the place
+  # under it, a step back goes back to the settings as they were; the
+  # search key opens the search, which reads the keys itself while open
+  on_map(dt) {
+    if @search != nil {
+      self.on_search()
+      return
+    }
+    if @input.take('menu_search') {
+      @gazetteer ??= gaz.Gazetteer(data.load('gazetteer.bin'))
+      # the scenery packages' names too, as a flight lays them now
+      @search = searchm.Search(@gazetteer, @packages.names())
+      @moving = 0.0
+      return
+    }
+    if @input.take('menu_back') {
+      self.to_settings_at('place')
+      return
+    }
+    if @input.take('menu_ok') {
+      self.choose()
+      return
+    }
+    let held = |a| @input.held(a) ? 1.0 : 0.0
+    # the stick's way (pitch: pulled back is up, so pushed is north)
+    let stick = |a| @input.axis(a) ?? 0.0
+    let dx = Math.clamp(
+      held('menu_right') - held('menu_left') + stick('roll'),
+      -1.0,
+      1.0,
+    )
+    let dy = Math.clamp(
+      held('menu_up') - held('menu_down') - stick('pitch'),
+      -1.0,
+      1.0,
+    )
+    if Math.abs(dx) + Math.abs(dy) < 0.05 {
+      @moving = 0.0
+      return
+    }
+    @moving += dt
+    let speed = Math.min(MAP_TOP_SPEED, MAP_SPEED * (1.0 + @moving))
+    let (x, y) = @cursor
+    self.aim(x + dx * speed * dt, y + dy * speed * dt)
+  }
+
+  # The search's frame: closed, or the cursor at the candidate chosen (to
+  # start there with OK, as anywhere on the map)
+  on_search() {
+    let r = @search.frame(@devices, @cursor)
+    return if r == nil
+    self.aim(r.x, r.y) if r != 'close'
+    @search = nil
+  }
+
+  # The place under the map's cursor picked (OK, or the pointer's click), and
+  # back to the settings
+  choose() {
+    let (x, y) = @cursor
+    @settings = settings.pick(@settings, x, y)
+    self.to_settings_at('place')
+  }
+
+  # The map's cursor toward plane point (x, y), as far as the area goes
+  # (world/area.cul's contains, as a pick is kept): to there, else along the
+  # edge the one way of the two it can move, else where it is
+  aim(x, y) {
+    let (x0, y0) = @cursor
+    let to = [(x, y), (x, y0), (x0, y)].find(|(tx, ty)| area.contains(tx, ty))
+    @cursor = to ?? @cursor
+  }
+
+  to_map() {
+    @state = 'map'
+    @cursor = settings.position(@settings)
+    @moving = 0.0
+    @search = nil
+  }
+
+  # The settings, the cursor on row `id`
+  to_settings_at(id) {
+    @state = 'settings'
+    @at = self.rows.index_of(id)
+  }
+
+  # Leave the settings for `go` (the title, a flight): with a scenery's detail
+  # or a screen other than the one drawn (render/profile.cul's DRAWN, as the
+  # process started) the settings are kept and the game is to start again to
+  # draw it, from the title (main.cul), as the files that draw take it as
+  # they load
+  leave(go) {
+    if settings.drawn_of(@settings) != profile.DRAWN {
+      settings.save(@settings, @path)
+      @restart = true
+      self.to_title()
+      return
+    }
+    go()
+  }
+
+  # Keep the settings and set off with them
+  fly() {
+    settings.save(@settings, @path)
+    self.set_off()
+  }
+
+  # Set off with the settings, `air` (settings.air_at's) the start instead
+  set_off(air = nil) {
+    @chosen = settings.flight_of(@settings, @seed, air)
+    @seed += 1
+  }
+
+  # The title, its rows in the language (the cursor on the row it was on,
+  # one in another language's text)
+  to_title() {
+    let at = @state == 'title' ? @menu.at : 0
+    @state = 'title'
+    let rows = [
+      {id: 'quick', label: @text.get('title.quick')},
+      {id: 'settings', label: @text.get('title.settings')},
+      {id: 'quit', label: @text.get('title.quit')},
+      {id: 'language', label: @text.name},
+    ]
+    # the voice's, where the language has its own beside English's: the
+    # name of the language it says the callouts in
+    if @text.code != 'en' && @voices.contains(@text.code) {
+      rows.push({id: 'voice', label: self.voice_name})
+    }
+    @menu = menum.Menu(rows, at: Math.min(at, rows.size() - 1))
+  }
+
+  # The name of the language the callouts are said in, its own
+  get voice_name() {
+    @text.code == @text.voice ? @text.name : @text.as(@text.voice).name
+  }
+
+  to_settings() {
+    @state = 'settings'
+    @at = 0
+  }
+
+  # The approach guide as the flight on has it (7, or its pause's row):
+  # where it changed, set in the settings and saved at once, so a window
+  # closed in flight keeps it
+  keep_guide(on) {
+    return if on == @settings.approach_guide
+    @settings = {...@settings, approach_guide: on}
+    settings.save(@settings, @path)
+  }
+
+  # After a flight: back to where its debrief chose, 'title' or 'settings'
+  back(outcome) {
+    match outcome {
+      'settings' => self.to_settings(),
+      _ => self.to_title(),
+    }
+  }
+
+  # The flight chosen, given once
+  take_flight() {
+    let f = @chosen
+    @chosen = nil
+    f
+  }
+
+  # --- what the screens show --------------------------------------------
+
+  # the settings' rows shown, then Fly and Back: their ids
+  get rows() {
+    settings.shown(@settings).map(|r| r.id) + ['fly', 'back']
+  }
+
+  # The settings' lines: [{id, label, value (nil for Fly and Back)}], and
+  # the row the cursor is on is `at`
+  get lines() {
+    self.rows.map(fn (id) {
+      match id {
+        'fly' | 'back' => {id, label: @text.get("settings.{id}"), value: nil},
+        _ => {
+          id,
+          label: @text.get("settings.rows.{id}"),
+          value: self.value(id),
+        },
+      }
+    })
+  }
+
+  # What row `id`'s value is called
+  value(id) {
+    let v = @settings[id]
+    match id {
+      'aircraft' => @text.get("aircraft.{v}"),
+      'tier' => @text.get("tier.{v}.name"),
+      'airport' => v == settings.NONE ? @text.get('settings.airport.none') : v,
+      # a runway by its own ident, not its airport's
+      'runway' => v == 'in_use'
+        ? @text.get('settings.runway.in_use')
+        : v.split(' ')[-1],
+      'altitude' => "{v} ft",
+      'heading' => geo.direction_text(v),
+      'wind_from' => geo.direction_text(v),
+      'wind_kt' => "{v} kt",
+      'gust_kt' => v == 0 ? @text.get('settings.aloft.none') : "+{v} kt",
+      _ => @text.get("settings.{id}.{v}"),
+    }
+  }
+
+  # What the row the cursor is on is, told under the settings: on the
+  # tier's row, its line; nil on any other
+  get note() {
+    return nil unless @state == 'settings' && self.rows[@at] == 'tier'
+    @text.get("tier.{@settings.tier}.line")
+  }
+
+  # the line under the menu (the title's is `menu`, ui/menu.cul)
+  get hint() {
+    let path = match @state {
+      'settings' => 'menu.settings',
+      'map' => cond {
+        @search != nil => 'menu.search',
+        @input.inputs(@input.last, 'menu_search').empty() => 'menu.map',
+        _ => 'menu.map_search',
+      },
+      # on the language's row and the voice's, their left and right too
+      _ => ['language', 'voice'].contains(@menu.rows[@menu.at].id)
+        ? 'menu.step'
+        : 'menu.hint',
+    }
+    menum.hint(@input, @text, path)
+  }
+}
+
+export {Flow}

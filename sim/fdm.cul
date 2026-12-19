@@ -1,0 +1,1396 @@
+# Flight model: a 6-DOF rigid body driven by coefficients.
+#
+# Takes the aircraft's state, the environment and the controls, and
+# returns the state 1/120 s later plus what instruments and judges read.
+# Pure computation: no screen, no input devices, no game rules, no clock.
+#
+# Frames
+#   world: x east, y grid north, z up, metres (the local plane of geo.cul)
+#   body:  x forward, y right, z down (FRD), origin at the centre of gravity
+#   (qw, qx, qy, qz) rotates body vectors into world vectors
+#
+# State, controls and observations are mutable objects owned by the
+# caller. A step keeps nothing past its end: the only things it builds are
+# the tuples its stages return, which reference counting frees at once
+# (they never reach the cycle collector).
+
+import envm from './env.cul'
+import kinds from '../world/kinds.cul'
+import engines from './engine.cul'
+import snapshot from './snapshot.cul'
+import units from './units.cul'
+
+let G = units.G
+let R2D = units.R2D
+let RHO0 = envm.RHO0
+let DT = 1.0 / 120.0
+
+# `seconds` of simulated time as a count of steps
+fn ticks(seconds) {
+  to_long(Math.round(seconds / DT))
+}
+
+# A wheel touching after flying this long (s) is a touchdown; after less,
+# it is the same landing's skip. It is also how long a retractable gear
+# waits after the wheels leave the ground before it will rise.
+let AIRBORNE_S = 0.5
+let AIRBORNE_TICKS = ticks(AIRBORNE_S)
+
+# Whether the aircraft had flown, no wheel touching, for longer than
+# AIRBORNE_S before this step.
+fn flown(s) {
+  s.airborne_ticks > AIRBORNE_TICKS
+}
+
+let MAX_CONTACTS = 8
+
+# Whether the ground or the water carries the aircraft, by the Obs `o`: a
+# wheel on the ground, or the hull afloat (a belly sliding on the ground
+# does not count: that is no way to roll).
+fn supported(o) {
+  o.wheels > 0 || o.afloat > 0
+}
+
+# How a tyre rolls and brakes on each kind of ground, as shares of its
+# pavement's (aircraft/ground.toml)
+let GROUND = TOML.parse(Dir.embedded('aircraft').read('ground.toml'))
+
+# The water a hull floats in (kg/m^3): fresh, the lakes'; the sea's 2.5%
+# more is within what the hull's coefficients are known to
+let RHO_WATER = 1000.0
+# the normal of level ground, and of the water
+let UP = (0.0, 0.0, 1.0)
+
+class State {
+  new() {
+    @tick = 0
+    @px = 0.0
+    @py = 0.0
+    @pz = 0.0
+    @vx = 0.0
+    @vy = 0.0
+    @vz = 0.0
+    @qw = 1.0
+    @qx = 0.0
+    @qy = 0.0
+    @qz = 0.0
+    @p = 0.0
+    @q = 0.0
+    @r = 0.0
+    @rpm = 0.0
+    # seconds a turbofan's lever has asked for more than its maximum
+    # continuous thrust (engine.cul, Turbofan)
+    @takeoff_s = 0.0
+    @flap = 0.0
+    # the gear, 0 up .. 1 down and locked (a fixed gear stays at 1)
+    @gear = 1.0
+    # tyre deflection per contact point (m), along and across the wheel:
+    # what holds a stopped wheel still (fdm step, "tyres")
+    @e_long = iota(MAX_CONTACTS).map(|_| 0.0)
+    @e_lat = iota(MAX_CONTACTS).map(|_| 0.0)
+    # steps since a wheel, or the hull afloat, last touched (0 while one
+    # touches; a belly on the ground counts as flying): a touchdown is a
+    # wheel, or the hull on the water, touching after more than half a
+    # second of flight
+    @airborne_ticks = 0
+    # the turbulence's filters, each of unit variance (wind.cul)
+    @turb_u = 0.0
+    @turb_v = 0.0
+    @turb_w = 0.0
+    @turb_p = 0.0
+  }
+
+  # Off the ground: no tyre is deflected.
+  clear_contacts() {
+    for i in range(MAX_CONTACTS) {
+      @e_long[i] = 0.0
+      @e_lat[i] = 0.0
+    }
+    self
+  }
+
+  # In flight, as if it had flown longer than AIRBORNE_S (`flown`): no tyre
+  # is deflected, the first wheel to touch is a touchdown and the gear may
+  # rise.
+  in_flight() {
+    self.clear_contacts()
+    @airborne_ticks = AIRBORNE_TICKS + 1
+    self
+  }
+
+  copy_from(o) {
+    snapshot.restore_fields(self, o)
+  }
+
+  # The state as plain data, and back (snapshot.cul).
+  save() {
+    snapshot.save_fields(self)
+  }
+
+  restore(v) {
+    snapshot.restore_fields(self, v)
+  }
+
+  # Attitude from heading (grid, degrees clockwise from north), pitch and
+  # roll (degrees, nose up and right wing down positive).
+  set_attitude(heading, pitch, roll) {
+    let d = units.D2R
+    let (cy, sy) = (Math.cos(heading * d / 2.0), Math.sin(heading * d / 2.0))
+    let (cp, sp) = (Math.cos(pitch * d / 2.0), Math.sin(pitch * d / 2.0))
+    let (cr, sr) = (Math.cos(roll * d / 2.0), Math.sin(roll * d / 2.0))
+    # body -> NED (yaw, pitch, roll), then NED -> ENU (a half turn about (1,1,0)/sqrt 2)
+    let nw = cr * cp * cy + sr * sp * sy
+    let nx = sr * cp * cy - cr * sp * sy
+    let ny = cr * sp * cy + sr * cp * sy
+    let nz = cr * cp * sy - sr * sp * cy
+    let h = Math.sqrt(0.5)
+    @qw = h * (-nx - ny)
+    @qx = h * (nw + nz)
+    @qy = h * (nw - nz)
+    @qz = h * (ny - nx)
+    self
+  }
+}
+
+class Controls {
+  new() {
+    @elevator = 0.0      # -1..1, +nose up
+    @aileron = 0.0       # -1..1, +roll right
+    @rudder = 0.0        # -1..1, +nose right; also steers a steered nose wheel
+    @trim = 0.0          # -1..1, +nose up
+    @aileron_trim = 0.0  # -1..1, +roll right (a table without the trim ignores it)
+    @throttle = 0.0      # 0..1
+    @flaps = 0           # detent index
+    @brake = 0.0         # 0..1, the mains' brakes
+    @brake_diff = 0.0    # -1..1, +the right's: the side whose brake is pressed
+    # more, the other's let off by as much (0: both alike)
+    @gear_down = true  # the gear lever (a fixed gear ignores it)
+  }
+
+  save() {
+    snapshot.save_fields(self)
+  }
+
+  restore(v) {
+    snapshot.restore_fields(self, v)
+  }
+}
+
+# What the step reports besides the next state. Instruments, assists, the
+# autopilot and the debrief read these; none of them read State's internals.
+# The step writes every field and reads none: what one step leaves for the
+# next lives in State.
+class Obs {
+  new() {
+    @tick = 0
+    @x = 0.0
+    @y = 0.0
+    @alt = 0.0      # m above sea level
+    @agl = 0.0      # m above the ground under the CG, minus the gear height
+    @wheel_h = 0.0  # m, the lowest wheel above the ground (a radio altimeter set to the wheels)
+    @nose_h = 0.0   # m, the nose wheel above the ground under it (negative: pressed in)
+    @main_h = 0.0   # m, the lower main wheel above the ground under it
+    @tas = 0.0      # m/s
+    @ias = 0.0      # m/s (equivalent airspeed)
+    @gs = 0.0       # m/s over the ground
+    @track = 0.0    # degrees, grid
+    @vs = 0.0       # m/s, up positive
+    @heading = 0.0  # degrees, grid
+    @pitch = 0.0    # degrees
+    @roll = 0.0     # degrees
+    @p = 0.0        # body rates, rad/s
+    @q = 0.0
+    @r = 0.0
+    @alpha = 0.0  # rad
+    @beta = 0.0   # rad
+    @nz = 1.0     # load factor, g
+    @ny = 0.0     # lateral load factor, g, right positive
+    @stall = 0.0  # 0 attached .. 1 fully stalled
+    @rpm = 0.0
+    @power = 0.0                 # the engine's output as a share of its full output (0 at idle; sim/engine.cul says how each kind counts it)
+    @slip_q = 0.0                # Pa, what the propeller's slipstream adds to the free stream's dynamic pressure over the elevator and the rudder
+    @flap = 0.0                  # degrees, actual
+    @gear = 1.0                  # the gear, 0 up .. 1 down and locked
+    @wheels = 0                  # wheels touching the ground
+    @skid = 0.0                  # m/s, the fastest a tyre's patch slides across: its side deflection past the friction limit, a step's worth (along the wheel a rolling tyre always rides its limit)
+    @touchdown = false           # a wheel, or the hull on the water, touched after flying (this step only)
+    @touchdown_sink = 0.0        # m/s down at that moment (0 on other steps)
+    @max_compression = 0.0       # m, deepest wheel this step
+    @strike = ''                 # the non-wheel part touching the ground that is closing fastest
+    @strike_speed = 0.0          # m/s, how fast the fastest such part is closing on the ground
+    @ground = kinds.NONE         # the worst kind of ground a wheel, the belly or the hull touches (world/kinds.cul), NONE when none does
+    @afloat = 0                  # the hull's stations the water carries (an aircraft with a [hull] only)
+    @wheel_ground = kinds.NONE   # the worst kind of ground a wheel touches, NONE when none does
+    @strike_ground = kinds.NONE  # the kind of ground under the strike's part, NONE when it is not asked (world/kinds.cul)
+    @building = ''               # the part inside a building, '' when none is
+    @struck = ''                 # what that part is inside: 'building' or 'bridge' (a landmark that is no bridge is a building), '' when none
+  }
+
+  # A pilot reads the last step's Obs, so a saved flight keeps it too.
+  save() {
+    snapshot.save_fields(self)
+  }
+
+  restore(v) {
+    snapshot.restore_fields(self, v)
+  }
+}
+
+class Aircraft {
+  new(t) {
+    @name = t.name
+    @mass = t.mass.mass
+    @ixx = t.mass.ixx
+    @iyy = t.mass.iyy
+    @izz = t.mass.izz
+    @s = t.geometry.wing_area
+    @b = t.geometry.span
+    @c = t.geometry.chord
+    @wing_z = t.geometry.wing_z
+    @cl0 = t.lift.cl0
+    @cl_a = t.lift.cl_alpha
+    @cl_q = t.lift.cl_q
+    @a_stall = t.lift.alpha_stall
+    @a_stall_flap = t.lift.alpha_stall_flap
+    @stall_k = t.lift.stall_sharpness
+    @cl_post = t.lift.post_stall_cl
+    @cl_flap = t.lift.flap_cl
+    @cl_ge = t.lift.ground_effect_cl
+    @cd0 = t.drag.cd0
+    @cd_k = t.drag.induced_k
+    @cd_flap = t.drag.flap_cd
+    @cd_b = t.drag.beta_cd
+    @cd_post = t.drag.post_stall_cd
+    @cy_b = t.side.cy_beta
+    @cy_dr = t.side.cy_rudder
+    @cm0 = t.pitch.cm0
+    @cm_a = t.pitch.cm_alpha
+    @cm_q = t.pitch.cm_q
+    @cm_de = t.pitch.cm_elevator
+    @cm_trim = t.pitch.cm_trim
+    @cm_flap = t.pitch.cm_flap
+    @cl_b = t.roll.cl_beta
+    @cl_p = t.roll.cl_p
+    @cl_r = t.roll.cl_r
+    @cl_da = t.roll.cl_aileron
+    # A table with an [aileron_trim] section has the trim the pilot moves:
+    # its tab floats the ailerons off their centre, a
+    # full trim as far as `aileron_per_trim` of their travel, and the
+    # aileron commanded is held off there. Without one the trim is the
+    # rigging's, set on the ground, and the command does nothing.
+    @aileron_trims = t.has('aileron_trim')
+    @aileron_per_trim = @aileron_trims ? t.aileron_trim.cl / @cl_da : 0.0
+    @cl_dr = t.roll.cl_rudder
+    @cn_b = t.yaw.cn_beta
+    @cn_r = t.yaw.cn_r
+    @cn_p = t.yaw.cn_p
+    @cn_da = t.yaw.cn_aileron
+    @cn_dr = t.yaw.cn_rudder
+    # what turns and pushes: sim/engine.cul, by the table's [engine] kind
+    @engine = engines.engine_of(t)
+    @cn0 = t.rigging.cn0
+    @croll0 = t.rigging.cl0
+    @flap_detents = t.flaps.detents.map(|d| to_float(d))
+    @flap_labels = t.flaps.labels
+    # the airspeed limitations (KIAS), for the instruments and the
+    # autopilot's target speed: the flaps' at each stage past up, the last
+    # the full flap's (the tape's white band), and the gear's while it is
+    # down, nil on an aircraft that publishes none
+    @vfe_kts = t.speeds.flaps_extended.map(|kt| to_float(kt))
+    @vfe_kt = @vfe_kts[@vfe_kts.size() - 1]
+    @vle_kt = t.speeds.gear_extended
+    @vno_kt = t.speeds.max_structural
+    @vne_kt = t.speeds.never_exceed
+    # the take-off band the elevator trim's indicator paints (the trim's
+    # values, low to high), for the instruments; nil on one with a mark
+    # alone
+    @takeoff_trim_band = t
+      .pitch
+      .get('takeoff_trim_band', nil)
+      ?.map(|v| to_float(v))
+    let band = @takeoff_trim_band
+    throw "{@name}: takeoff_trim_band {band}, not [low, high] in -1..1" if band !=
+      nil &&
+      !(band.size() == 2 &&
+        -1.0 <= band[0] &&
+        band[0] < band[1] &&
+        band[1] <= 1.0)
+    # what pilots (pilots/) fly it by; the model itself never reads it. Its
+    # final's speeds (pilots/attitude.cul final_stage): flap stage 1's, where
+    # the final begins, and stage 2's if its middle is flown with more
+    @pilot = t.pilot
+    # A take-off's flap stage, rotation speed and initial climb speed
+    # (KIAS): the table's, and from the water its `water_takeoff`'s where
+    # it has one (the amphibian's handbook takes off from the water with
+    # full flap), each by `takeoff(water)`
+    let land = {
+      flaps: @pilot.takeoff_flaps,
+      rotate_kt: @pilot.rotate_kt,
+      climb_kt: @pilot.initial_climb_kt,
+    }
+    let water = @pilot.water_takeoff ?? {}
+    for k in water.keys() {
+      throw "{@name}: water_takeoff has '{k}', not one of {land.keys()}" unless land.has(k)
+    }
+    @takeoffs = {land: land, water: {...land, ...water}}
+    # what the cockpit hears as the stall warning (sim/sound.cul); the
+    # model itself never reads it
+    @stall_sound = t.stall_warning.sound
+    let finals = @pilot.final_kt.size()
+    let last = @flap_detents.size() - 1
+    throw "{@name}: final_kt has {finals} speeds, for stage 1 and at most stage 2 of {last}" if finals <
+      1 ||
+      finals > Math.min(2, last)
+    throw "{@name}: flaps_extended has {@vfe_kts.size()} speeds, one for each of the {last} stages past up" if @vfe_kts.size() !=
+      last
+    @flap_full = t.flaps.full
+    @flap_rate = t.flaps.rate
+    # A table with a [gear] section retracts its wheels; without one they
+    # are fixed (their drag is in cd0).
+    @retracts = t.has('gear')
+    @gear_time = @retracts ? t.gear.transit_s : 0.0
+    @gear_cd = @retracts ? t.gear.cd : 0.0
+    @tyre_roll = t.tyres.roll
+    @tyre_brake = t.tyres.brake
+    # on each kind of ground (world/kinds.cul), indexed by it: the shares of
+    # aircraft/ground.toml times the pavement's
+    @roll_on = kinds.NAMES.map(|k| @tyre_roll * GROUND.get(k, GROUND.open).roll)
+    @brake_on = kinds.NAMES.map(|k| @tyre_brake *
+      GROUND.get(k, GROUND.open).brake)
+    @tyre_lat = t.tyres.lateral
+    @tyre_k = t.tyres.stiffness
+    @tyre_c = t.tyres.damping
+    @tyre_relax = t.tyres.relaxation
+    @struct_slip = t.structure.slip_speed
+    @max_compression = t.tyres.max_compression
+    @crash_closing = t.structure.crash_fpm / units.FPM
+    # The points that meet the ground, as parallel arrays so the step
+    # indexes Floats: the contacts first (`n_contacts`, the wheels and the
+    # structure), then the stations of a hull, which
+    # meet the water alone. A table with a [hull] floats; without one, the
+    # water is ground like any other until the judge ends the flight at its
+    # touch (sim/judge.cul).
+    let cs = t.contacts
+    @n_contacts = cs.size()
+    throw "{@name}: more than {MAX_CONTACTS} contact points" if @n_contacts >
+      MAX_CONTACTS
+    @floats = t.has('hull')
+    let hs = @floats ? t.hull.stations : []
+    @n_points = @n_contacts + hs.size()
+    let both = |of_contact, of_station| cs.map(of_contact) + hs.map(of_station)
+    @c_name = both(|c| c.name, |h| h.name)
+    @c_x = both(|c| c.pos[0], |h| h.pos[0])
+    @c_y = both(|c| c.pos[1], |h| h.pos[1])
+    @c_z = both(|c| c.pos[2], |h| h.pos[2])
+    @c_wheel = both(|c| c.wheel, |_| false)
+    @c_hull = both(|_| false, |_| true)
+    # what the aircraft rests on: the wheels, the belly a table marks
+    # `belly`, and the hull on the water, whose ground is Obs.ground; a
+    # wingtip, the tail or the prop only scrapes
+    @c_rests = both(|c| c.wheel || c.get('belly', false), |_| true)
+    # A contact the table marks `water = false` meets no ground in the
+    # water: it passes into it (an amphibian's belly, carried there by its
+    # hull, and its tail and wingtips, which dip in and scrape)
+    @c_on_water = both(|c| c.get('water', true), |_| true)
+    # where the step asks the kind of the ground under a point that touches
+    @c_asks = iota(@n_points).map(|i| @c_rests[i] || !@c_on_water[i])
+    # a hull's stations: the waterplane each floats on (m^2), its beam (m),
+    # and its drag and planing lift (per (rho / 2) v^2 x beam x depth)
+    @c_area = both(|_| 0.0, |h| h.area)
+    @c_beam = both(|_| 0.0, |h| h.beam)
+    @c_cd = both(|_| 0.0, |h| h.drag)
+    @c_cl = both(|_| 0.0, |h| h.planing)
+    @hull_cd_side = @floats ? t.hull.side_drag : 0.0
+    @hull_damp = @floats ? t.hull.damping : 0.0
+    @hull_depth = @floats ? t.hull.depth : 0.0
+    # the hull's lowest station (m below the CG) and its whole waterplane
+    @hull_keel = @floats ? hs.map(|h| h.pos[2]).max() : 0.0
+    @hull_area = hs.map(|h| h.area).sum()
+    @wheel_ix = iota(@n_contacts).filter(|i| @c_wheel[i])
+    @nose_ix = @c_name.index_of('nose')
+    @left_ix = @c_name.index_of('left main')
+    @right_ix = @c_name.index_of('right main')
+    for (
+      name,
+      i,
+    ) in [('nose', @nose_ix), ('left main', @left_ix), ('right main', @right_ix)] {
+      throw "{@name}: no '{name}' contact (Obs.nose_h and main_h)" if i < 0 ||
+        !@c_wheel[i]
+    }
+    @c_steer = both(|c| c.get('steer', 0.0), |h| h.get('steer', 0.0))
+    # a castering wheel turns freely to where it rolls: no side force, and
+    # the rudder does not steer it
+    @c_caster = both(|c| c.get('caster', false), |_| false)
+    for i in iota(@n_contacts) {
+      throw "{@name}: '{@c_name[i]}' casters and steers" if @c_caster[i] &&
+        @c_steer[i] != 0.0
+    }
+    # a castering wheel among them: the aircraft turns slow by its brakes
+    @casters = @c_caster.any(|x| x)
+    @c_brake = both(|c| c.get('brake', false), |_| false)
+    # each brake's side, by where it is: -1 left, 1 right, 0 on the
+    # centreline, which no lean lets off (Controls.brake_diff)
+    @c_side = both(
+      |c| c.pos[1] < 0.0 ? -1.0 : c.pos[1] > 0.0 ? 1.0 : 0.0,
+      |_| 0.0,
+    )
+    @c_k = both(|c| c.get('spring', t.structure.spring), |_| 0.0)
+    @c_d = both(|c| c.get('damper', t.structure.damper), |_| 0.0)
+    @c_mu = t.structure.friction
+    @unload = t.structure.unload
+    @reach = iota(@n_contacts)
+      .map(|i| Math.sqrt(@c_x[i] ** 2 + @c_y[i] ** 2 + @c_z[i] ** 2))
+      .max()
+    # height of the CG above flat ground when resting on the wheels, unloaded
+    @gear_height = @wheel_ix.map(|i| @c_z[i]).max()
+    # The pitch (degrees, nose up) at which a part behind the main wheels
+    # (the tail) meets flat ground as the aircraft rotates on them: the
+    # limit the flare and the rotation stay short of. The table must give
+    # such a part: without one, nothing would warn of the tail.
+    let pivot = @wheel_ix.min_by(|i| @c_x[i])
+    let behind = iota(@n_contacts).filter(|i| !@c_wheel[i] &&
+      @c_x[i] < @c_x[pivot])
+    if behind.empty() {
+      throw "{@name}: no contact point behind the main wheels (the tail)"
+    }
+    @tail_strike_deg = behind
+      .map(|i| Math.atan2(@c_z[pivot] - @c_z[i], @c_x[pivot] - @c_x[i]) * R2D)
+      .min()
+    # where the stall warning begins at full flap, the lowest of any setting
+    # (the first angle `stalled` reaches STALL_WARNING at)
+    @stall_warning_alpha = stall_warning_alpha(self, 1.0)
+  }
+
+  # The take-off flown from a runway, or from the water (`water`): its flap
+  # stage, rotation speed and initial climb speed (KIAS)
+  takeoff(water) {
+    @takeoffs[water ? 'water' : 'land']
+  }
+
+  # The gear at `g` (0 up .. 1 down) as this aircraft can hold it: a fixed
+  # gear is always down
+  gear_at(g) {
+    @retracts ? g : 1.0
+  }
+
+  # The pitch (deg) that puts the nose wheel `up` m above the mains
+  nose_up_deg(up) {
+    let dx = @c_x[@nose_ix] - @c_x[@left_ix]
+    let dz = @c_z[@nose_ix] - @c_z[@left_ix]  # body z is down
+    (Math.atan2(dz, dx) + Math.asin(up / Math.sqrt(dx * dx + dz * dz))) /
+      units.D2R
+  }
+
+  static load(name) {
+    Aircraft(TOML.parse(Dir.embedded('aircraft').read("{name}.toml")))
+  }
+}
+
+fn clamp1(x) {
+  x > 1.0 ? 1.0 : x < -1.0 ? -1.0 : x
+}
+
+# The ailerons as they stand: the command held off where the trim floats
+# them, within their travel
+fn ailerons(ac, c) {
+  clamp1(c.aileron + ac.aileron_per_trim * c.aileron_trim)
+}
+
+# --- the stages of one step ----------------------------------------------------
+#
+# Plain functions of their arguments: the aircraft's table, the state they
+# advance, and what the stages before them computed. Model.step calls them
+# in order.
+
+# Actuators: the flap moves toward its detent at its rate.
+fn actuate(ac, s, c, dt) {
+  let flap_target = ac.flap_detents[c.flaps]
+  let flap_step = ac.flap_rate * dt
+  s.flap = cond {
+    s.flap < flap_target - flap_step => s.flap + flap_step,
+    s.flap > flap_target + flap_step => s.flap - flap_step,
+    _ => flap_target,
+  }
+}
+
+# The retractable gear moves toward its lever over `gear_time`. Down and
+# locked, it does not rise until the aircraft has flown (`flown`: a squat
+# switch on the legs, which a hop on the takeoff roll does not trip; a gear
+# not locked carries no weight to hold it, as afloat on the hull), and
+# locks down only once every wheel is clear of the ground: one still below
+# it holds the gear short of locking, so no wheel appears inside the ground
+# (nor inside the water, where it would catch). r11..r33 rotate the body
+# frame into the world's.
+fn gear(ac, env, s, c, dt, r11, r12, r13, r21, r22, r23, r31, r32, r33) {
+  let travel = dt / ac.gear_time
+  if !c.gear_down {
+    s.gear = Math.max(s.gear - travel, 0.0) if flown(s) || s.gear < 1.0
+  } else if s.gear < 1.0 {
+    let g = Math.min(s.gear + travel, 1.0)
+    if g < 1.0 {
+      s.gear = g
+      return
+    }
+    for i in ac.wheel_ix {
+      let (bx, by, bz) = (ac.c_x[i], ac.c_y[i], ac.c_z[i])
+      let wz = s.pz + r31 * bx + r32 * by + r33 * bz
+      let wx = s.px + r11 * bx + r12 * by + r13 * bz
+      let wy = s.py + r21 * bx + r22 * by + r23 * bz
+      if env.ground_height(wx, wy) >= wz {
+        return
+      }
+    }
+    s.gear = 1.0
+  }
+}
+
+# Prandtl-Wieselsberger influence coefficient: the share of induced drag
+# the ground takes away with the wing `wing_h` metres above it (0 high up).
+fn ground_effect(ac, wing_h) {
+  let hb = wing_h / ac.b
+  Math.clamp((1.0 - 1.32 * hb) / (1.05 + 7.4 * hb), 0.0, 1.0)
+}
+
+# How far the wing has stalled at angle of attack `alpha` (rad) with the
+# flaps `ff` of the way down: 0 attached, 1 stalled, blended over a few
+# degrees either side of the stall angle (and of its negative, flaps
+# ignored).
+fn stalled(ac, alpha, ff) {
+  let a_stall = ac.a_stall + ac.a_stall_flap * ff
+  let a_neg = ac.a_stall
+  let e1 = Math.exp(-ac.stall_k * (alpha - a_stall))
+  let e2 = Math.exp(ac.stall_k * (alpha + a_neg))
+  (1.0 + e1 + e2) / ((1.0 + e1) * (1.0 + e2))
+}
+
+# `Obs.stall` from which the stall warning sounds (the HUD's STALL, where
+# the autopilot lets go)
+let STALL_WARNING = 0.05
+# The warning reads the airflow, as the real vane and horn do: with next to
+# none (taxiing, stopped) its direction is noise, so it stays quiet. The
+# HUD's angle of attack shows from the same airspeed (render/hud.cul).
+let WARNING_AIRFLOW_KT = 20.0
+
+# Whether the stall warning sounds: the HUD's STALL, the horn, and where the
+# autopilot lets go.
+fn stall_warning(o) {
+  o.ias > WARNING_AIRFLOW_KT * units.KT && o.stall > STALL_WARNING
+}
+
+# The angle of attack (rad) where the warning begins with the flaps `ff` of
+# the way down: the first one `stalled` reaches STALL_WARNING at, going up
+# from no lift's side of the stall (the blend is monotone there).
+fn stall_warning_alpha(ac, ff) {
+  mut lo = 0.0
+  mut hi = ac.a_stall + ac.a_stall_flap * ff
+  for _ in range(60) {
+    let mid = 0.5 * (lo + hi)
+    if stalled(ac, mid, ff) < STALL_WARNING {
+      lo = mid
+    } else {
+      hi = mid
+    }
+  }
+  hi
+}
+
+# The air's forces and moments in the body frame, the engine's included,
+# from the flow (u, v, w) through the body (m/s) and the air's roll `pg`
+# (rad/s, the turbulence's roll gust) at density `rho`. Runs the engine
+# one step of `dt` (its rpm, in `s`: sim/engine.cul). Reports the angles of
+# the flow, the stall, the airspeeds and the engine's power into `o`.
+# Returns (fx, fy, fz, mx, my, mz).
+fn air_forces(ac, s, c, o, u, v, w, pg, rho, wing_h, dt) {
+  let ff = s.flap / ac.flap_full
+  let vel = Math.sqrt(u * u + v * v + w * w)
+  let vxz = Math.sqrt(u * u + w * w)
+  let vn = Math.max(vel, 1.0)  # for the non-dimensional rates
+  let alpha = Math.atan2(w, u)
+  let beta = vel > 1.0e-6 ? Math.asin(Math.clamp(v / vel, -1.0, 1.0)) : 0.0
+  let qbar = 0.5 * rho * vel * vel
+  # rolling against the air, which rolls at the gust's `pg`
+  let ph = (s.p - pg) * ac.b / (2.0 * vn)
+  let qh = s.q * ac.c / (2.0 * vn)
+  let rh = s.r * ac.b / (2.0 * vn)
+  let sigma = ground_effect(ac, wing_h)
+  let sig = stalled(ac, alpha, ff)
+  let da = ailerons(ac, c)
+
+  # coefficients
+  let sin_a = Math.sin(alpha)
+  let cl_att = (ac.cl0 + ac.cl_a * alpha + ac.cl_flap * ff + ac.cl_q * qh) *
+    (1.0 + ac.cl_ge * sigma)
+  let cl = (1.0 - sig) * cl_att + sig * ac.cl_post * Math.sin(2.0 * alpha)
+  let cd = ac.cd0 +
+    ac.cd_flap * ff +
+    (1.0 - sig) * ac.cd_k * (1.0 - sigma) * cl_att * cl_att +
+    sig * ac.cd_post * sin_a * sin_a +
+    ac.cd_b * beta * beta +
+    ac.gear_cd * s.gear
+  let cy = ac.cy_b * beta
+  let cm = (1.0 - sig) * ac.cm0 +
+    ac.cm_a * sin_a +
+    ac.cm_q * qh +
+    ac.cm_flap * ff
+  let croll = ac.croll0 +
+    ac.cl_b * beta +
+    ac.cl_p * ph +
+    ac.cl_r * rh +
+    ac.cl_da * da
+  let cn = ac.cn0 +
+    ac.cn_b * Math.sin(beta) +
+    ac.cn_r * rh +
+    ac.cn_p * ph +
+    ac.cn_da * da
+  # the tail's controls, which the propeller's slipstream blows over too
+  let cm_tail = ac.cm_de * c.elevator + ac.cm_trim * c.trim
+  let cy_tail = ac.cy_dr * c.rudder
+  let croll_tail = ac.cl_dr * c.rudder
+  let cn_tail = ac.cn_dr * c.rudder
+
+  # forces and moments
+  let qs = qbar * ac.s
+  # Lift and the pitching moment come from the flow along the chord only:
+  # air blowing along the span lifts nothing (the cos^2 of sweep theory).
+  # Without this a crosswind on a parked aircraft, where u and w are
+  # nearly zero, makes lift from their ratio at the full dynamic pressure.
+  let qs_xz = 0.5 * rho * vxz * vxz * ac.s
+  let lift = qs_xz * cl
+  let drag = qs * cd
+  let (t, emx, emy, emz) = ac.engine.run(s, c.throttle, dt, u, w, qbar, rho, o)
+  # the slipstream's dynamic pressure over the elevator and the rudder on
+  # top of the free stream's: they bite harder with the power, and with no
+  # flow but the slipstream's
+  let slip_q = ac.engine.tail_dq * Math.max(t, 0.0)
+  let qs_slip = slip_q * ac.s
+  let qs_tail = qs + qs_slip
+  mut fx = 0.0
+  mut fy = qs * cy + qs_tail * cy_tail
+  mut fz = 0.0
+  if vel > 1.0e-6 {
+    fx -= drag * u / vel
+    fy -= drag * v / vel
+    fz -= drag * w / vel
+  }
+  if vxz > 1.0e-6 {
+    fx += lift * w / vxz
+    fz -= lift * u / vxz
+  }
+  fx += t
+  let mx = ac.b * (qs * croll + qs_tail * croll_tail) + emx
+  let my = ac.c * (qs_xz * cm + (qs_xz + qs_slip) * cm_tail) + emy
+  let mz = ac.b * (qs * cn + qs_tail * cn_tail) + emz
+
+  o.alpha = alpha
+  o.beta = beta
+  o.slip_q = slip_q
+  o.stall = sig
+  o.tas = vel
+  o.ias = vel * Math.sqrt(rho / RHO0)
+  (fx, fy, fz, mx, my, mz)
+}
+
+# The ground's forces on every point that touches it, added to the forces
+# and moments so far (body frame, r11..r33 the rotation body -> world): the
+# wheels, the structure, and a hull's stations on the water, whose ground is
+# the water where world/terrain.cul's kind says so, at the height it gives
+# (`hull_on`: the ground under the CG is water, where alone they are asked
+# about; elsewhere the belly's points carry the hull). Updates the tyres'
+# deflections in `s` and reports the wheels on the ground, the deepest
+# compression, any part of the structure that touches, the stations afloat
+# and the kinds of ground under what rests into `o`. Returns (fx, fy, fz,
+# mx, my, mz).
+#
+# A hull's station under the water carries:
+#
+#   buoyancy  the water's weight over its waterplane (`c_area`) and depth
+#             (Archimedes), along the water's normal
+#   planing   lift along the normal growing with the square of the speed
+#             along the keel and with the depth, by the station's own
+#             coefficient (the step's planes, the bow and the stern little):
+#             as it speeds up the hull rises onto the step and sinks less,
+#             so its drag stops growing with the speed (the hump) and falls
+#             as the wing takes the weight
+#   drag      the water's, along the keel and across it, with the square of
+#             the speed and the depth (the wetted length): across, the keel
+#             holds it straight
+#   damping   along the normal, the heave's, per square metre of waterplane
+#
+# its depth counted to the table's `depth` at most (below it the hull is
+# all under). The keel's way is the body's x, turned by the rudder at a
+# station that steers (the water rudder), as a nose wheel's is.
+fn contacts(
+  ac,
+  env,
+  s,
+  c,
+  o,
+  dt,
+  hull_on,
+  fx,
+  fy,
+  fz,
+  mx,
+  my,
+  mz,
+  r11,
+  r12,
+  r13,
+  r21,
+  r22,
+  r23,
+  r31,
+  r32,
+  r33,
+) {
+  let (p, q, r) = (s.p, s.q, s.r)
+  mut (sx, sy, sz, tx, ty, tz) = (fx, fy, fz, mx, my, mz)
+  mut wheels = 0
+  mut skid = 0.0
+  mut afloat = 0
+  mut max_comp = 0.0
+  mut strike = ''
+  mut strike_speed = 0.0
+  mut strike_kind = kinds.NONE
+  mut worst = kinds.NONE
+  mut wheel_worst = kinds.NONE
+  let stowed = ac.retracts && s.gear < 1.0
+  for i in range(ac.n_points) {
+    let wheel = ac.c_wheel[i]
+    let hull = ac.c_hull[i]
+    # a wheel not down and locked is in its well, or folds
+    if stowed && wheel {
+      s.e_long[i] = 0.0
+      s.e_lat[i] = 0.0
+      continue
+    }
+    continue if hull && !hull_on
+    let bx = ac.c_x[i]
+    let by = ac.c_y[i]
+    let bz = ac.c_z[i]
+    let wz = s.pz + r31 * bx + r32 * by + r33 * bz
+    let wx = s.px + r11 * bx + r12 * by + r13 * bz
+    let wy = s.py + r21 * bx + r22 * by + r23 * bz
+    let ground = env.ground_height(wx, wy)
+    let vdepth = ground - wz
+    if vdepth <= 0.0 {
+      # (only a wheel's tyre is ever deflected)
+      if wheel {
+        s.e_long[i] = 0.0
+        s.e_lat[i] = 0.0
+      }
+      continue
+    }
+    # the kind of the ground under what the aircraft rests on, and under a
+    # part the water is no ground to; a scrape of any other part is told by
+    # its speed alone
+    let kind = ac.c_asks[i] ? env.ground_kind(wx, wy) : kinds.NONE
+    let water = kind == kinds.WATER
+    # a hull's station on land: the belly's points carry it there
+    continue if hull && !water
+    # velocity of the contact point: v + R (omega x r)
+    let ox = q * bz - r * by
+    let oy = r * bx - p * bz
+    let oz = p * by - q * bx
+    let pvz = s.vz + r31 * ox + r32 * oy + r33 * oz
+    if water && !ac.c_on_water[i] {
+      # a part the water is no ground to passes into it, told as a scrape
+      # by how fast it closes on the level water if it rests on nothing
+      # there (a wingtip, the tail)
+      if !ac.c_rests[i] && (strike.empty() || -pvz > strike_speed) {
+        strike = ac.c_name[i]
+        strike_speed = -pvz
+        strike_kind = kind
+      }
+      continue
+    }
+    # The spring, the damper and the strike speed act along the ground's
+    # normal, so a wing that meets a hillside is stopped by it rather than
+    # lifted over it. On level ground (the water is) the normal is (0, 0,
+    # 1) and every product below is exact.
+    let (nx, ny, nz) = water ? UP : env.ground_normal(wx, wy, ground)
+    let depth = hull ? Math.min(vdepth * nz, ac.hull_depth) : vdepth * nz
+    worst = Math.max(worst, kind) if ac.c_rests[i]
+    wheel_worst = Math.max(wheel_worst, kind) if wheel
+    let pvx = s.vx + r11 * ox + r12 * oy + r13 * oz
+    let pvy = s.vy + r21 * ox + r22 * oy + r23 * oz
+    # its speed along the normal (negative: closing on the ground)
+    let pvn = pvx * nx + pvy * ny + pvz * nz
+    # Effective mass of the body at this point along the normal, whose body
+    # frame components are (bnx, bny, bnz). No dissipative force may exceed
+    # what stops the point within one step: past that, an explicit damper
+    # reverses the motion and adds energy (a wingtip weighs ~40 kg to the
+    # ground through roll inertia).
+    let bnx = r11 * nx + r21 * ny + r31 * nz
+    let bny = r12 * nx + r22 * ny + r32 * nz
+    let bnz = r13 * nx + r23 * ny + r33 * nz
+    let cxn = by * bnz - bz * bny
+    let cyn = bz * bnx - bx * bnz
+    let czn = bx * bny - by * bnx
+    let stop = 1.0 /
+      (dt *
+        (1.0 / ac.mass +
+          cxn * cxn / ac.ixx +
+          cyn * cyn / ac.iyy +
+          czn * czn / ac.izz))
+    let damp_cap = stop * Math.abs(pvn)
+    # rolling direction on the ground (the wheel's heading, or the body's;
+    # a hull's keel)
+    let st = ac.c_steer[i] * c.rudder
+    let cs = Math.cos(st)
+    let sn = Math.sin(st)
+    mut hx = r11 * cs + r12 * sn
+    mut hy = r21 * cs + r22 * sn
+    let hl = Math.sqrt(hx * hx + hy * hy)
+    if hl > 1.0e-6 {
+      hx /= hl
+      hy /= hl
+    } else {
+      hx = 1.0
+      hy = 0.0
+    }
+    let v_long = pvx * hx + pvy * hy
+    let v_lat = pvx * hy - pvy * hx
+    mut n = 0.0
+    mut f_long = 0.0
+    mut f_lat = 0.0
+    if hull {
+      # the water's dynamic pressure's reach: half its density over the
+      # station's beam and depth
+      let wet = 0.5 * RHO_WATER * ac.c_beam[i] * depth
+      let fwd = Math.max(v_long, 0.0)
+      n = Math.max(
+        RHO_WATER * G * ac.c_area[i] * depth +
+          ac.c_cl[i] * wet * fwd * fwd +
+          Math.clamp(-ac.hull_damp * ac.c_area[i] * pvn, -damp_cap, damp_cap),
+        0.0,
+      )
+      f_long = Math.clamp(
+        -ac.c_cd[i] * wet * v_long * Math.abs(v_long),
+        -stop * Math.abs(v_long),
+        stop * Math.abs(v_long),
+      )
+      f_lat = Math.clamp(
+        -ac.hull_cd_side * wet * v_lat * Math.abs(v_lat),
+        -stop * Math.abs(v_lat),
+        stop * Math.abs(v_lat),
+      )
+    } else {
+      # structure crushes rather than springs back: it unloads on a softer spring
+      let k = wheel || pvn < 0.0 ? ac.c_k[i] : ac.c_k[i] * ac.unload
+      n = Math.max(
+        k * depth + Math.clamp(-ac.c_d[i] * pvn, -damp_cap, damp_cap),
+        0.0,
+      )
+      # a brake pressed as Controls.brake_diff shares it out: its side's on
+      # in full, the other's let off
+      let pressed = Math.clamp(1.0 + ac.c_side[i] * c.brake_diff, 0.0, 1.0)
+      let mu_long = wheel
+        ? ac.roll_on[kind] +
+          (ac.c_brake[i] ? ac.brake_on[kind] * c.brake * pressed : 0.0)
+        : ac.c_mu
+      let mu_lat = wheel ? ac.tyre_lat : ac.c_mu
+      # Friction. The one-step bound uses the effective mass along the
+      # normal for the horizontal direction.
+      if wheel {
+        # Tyres: a deflection of the contact patch (Dahl's bristle) carries
+        # any force below the friction limit, so a wheel held by friction
+        # stays put, and slides once the limit is passed. Across the wheel
+        # the deflection relaxes as the tyre rolls (Pacejka's relaxation
+        # length), so a rolling tyre's side force follows its slip angle.
+        # Stiffness is capped so the patch never rings faster than the step.
+        let kb = Math.min(ac.tyre_k, stop / dt)
+        let lim_long = mu_long * n / kb
+        let lim_lat = mu_lat * n / kb
+        let el = Math.clamp(s.e_long[i] + v_long * dt, -lim_long, lim_long)
+        s.e_long[i] = el
+        let damp = Math.min(ac.tyre_c, stop)
+        f_long = Math.clamp(-kb * el - damp * v_long, -mu_long * n, mu_long * n)
+        # a castering wheel swings round to where it rolls: nothing across
+        if ac.c_caster[i] {
+          s.e_lat[i] = 0.0
+        } else {
+          let et_free = (s.e_lat[i] + v_lat * dt) /
+            (1.0 + Math.abs(v_long) * dt / ac.tyre_relax)
+          let et = Math.clamp(et_free, -lim_lat, lim_lat)
+          skid = Math.max(skid, (Math.abs(et_free) - lim_lat) / dt)
+          s.e_lat[i] = et
+          f_lat = Math.clamp(-kb * et - damp * v_lat, -mu_lat * n, mu_lat * n)
+        }
+      } else {
+        # structure scrapes: sliding friction, smoothed through zero
+        f_long = Math.clamp(
+          -mu_long * n * clamp1(v_long / ac.struct_slip),
+          -stop * Math.abs(v_long),
+          stop * Math.abs(v_long),
+        )
+        f_lat = Math.clamp(
+          -mu_lat * n * clamp1(v_lat / ac.struct_slip),
+          -stop * Math.abs(v_lat),
+          stop * Math.abs(v_lat),
+        )
+      }
+    }
+    # the normal force along the normal, the friction level (on a hillside
+    # it is not quite in the surface, which only matters to a part that
+    # meets one at speed, and there the normal force is what stops it)
+    let gx = f_long * hx + f_lat * hy + n * nx
+    let gy = f_long * hy - f_lat * hx + n * ny
+    let gz = n * nz
+    # to the body frame, then add force and moment (r x F)
+    let cx = r11 * gx + r21 * gy + r31 * gz
+    let cy = r12 * gx + r22 * gy + r32 * gz
+    let cz = r13 * gx + r23 * gy + r33 * gz
+    sx += cx
+    sy += cy
+    sz += cz
+    tx += by * cz - bz * cy
+    ty += bz * cx - bx * cz
+    tz += bx * cy - by * cx
+    if wheel {
+      wheels += 1
+      max_comp = Math.max(max_comp, depth)
+    } else if hull {
+      afloat += 1
+    } else {
+      # the part closing fastest names the strike; the first seeds it even if
+      # it is separating (negative speed), which is clamped to 0 below
+      if strike.empty() || -pvn > strike_speed {
+        strike = ac.c_name[i]
+        strike_speed = -pvn
+        strike_kind = kind
+      }
+    }
+  }
+  o.wheels = wheels
+  o.skid = skid
+  o.afloat = afloat
+  o.max_compression = max_comp
+  o.strike = strike
+  o.strike_speed = Math.max(strike_speed, 0.0)
+  o.strike_ground = strike_kind
+  o.ground = worst
+  o.wheel_ground = wheel_worst
+  (sx, sy, sz, tx, ty, tz)
+}
+
+# The part of the aircraft inside a building (world/solids.cul's), or ''
+# when none is: its points that meet the ground and its CG (the cabin), put
+# in the world into `xs`, `ys`, `zs` (r11..r33 the rotation body -> world)
+# and asked about at once.
+fn in_building(
+  ac,
+  env,
+  s,
+  xs,
+  ys,
+  zs,
+  r11,
+  r12,
+  r13,
+  r21,
+  r22,
+  r23,
+  r31,
+  r32,
+  r33,
+) {
+  let n = ac.n_points
+  for i in range(n) {
+    let bx = ac.c_x[i]
+    let by = ac.c_y[i]
+    let bz = ac.c_z[i]
+    xs[i] = s.px + r11 * bx + r12 * by + r13 * bz
+    ys[i] = s.py + r21 * bx + r22 * by + r23 * bz
+    zs[i] = s.pz + r31 * bx + r32 * by + r33 * bz
+  }
+  xs[n] = s.px
+  ys[n] = s.py
+  zs[n] = s.pz
+  let k = env.first_in_building(xs, ys, zs, n + 1)
+  cond {
+    k < 0 => '',
+    k == n => 'cabin',
+    _ => ac.c_name[k],
+  }
+}
+
+# Semi-implicit Euler: the velocities from the forces and moments (body
+# frame, gravity included), then the position and attitude from the new
+# velocities. r11..r33 rotate the body frame into the world's at the start
+# of the step.
+fn integrate(
+  ac,
+  s,
+  dt,
+  fx,
+  fy,
+  fz,
+  mx,
+  my,
+  mz,
+  r11,
+  r12,
+  r13,
+  r21,
+  r22,
+  r23,
+  r31,
+  r32,
+  r33,
+) {
+  let m = ac.mass
+  let (p, q, r) = (s.p, s.q, s.r)
+  s.vx += (r11 * fx + r12 * fy + r13 * fz) / m * dt
+  s.vy += (r21 * fx + r22 * fy + r23 * fz) / m * dt
+  s.vz += (r31 * fx + r32 * fy + r33 * fz) / m * dt
+  let (ixx, iyy, izz) = (ac.ixx, ac.iyy, ac.izz)
+  s.p += (mx - (izz - iyy) * q * r) / ixx * dt
+  s.q += (my - (ixx - izz) * p * r) / iyy * dt
+  s.r += (mz - (iyy - ixx) * p * q) / izz * dt
+  s.px += s.vx * dt
+  s.py += s.vy * dt
+  s.pz += s.vz * dt
+  let (qw, qx, qy, qz) = (s.qw, s.qx, s.qy, s.qz)
+  let (np, nq, nr) = (s.p, s.q, s.r)
+  let nw = qw + 0.5 * (-qx * np - qy * nq - qz * nr) * dt
+  let nx = qx + 0.5 * (qw * np + qy * nr - qz * nq) * dt
+  let ny = qy + 0.5 * (qw * nq - qx * nr + qz * np) * dt
+  let nzq = qz + 0.5 * (qw * nr + qx * nq - qy * np) * dt
+  let k = 1.0 / Math.sqrt(nw * nw + nx * nx + ny * ny + nzq * nzq)
+  s.qw = nw * k
+  s.qx = nx * k
+  s.qy = ny * k
+  s.qz = nzq * k
+  s.tick += 1
+}
+
+class Model {
+  new(@ac, @env, *, @dt = DT) {
+    # No contact can touch from further over the ground (under the CG) than
+    # the aircraft's reach and the most the ground rises within it
+    @near = ac.reach + env.ground_rise(ac.reach)
+    # where the aircraft's points and its CG are in the world, for the
+    # question of the buildings
+    @xs = repeat(ac.n_points + 1, 0.0)
+    @ys = repeat(ac.n_points + 1, 0.0)
+    @zs = repeat(ac.n_points + 1, 0.0)
+  }
+
+  # Place the aircraft at rest on its wheels at (x, y), facing `heading`.
+  park(s, x, y, heading) {
+    let ac = @ac
+    s.px = x
+    s.py = y
+    # static deflection of the wheels, roughly, so it does not drop in
+    s.pz = @env.ground_height(x, y) + ac.gear_height - 0.06
+    s.vx = 0.0
+    s.vy = 0.0
+    s.vz = 0.0
+    s.p = 0.0
+    s.q = 0.0
+    s.r = 0.0
+    s.rpm = ac.engine.rpm_idle
+    s.takeoff_s = 0.0
+    s.flap = 0.0
+    s.gear = 1.0
+    s.set_attitude(heading, 0.0, 0.0)
+    s.clear_contacts()
+    s.airborne_ticks = 0
+    @env.wind.settle(s)
+    s
+  }
+
+  # Place the aircraft at rest afloat at (x, y), facing `heading`, the gear
+  # up: the hull at roughly the depth its stations' waterplanes float it
+  # at, to settle in a few seconds. Only an aircraft that floats.
+  afloat(s, x, y, heading) {
+    let ac = @ac
+    throw "{ac.name} has no hull to float on" if !ac.floats
+    self.park(s, x, y, heading)
+    let draft = ac.mass / (RHO_WATER * ac.hull_area)
+    s.pz = @env.ground_height(x, y) + ac.hull_keel - draft
+    s.gear = 0.0
+    s
+  }
+
+  # The rpm the engine settles at with `throttle`, flying `tas` m/s along
+  # its axis at `alt` metres.
+  steady_rpm(throttle, alt, tas) {
+    @ac.engine.steady_rpm(throttle, tas, @env.density(alt))
+  }
+
+  # Place the aircraft in flight with speed `tas` (m/s) along `heading`, the
+  # engine at the rpm of full throttle unless `rpm` says otherwise, the gear
+  # at `gear` (1 down: a fixed gear is always down; set Controls.gear_down to
+  # match, or the gear starts moving toward the lever).
+  launch(
+    s,
+    x,
+    y,
+    alt,
+    heading,
+    tas,
+    *,
+    pitch = 0.0,
+    flap = 0.0,
+    rpm = nil,
+    gear = 1.0,
+  ) {
+    let ac = @ac
+    s.px = x
+    s.py = y
+    s.pz = alt
+    let h = heading * Math.pi / 180.0
+    s.vx = tas * Math.sin(h)
+    s.vy = tas * Math.cos(h)
+    s.vz = 0.0
+    s.p = 0.0
+    s.q = 0.0
+    s.r = 0.0
+    s.rpm = rpm ?? self.steady_rpm(1.0, alt, tas)
+    s.takeoff_s = 0.0
+    s.flap = flap
+    s.gear = ac.gear_at(gear)
+    s.set_attitude(heading, pitch, 0.0)
+    s.in_flight()
+    @env.wind.settle(s)
+    s
+  }
+
+  # One step of 1/120 s: the next state into `s`, what it reports into `o`.
+  # The stages pass what they compute as arguments and return values; the
+  # forces and moments go from one to the next in the body frame, each
+  # stage adding its own in the order the sums were always made.
+  step(s, c, o) {
+    let ac = @ac
+    let env = @env
+    let dt = @dt
+
+    # rotation body -> world
+    let (qw, qx, qy, qz) = (s.qw, s.qx, s.qy, s.qz)
+    let r11 = 1.0 - 2.0 * (qy * qy + qz * qz)
+    let r12 = 2.0 * (qx * qy - qw * qz)
+    let r13 = 2.0 * (qx * qz + qw * qy)
+    let r21 = 2.0 * (qx * qy + qw * qz)
+    let r22 = 1.0 - 2.0 * (qx * qx + qz * qz)
+    let r23 = 2.0 * (qy * qz - qw * qx)
+    let r31 = 2.0 * (qx * qz - qw * qy)
+    let r32 = 2.0 * (qy * qz + qw * qx)
+    let r33 = 1.0 - 2.0 * (qx * qx + qy * qy)
+
+    # the flow over the aircraft in the body frame, through the wind there
+    let rho = env.density(s.pz)
+    let ground_cg = env.ground_height(s.px, s.py)
+    let agl = s.pz - ground_cg
+    let share = env.turbulence_share(s.px, s.py, s.pz)
+    let (wx, wy, wz, pg) = env.wind.blow(s, agl, share, ac.b, dt)
+    let ax = s.vx - wx
+    let ay = s.vy - wy
+    let az = s.vz - wz
+    let u = r11 * ax + r21 * ay + r31 * az
+    let v = r12 * ax + r22 * ay + r32 * az
+    let w = r13 * ax + r23 * ay + r33 * az
+    actuate(ac, s, c, dt)
+    if ac.retracts {
+      gear(ac, env, s, c, dt, r11, r12, r13, r21, r22, r23, r31, r32, r33)
+    }
+    # the wing's height over the ground below the CG, for ground effect
+    let wing_h = Math.max(agl + r33 * ac.wing_z, 0.1)
+
+    mut (
+      fx,
+      fy,
+      fz,
+      mx,
+      my,
+      mz,
+    ) = air_forces(ac, s, c, o, u, v, w, pg, rho, wing_h, dt)
+
+    # Far above the ground no contact can touch
+    if s.pz - ground_cg > @near {
+      o.wheels = 0
+      o.skid = 0.0
+      o.afloat = 0
+      o.max_compression = 0.0
+      o.strike = ''
+      o.strike_speed = 0.0
+      o.ground = kinds.NONE
+      o.wheel_ground = kinds.NONE
+      o.strike_ground = kinds.NONE
+    } else {
+      # a hull meets the water where the ground under the CG is water
+      let hull_on = ac.floats && env.ground_kind(s.px, s.py) == kinds.WATER
+      (
+        fx,
+        fy,
+        fz,
+        mx,
+        my,
+        mz,
+      ) = contacts(
+        ac,
+        env,
+        s,
+        c,
+        o,
+        dt,
+        hull_on,
+        fx,
+        fy,
+        fz,
+        mx,
+        my,
+        mz,
+        r11,
+        r12,
+        r13,
+        r21,
+        r22,
+        r23,
+        r31,
+        r32,
+        r33,
+      )
+    }
+
+    # a building meets the aircraft only where it stands as high as its reach
+    # under the CG: nothing pushes back, the judge ends the flight
+    o.building = s.pz - ac.reach < env.building_near(s.px, s.py, ac.reach)
+      ? in_building(
+        ac,
+        env,
+        s,
+        @xs,
+        @ys,
+        @zs,
+        r11,
+        r12,
+        r13,
+        r21,
+        r22,
+        r23,
+        r31,
+        r32,
+        r33,
+      )
+      : ''
+    o.struck = o.building.empty() ? '' : env.building_struck()
+
+    # load factor from everything but gravity, before adding it (ny: the
+    # sideways part, right positive, which a ball or an AHRS reads)
+    o.nz = -fz / (ac.mass * G)
+    o.ny = fy / (ac.mass * G)
+    let mg = ac.mass * G
+    integrate(
+      ac,
+      s,
+      dt,
+      fx - mg * r31,
+      fy - mg * r32,
+      fz - mg * r33,
+      mx,
+      my,
+      mz,
+      r11,
+      r12,
+      r13,
+      r21,
+      r22,
+      r23,
+      r31,
+      r32,
+      r33,
+    )
+
+    # what this step leaves for the next, and what it reports
+    # the water carrying the hull is the amphibian's undercarriage
+    let airborne = !supported(o)
+    o.touchdown = !airborne && flown(s)
+    o.touchdown_sink = 0.0
+    if o.touchdown {
+      # how fast the CG closes on the ground, along the ground's normal
+      let h = env.ground_height(s.px, s.py)
+      let (nx, ny, nz) = env.ground_normal(s.px, s.py, h)
+      o.touchdown_sink = -(s.vx * nx + s.vy * ny + s.vz * nz)
+    }
+    s.airborne_ticks = airborne ? s.airborne_ticks + 1 : 0
+    self.pose(s, o)
+  }
+
+  # The Obs of a state no step has reported yet, as one just placed is, into
+  # `o`: what the first step with the controls `c` would report of it. A
+  # step reports the air, the contacts, the engine's power and the loads as
+  # they stand at its start, so a step of a copy gives them; the position,
+  # the attitude and the rest the state alone says (`pose`) are its own.
+  observe(s, c, o) {
+    let t = State()
+    t.copy_from(s)
+    self.step(t, c, o)
+    self.pose(s, o)
+  }
+
+  # Fill the part of `o` the state alone says: its tick, the engine's rpm,
+  # the flaps and the gear, the position and the attitude.
+  pose(s, o) {
+    let ac = @ac
+    o.tick = s.tick
+    o.rpm = s.rpm
+    o.flap = s.flap
+    o.gear = s.gear
+    let (qw, qx, qy, qz) = (s.qw, s.qx, s.qy, s.qz)
+    let r11 = 1.0 - 2.0 * (qy * qy + qz * qz)
+    let r12 = 2.0 * (qx * qy - qw * qz)
+    let r13 = 2.0 * (qx * qz + qw * qy)
+    let r21 = 2.0 * (qx * qy + qw * qz)
+    let r22 = 1.0 - 2.0 * (qx * qx + qz * qz)
+    let r23 = 2.0 * (qy * qz - qw * qx)
+    let r31 = 2.0 * (qx * qz - qw * qy)
+    let r32 = 2.0 * (qy * qz + qw * qx)
+    let r33 = 1.0 - 2.0 * (qx * qx + qy * qy)
+    let r2d = R2D
+    let ground = @env.ground_height(s.px, s.py)
+    o.x = s.px
+    o.y = s.py
+    o.alt = s.pz
+    o.agl = s.pz - ground - ac.gear_height
+    # each wheel over the ground below it; the lowest is what a radio
+    # altimeter set to the wheels measures. Far above the ground (as in
+    # `step`, where no contact can touch) the ground below the CG is the
+    # ground below them all.
+    let near = s.pz - ground <= @near
+    let (cx, cy, cz) = (ac.c_x, ac.c_y, ac.c_z)
+    mut low = 1.0e9
+    mut main_low = 1.0e9
+    for i in ac.wheel_ix {
+      let g = near
+        ? @env.ground_height(
+          s.px + r11 * cx[i] + r12 * cy[i] + r13 * cz[i],
+          s.py + r21 * cx[i] + r22 * cy[i] + r23 * cz[i],
+        )
+        : ground
+      let h = s.pz - g + (r31 * cx[i] + r32 * cy[i] + r33 * cz[i])
+      low = Math.min(low, h)
+      o.nose_h = h if i == ac.nose_ix
+      main_low = Math.min(main_low, h) if i == ac.left_ix || i == ac.right_ix
+    }
+    o.wheel_h = low
+    o.main_h = main_low
+    o.gs = Math.sqrt(s.vx * s.vx + s.vy * s.vy)
+    mut tr = Math.atan2(s.vx, s.vy) * r2d
+    tr += 360.0 if tr < 0.0
+    o.track = tr
+    o.vs = s.vz
+    mut hd = Math.atan2(r11, r21) * r2d
+    hd += 360.0 if hd < 0.0
+    o.heading = hd
+    o.pitch = Math.asin(Math.clamp(r31, -1.0, 1.0)) * r2d
+    o.roll = Math.atan2(-r32, -r33) * r2d
+    o.p = s.p
+    o.q = s.q
+    o.r = s.r
+    o
+  }
+}
+
+export {DT, MAX_CONTACTS, RHO_WATER, supported, STALL_WARNING, WARNING_AIRFLOW_KT, stall_warning, State, Controls, Obs, Aircraft, Model, ticks, ground_effect, stalled, stall_warning_alpha, ailerons, air_forces}

@@ -1,0 +1,78 @@
+# The Newburgh-Beacon Bridge's south span (I-84 eastbound, 1980, of one
+# outline with the north span): as the north span
+# (newburgh_beacon_north.toml), 18 m wide over its trusses 18 m apart,
+# straight from bank to bank; its walk outside the south truss.
+#
+# On its carriageway's line in OpenStreetMap (© OpenStreetMap contributors),
+# along it; the approaches measured as the north span's.
+name = "Newburgh-Beacon Bridge, south span"
+at = [41.519721, -73.999100]
+angle = -7.72
+kind = "cantilever"
+piers = [-335.9, -152.4, 152.4, 335.9]
+
+# 16.3 m between its curbs, 17.3 m between its trusses' inner faces, three
+# lanes, and a walk 2.6 m wide on the right (the National Bridge Inventory,
+# 5060382, at city-data.com's "Bridges in Balmville"), which with the
+# roadway is wider than between the trusses: the walk is outside the south
+# truss (photographed: the fence outside the posts, Commons
+# "Int84eRoad-HamiltonFishNewburghBeaconBridge (31094772835).jpg"), carried
+# out past the deck's edge, its fence not drawn (a strip starts from the
+# deck's edge). Three 12 ft lanes, a 10 ft shoulder on the right and a 6 ft one on
+# the left (Wikipedia, Newburgh-Beacon Bridge). A concrete safety-shape
+# barrier with a steel rail along each curb (the photograph above, and
+# Commons "Newburgh-Beacon Bridge Eastbound.jpg"); its size estimated.
+[deck]
+# to the trusses' planes (below)
+width = 18.0
+z = [43.5, 46]
+look = "rust"
+roadways = [
+  # three 12 ft lanes, the 10 ft shoulder on the right (Wikipedia) from the
+  # south curb 8.15 m out (the National Bridge Inventory)
+  { y = 0.4, width = 11.0, lanes = 3, way = 1 },
+]
+strips = [
+  { y = -8.4, width = 0.5, z = [0, 0.8], look = "concrete" },
+  { y = 8.4, width = 0.5, z = [0, 0.8], look = "concrete" },
+  { y = -8.4, width = 0.1, z = [0.8, 1.1], look = "steel" },
+  { y = 8.4, width = 0.1, z = [0.8, 1.1], look = "steel" },
+  # the walk out from the truss's plane: the truss's half (0.4 m,
+  # estimated) and the walk's 2.6 m (the National Bridge Inventory); its
+  # depth and its step estimated
+  { y = -10.5, width = 3.0, z = [-0.4, 0.1], look = "concrete", road = "sidewalk" },
+]
+
+# a bent of two columns 5 m square, 19 m apart, under a beam
+[pier]
+bent = { size = 5, apart = 19 }
+look = "concrete"
+
+# the chords as the north span's; the planes half a member out from their
+# inner faces 17.3 m apart (the National Bridge Inventory; the member's half
+# width, 0.4 m, estimated)
+[truss]
+y = [-9.0, 9.0]
+upper = [{ curve = [[-280, 46], [0, 61], [280, 46]], from = -335.9, to = 335.9 }]
+lower = [
+  { curve = [[-335.9, 31.5], [-244.15, 28.75], [-152.4, 20.5]] },
+  { curve = [[-152.4, 20.5], [0, 41.1], [152.4, 20.5]] },
+  { curve = [[152.4, 20.5], [244.15, 28.75], [335.9, 31.5]] },
+]
+panel = 15
+posts = true
+diagonals = "v"
+radius = { chord = 0.8, web = 0.5 }
+look = "rust"
+
+# each station [beyond the deck's end, across, height] or [..., its depth],
+# west then east; the deck truss's depth at the deck and at the ground
+[approach]
+ends = [
+  [[393, 0.0, 46.0, 12], [624.1, 0.0, 46.7]],
+  [[1048, 0.0, 36.0, 12], [1104.4, 0.0, 35.4]],
+]
+look = "rust"
+truss = { panel = 15, posts = true, diagonals = "v", radius = { chord = 0.6, web = 0.4 }, look = "rust" }
+depth = [12, 2]
+piers = { every = 131, size = 4, look = "concrete" }

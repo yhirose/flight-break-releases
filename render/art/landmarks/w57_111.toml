@@ -1,0 +1,28 @@
+# 111 West 57th Street: Steinway Hall on the lot, and the 18 m slab behind it
+# stepping back on its south face to a point, 435 m.
+name = "111 West 57th Street"
+at = [40.7647, -73.9777]
+bins = [1023728]
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [0, 70]
+look = "masonry"
+tint = 2
+
+# the steps on the south face (the ring's first side)
+[[part]]
+kind = "setbacks"
+ring = { rect = [18, 60] }
+z = 70
+tiers = [
+  [180, 0],
+  [35, [5, 0, 0, 0]],
+  [35, [5, 0, 0, 0]],
+  [35, [5, 0, 0, 0]],
+  [35, [5, 0, 0, 0]],
+  [45, [6, 0, 0, 0]],
+]
+look = "masonry"
+tint = 2

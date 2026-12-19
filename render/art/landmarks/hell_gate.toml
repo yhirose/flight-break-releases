@@ -1,0 +1,66 @@
+# The Hell Gate Bridge: x from Wards Island to Astoria. Its two trussed ribs
+# 18.3 m apart, Hell Gate red, spring from hinges at the feet of the granite
+# towers 298 m apart; the lower chord rises to 81 m, the upper to 93 m, 12 m
+# over it at the crown and 43 m at the ends, where it meets the towers. The
+# tracks' deck at 41 to 44 m, through the towers' arches (the towers 32 m
+# along, 43 m across and 68 m high) and on over the viaducts.
+#
+# Between its towers' outlines in OpenStreetMap (© OpenStreetMap
+# contributors), the line from one to the other.
+name = "Hell Gate Bridge"
+at = [40.782542, -73.922030]
+angle = -44.74
+kind = "arch"
+span = 298
+end = 181
+
+[deck]
+width = 18.3
+z = [41.1, 44.2]
+look = "rust"
+# a railway: its ballast
+road = "track_gravel"
+
+# the rib's depth at the crown and at the springs
+[rib]
+y = [-9.15, 9.15]
+spring = 13.8
+crown = 80.8
+depth = [12.2, 42.7]
+flare = 2.0
+panel = 25
+diagonals = "v"
+radius = { chord = 1.0, web = 0.6 }
+look = "rust"
+
+[hangers]
+radius = 0.4
+look = "rust"
+
+[bracing]
+every = 2
+clear = 6
+radius = 0.6
+look = "rust"
+
+# the towers, each's inner face where the arch springs
+[abutment]
+type = "arched"
+foot = [32, 43]
+waist = [30, 41]
+neck = [29, 40]
+floor = 44.2
+spring = 54
+apex = 61
+cornice = 64
+top = 68
+arches = 1
+opening = 15
+look = "ashlar"
+tint = 0
+cap = "stone"
+
+[approach]
+ends = [[[594, 0, 8.6]], [[498, 0, 14.3]]]
+look = "stone"
+piers = { every = 50, size = 4, look = "stone" }

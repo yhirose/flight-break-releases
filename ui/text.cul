@@ -1,0 +1,380 @@
+# The game's text in the player's language:
+# the tables in i18n/ (en.toml, ja.toml), read once, and the debrief's
+# sentences made from them. Makes values only: nothing here draws, so the
+# tests read it.
+#
+#   let text = Text()                       # English
+#   let text = Text('ja')                   # Japanese
+#   text.get('pause.resume')                # "Resume"
+#   text.get('end.landed', runway: 'TEB 24')
+#   text.get('count.items', n: 3)           # an entry by count: 3's form
+#   text.debrief(session.debrief(), seed)   # {good: [...], fix: [{text, cause, try}],
+#                                           #  coffee: [...]}
+#   text.wind(setup.wind)                   # "240/12G22", or "calm"
+#   text.ending(verdict, 'trainer', setup.wind)  # {head, flight}
+#   text.input('gamepad', 'up')             # "D-pad"
+#   text.chord('shift+e')                   # "Shift+E"
+#   text.callout('stopped.gentle_touchdown', seed)  # {text: "Butter!",
+#                                           # file: "en/stopped...0.wav"}
+#   Text('ja', voice: 'en')                 # Japanese, the callouts said
+#                                           # in English
+#   text.code                               # "en": its table's
+#   text.name                               # "English": the language's own
+#   text.languages                          # [{code, name, head}] of every
+#                                           # table beside its own
+#   text.as('ja')                           # the same tables in another
+#   text.as('ja', voice: 'en')              # ... said in English
+#   text.fonts('flight')                    # [{font, dots}], its own first
+#   text.chars()                            # the characters it may draw
+#   languages()                             # [{code, name}] of every table
+#
+# All a language is to the code is its table: its head ([language]) says
+# its own name, the fonts it is drawn in, what goes between two sentences
+# and between a list's items or a label and its value, and which plural
+# rule its counted words follow, so a language is added by adding its table
+# and its fonts, and no code names one. An entry whose
+# forms differ by a count is a table of the forms the rule names (one,
+# few, many, other), the one told picked by the entry's {n}.
+#
+# A debrief's finding has several phrasings; the one told is
+# picked by the flight's seed and the finding, so the same flight is told
+# the same way every time, and another flight may be told another. A fix is
+# its cause's sentence and then its effects' (the cause and what it led to,
+# told as one story), and the next thing to try.
+
+import bindings from '../input/bindings.cul'
+import windm from '../sim/wind.cul'
+
+let I18N = Dir.embedded('i18n')
+let PLACEHOLDER = re`\{(\w+)\}`
+
+# The plural rules a table's head may name, each the form (CLDR's plural
+# categories) a whole count `n` takes: none in Japanese, Chinese and
+# Korean; one and other in English; Russian's and Ukrainian's four
+let PLURALS = {
+  other: |n| 'other',
+  one_other: |n| n == 1 ? 'one' : 'other',
+  east_slavic: |n| {
+    let (d, h) = (n % 10, n % 100)
+    cond {
+      d == 1 && h != 11 => 'one',
+      (2..=4).contains(d) && !(12..=14).contains(h) => 'few',
+      _ => 'many',
+    }
+  },
+}
+# the forms an entry that differs by a count has its sentences under
+let FORMS = ['zero', 'one', 'two', 'few', 'many', 'other']
+
+# Every language there is a table for in `tables` (a Dir): [{code, name,
+# head}], by code (the order the title's language row steps through), `name`
+# the language's own, `head` its table's
+fn languages(tables = I18N) {
+  tables.glob('*.toml').map(|f| {
+    let head = TOML.parse(tables.read(f))['language']
+    {code: f.strip_suffix('.toml'), name: head['name'], head}
+  }).sorted_by(|l| l.code)
+}
+# the {names} `s` uses (tests/flights/test_debrief.cul checks the table's
+# sentences by them)
+fn names(s) {
+  PLACEHOLDER.find_all(s).map(|m| m[1])
+}
+
+# `s` with each {name} replaced by fields[name]; a name it lacks is an error
+fn fill(s, fields) {
+  PLACEHOLDER.replace_all(s, |m| {
+    let v = fields.get(m[1], nil)
+    throw "text: '{s}' has no {m[1]}" if v == nil
+    "{v}"
+  })
+}
+
+# An index below `n`, the same for the same seed and finding (the building's
+# hash in render/facade.cul, mixed with the finding's place)
+fn pick(seed, salt, n) {
+  (seed * 2654435761 + salt * 40503 & 0x7FFFFFFF) % n
+}
+
+# A finding's id as a number: its characters' codes, summed by place
+fn salt_of(id) {
+  id.bytes().enumerate().reduce(0, |a, (i, b)| a + (i + 1) * b)
+}
+
+# The WAV a callout's phrasing `i` of `scene` is baked into
+# (tools/voice.cul) and spoken from, in its language's folder of
+# audio/data/voice/
+fn voice_file(scene, i) {
+  "{scene}.{i}.wav"
+}
+
+class Text {
+  # `lang` the code of a table in `tables` (a Dir): en.toml's 'en'; `voice`
+  # the code of the one whose recordings say the callouts (nil: its own,
+  # ui/settings.cul's voice_of)
+  new(@lang = 'en', @tables = I18N, *, voice = nil) {
+    @table = TOML.parse(@tables.read("{@lang}.toml"))
+    @voice = voice ?? @lang
+    @voice_table = @voice == @lang
+      ? @table
+      : TOML.parse(@tables.read("{@voice}.toml"))
+    @head = @table['language']
+    let rule = @head['plural']
+    @plural = PLURALS.get(rule, nil)
+    if @plural == nil {
+      throw "text: {@lang}.toml's plural rule '{rule}' is none of {PLURALS.keys()}"
+    }
+  }
+
+  # its table's code
+  get code() {
+    @lang
+  }
+
+  # every language there is a table for beside its own (languages')
+  get languages() {
+    languages(@tables)
+  }
+
+  # the code of the language the callouts are said in
+  get voice() {
+    @voice
+  }
+
+  # The text of language `code` from the same tables, its callouts said in
+  # `voice`'s (nil: its own)
+  as(code, *, voice = nil) {
+    Text(code, @tables, voice:)
+  }
+
+  # the language's own name, and what goes between two sentences told one
+  # after the other (a space, or nothing in Japanese)
+  get name() {
+    @head['name']
+  }
+
+  get join() {
+    @head['join']
+  }
+
+  # what goes between the items of a list (", ", or the ideographic comma
+  # in Japanese), and between a label and its value (": ")
+  get list() {
+    @head['list']
+  }
+
+  get pair() {
+    @head['pair']
+  }
+
+  # The fonts (render/art/fonts/'s) text is drawn in on the screens of
+  # `kind`, 'flight' (beside the built-in letters, sized by their design's
+  # `dots`) or 'menus' (before a flight): [{font, dots}], the language's
+  # own first, then every other table's for the characters it lacks, each
+  # once
+  fonts(kind) {
+    let own = @head.get(kind, nil)
+    let others = languages(@tables)
+      .filter(|l| l.code != @lang)
+      .map(|l| l.head.get(kind, nil))
+    mut out = []
+    for f in [own, ...others] {
+      continue if f == nil
+      let one = f is String
+        ? {font: f, dots: 0}
+        : {font: f['font'], dots: f['dots']}
+      out.push(one) unless out.any(|o| o.font == one.font)
+    }
+    out
+  }
+
+  # Every character the language's screens may draw, each once, by code
+  # point: printable ASCII (the numbers, a search's letters), its table's
+  # sentences, and every language's own name (a list of the languages to
+  # choose from shows them all, whichever is shown)
+  chars() {
+    mut seen = {}
+    for c in 32..127 {
+      seen[c] = true
+    }
+    fn walk(v) {
+      match v {
+        String => {
+          for c in v.code_points() {
+            seen[c] = true if c >= 0x20
+          }
+        },
+        Array => v.for_each(walk),
+        Object => v.values().for_each(walk),
+        _ => nil,
+      }
+    }
+    walk(@table)
+    walk(languages(@tables).map(|l| l.name))
+    String.from_code_points(seen.keys().sorted())
+  }
+
+  # The entry at the dotted `path` with its {names} filled from `fields`:
+  # of an entry that differs by a count, the form for its {n}
+  get(path, **fields) {
+    mut at = @table
+    for k in path.split('.') {
+      at = at.get(k, nil)
+      throw "text: no {path}" if at == nil
+    }
+    if at is Object && at.keys().all(|k| FORMS.contains(k)) {
+      let n = fields.get('n', nil)
+      throw "text: {path} differs by a count, and has no n" if n == nil
+      let form = @plural(to_long(n))
+      at = at.get(form, nil) ?? at['other']
+    }
+    fill(at, fields)
+  }
+
+  # What a hint calls the input `name` of `device` (input/devices/: 'i',
+  # 'shift+/', the pad's 'up'): its entry in menu.names, else a keyboard's
+  # as chord() has it, any other's the name capitalised
+  input(device, name) {
+    let names = @table['menu'].get('names', {}).get(device, {})
+    names.get(name, nil) ??
+      (device == 'keyboard' ? self.chord(name) : name.capitalize())
+  }
+
+  # What the key list calls the keyboard's key `name` ('escape', 'up'): its
+  # own name (keys.caps), not what a hint calls the keys it moves with
+  # (Arrows), else the name capitalised
+  key(name) {
+    @table['keys'].get('caps', {}).get(name, nil) ?? name.capitalize()
+  }
+
+  # A keyboard row's input as the player reads it: its modifiers and key,
+  # each by key(), joined by '+' ("shift+e" is "Shift+E"), unless the two
+  # have a name of their own (keys.chords: "shift+/" is "?")
+  chord(input) {
+    let (mods, key) = bindings.chord(input)
+    let parts = mods + [key]
+    @table['keys'].get('chords', {}).get(parts.join('+'), nil) ??
+      parts.map(|k| self.key(k)).join('+')
+  }
+
+  # One of a finding's phrasings in `kind` (good, fix, effect): its `field`
+  # (text, try), filled with its numbers
+  phrase(kind, finding, field, seed) {
+    let entry = @table[kind][finding.id]
+    let all = entry[field]
+    fill(all[pick(seed, salt_of(finding.id), all.size())], self.words(finding))
+  }
+
+  # `fields` with each value that names an entry of the table's section of
+  # its field's name (a scrape's part, 'left main') put in that entry's
+  # words ("left main wheel")
+  words(fields) {
+    mut out = {...fields}
+    for k, v in fields {
+      let section = @table.get(k, nil)
+      out[k] = section[v] if section is Object && v is String && section.has(v)
+    }
+    out
+  }
+
+  # The debrief's lines from sim/debrief.cul's findings: {good: [line],
+  # fix: [{text (the cause and its effects), cause (its own sentence),
+  # try}], coffee: [line]}
+  debrief(report, seed) {
+    {
+      coffee: report.coffee.map(|id| self.get("coffee.{id}")),
+      good: report.good.map(|f| self.phrase('good', f, 'text', seed)),
+      fix: report.fix.map(|f| {
+        # a fix of an attempt that ended in a go-around says which
+        let n = f.get('attempt', nil)
+        let which = match n {
+          nil => '',
+          1 => self.get('debrief.attempt_1'),
+          _ => self.get('debrief.attempt_n', n:),
+        }
+        let cause = which + self.phrase('fix', f, 'text', seed)
+        {
+          text: ([cause] +
+            f.effects.map(|e| self.phrase(
+              'effect',
+              e,
+              'text',
+              seed,
+            ))).join(self.join),
+          cause,
+          try: self.phrase('fix', f, 'try', seed),
+        }
+      }),
+    }
+  }
+
+  # Every phrasing of the instructor's callouts (the table's `callout`):
+  # [{scene ('start', 'stopped.gentle_touchdown'), text, file}], `file` the
+  # name of the WAV it is baked into (tools/voice.cul) in the language's
+  # folder of audio/data/voice/, the scene's and its place among the
+  # scene's phrasings: 'stopped.gentle_touchdown.0.wav'
+  callouts() {
+    mut out = []
+    fn walk(at, scene) {
+      if at.has('text') {
+        for i, text in at.text.enumerate() {
+          out.push({scene, text, file: voice_file(scene, i)})
+        }
+        return
+      }
+      for k, v in at {
+        walk(v, scene.empty() ? k : "{scene}.{k}")
+      }
+    }
+    walk(@table['callout'], '')
+    out
+  }
+
+  # The callout of `scene` (pilots/callouts.cul's) for the flight of `seed`:
+  # {text, file}, one of the scene's phrasings, picked as a debrief's
+  # finding's is, so the same flight is called the same way: `text` in the
+  # language, `file` the recording of the voice's language that says it,
+  # under audio/data/voice/ ('ja/start.0.wav'; the same place among the
+  # scene's phrasings, which the tables write alike)
+  callout(scene, seed) {
+    fn phrasings(table) {
+      mut at = table['callout']
+      for k in scene.split('.') {
+        at = at.get(k, nil)
+        throw "text: no callout {scene}" if at == nil
+      }
+      at.text
+    }
+    let shown = phrasings(@table)
+    let said = phrasings(@voice_table)
+    let salt = salt_of(scene)
+    {
+      text: shown[pick(seed, salt, shown.size())],
+      file: "{@voice}/{voice_file(scene, pick(seed, salt, said.size()))}",
+    }
+  }
+
+  # The debrief's first lines: how the flight ended (the Judge's verdict),
+  # and the flight (`aircraft` its table's name, `wind` the wind as set)
+  # The wind `w` set for a flight (sim/wind.cul's fields), as the loading
+  # card and the debrief tell it: as set, gusts and all, or calm where
+  # sim/wind.cul's calm says none is (the ATIS reports calm under 3 kt, as
+  # the airport does: ui/play.cul's atis_line)
+  wind(w) {
+    windm.calm(w) ? self.get('wind.calm') : windm.text(w)
+  }
+
+  # How flight `verdict` ended, in `aircraft` and wind `w` set for it
+  ending(verdict, aircraft, w) {
+    {
+      head: self.get("end.{verdict.kind}", runway: verdict.runway),
+      flight: self.get(
+        'end.flight',
+        aircraft: self.get("aircraft.{aircraft}"),
+        wind: self.wind(w),
+      ),
+    }
+  }
+}
+
+export {I18N, Text, names, pick, languages}

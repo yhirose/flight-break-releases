@@ -1,0 +1,80 @@
+# The Throgs Neck Bridge: x from the Bronx to Queens. Towers of two box legs
+# on concrete islands, 105 m, 549 m apart; the deck's trusses at 43 to 52 m,
+# hung over the side spans (169 m).
+#
+# On the middle of its bridge roads (roads.bin, class 5) between its towers,
+# and along them.
+name = "Throgs Neck Bridge"
+at = [40.800284, -73.793628]
+angle = -89.76
+kind = "suspension"
+main = 549
+side = 169
+
+# Two roadways of three lanes, each 37 ft (11.3 m) wide, either side of a
+# median barrier 4 ft (1.2 m) wide; no walks (Wikipedia, Throgs Neck
+# Bridge). Its deck replaced in 2020-22 with new steel parapets (Thornton
+# Tomasetti, "Throgs Neck Bridge Suspended Span Deck Replacement").
+[deck]
+# its new deck's panels 82 ft (25 m) wide (Wikipedia), taken as the deck's
+# width (estimated)
+width = 25
+z = [50.5, 51.5]
+look = "grey_green"
+roadways = [
+  # three 12 ft lanes in the 37 ft roadway (estimated: 3.66 m lanes)
+  { y = -6.25, width = 11.0, lanes = 3, way = 1 },
+  { y = 6.25, width = 11.0, lanes = 3, way = -1 },
+]
+strips = [
+  # the median barrier (Wikipedia); steel to Thornton Tomasetti, concrete
+  # to Judlau ("Throgs Neck Bridge Deck Replacement"); its height estimated
+  { y = 0, width = 1.2, z = [0, 0.9], look = "concrete" },
+  # the steel parapets (Thornton Tomasetti); their size estimated
+  { y = -12.0, width = 0.3, z = [0, 1.1], look = "steel" },
+  { y = 12.0, width = 0.3, z = [0, 1.1], look = "steel" },
+]
+
+# the stiffening trusses under the deck, 8.5 m deep
+[truss]
+z = [43, 50.5]
+panel = 10
+posts = true
+diagonals = "v"
+radius = { chord = 0.5, web = 0.3 }
+look = "grey_green"
+
+[approach]
+ends = [[[860, 0, 0]], [[820, 0, 3]]]
+look = "steel"
+
+[tower]
+type = "legged"
+legs = [-12, 12]
+foot = [7, 6]
+head = [5, 5]
+top = 105
+struts = [[96, 105, 5], [36, 42, 5]]
+look = "grey_green"
+pier = { top = 6, look = "stone" }
+
+[cables]
+y = [-12, 12]
+top = 103
+low = 55
+anchor = 45
+segments = 6
+radius = 0.6
+look = "grey_green"
+
+[anchorage]
+length = 61
+width = 42
+look = "stone"
+
+# At night (render/art/landmarks/README.md, [lights]): the necklace of cool
+# white lamps along the main cables, and the deck's lamps along its edges,
+# the highways' orange (render/art/lights.toml's street lamps)
+[lights]
+cables = { every = 20, colour = { mix = [27, 12], t = 0.3 } }
+deck = { every = 40, colour = 25 }

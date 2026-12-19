@@ -1,0 +1,156 @@
+# Which set of detail a 2 km tile shows by its distance from the eye:
+# the rule the buildings and the
+# terrain share. A list of tiers, finest first, each reaching `until` metres;
+# a tile goes finer as soon as it comes within a threshold, but coarser only
+# once it is HOLD times past it, so an eye hovering at a threshold does not
+# switch it back and forth. A warp (a fixed view, a restart) forgets where the
+# eye came from and chooses as from nothing. Draws nothing: tests read it.
+#
+# A tile is chosen by its seen distance: how far it looks, its distance over
+# how many times larger the frame draws it zoomed in (render/lens.cul's
+# magnified; 1 unzoomed, and out of view). It goes finer as it comes in view,
+# but coarser only once out of a view HOLD times wider, as with distance, so
+# a view swaying does not switch the tiles at its edge back and forth. A
+# tier may reach no farther than its `most` metres however far it is seen to
+# (the far plane: what lies past it is not drawn).
+
+import area from '../world/area.cul'
+import lens from './lens.cul'
+
+# a tile goes coarser only this many times past a threshold
+let HOLD = 1.1
+
+# The distance from the eye at world (x, y, z) to the nearest point of the
+# square of `size` metres (a tile's, unless given) whose south-west corner is
+# (x0, y0), at sea level.
+fn distance((x, y, z), x0, y0, size = area.TILE) {
+  let dx = Math.max(Math.max(x0 - x, x - x0 - size), 0.0)
+  let dy = Math.max(Math.max(y0 - y, y - y0 - size), 0.0)
+  Math.sqrt(dx * dx + dy * dy + z * z)
+}
+
+# The first of `tiers` a tile seen at distance `d` shows, drawn `s` times
+# larger (its `most` over `s` the farthest it is seen to reach)
+fn pick(tiers, d, s = 1.0) {
+  mut k = 0
+  while d >= tiers[k].until || d >= tiers[k].get('most', Math.inf) / s {
+    k += 1
+  }
+  k
+}
+
+# The tier a tile seen at distance `d` (drawn `s` times larger, and `held`
+# times within the wider view) should show, when it wanted `wanted` (-1:
+# none yet): the finer at once, the coarser once HOLD times past its
+# threshold as the wider view sees it; after a warp, as from nothing.
+fn choose(tiers, wanted, d, warped, s = 1.0, held = s) {
+  let fine = pick(tiers, d, s)
+  let coarse = pick(tiers, d * s / held / HOLD, held)
+  cond {
+    warped || wanted < 0 || wanted > fine => fine,
+    wanted < coarse => coarse,
+    _ => wanted,
+  }
+}
+
+# How many times larger the tiles in view are drawn for an eye looking
+# along `fwd` (nil: no way in particular, as for nothing in view) at the
+# vertical field `fov` degrees (render/lens.cul's magnified)
+fn zoom(fwd, fov) {
+  fwd == nil ? 1.0 : lens.magnified(fov)
+}
+
+# How many times larger each square of `size` metres is drawn for the eye
+# at world `eye` looking along `fwd` at the vertical field `fov` degrees,
+# `s` its zoom: a function of the square ({x0, y0}) giving (in view, in the
+# view HOLD times wider), each `s` within the cone that holds that frame and
+# 1 out of it; nil when nothing is magnified.
+fn scales(eye, fwd, fov, s, size = area.TILE) {
+  return nil if s == 1.0
+  let (cone, wide) = (lens.cone(fov), lens.cone(fov, HOLD))
+  let (half, r) = (size / 2.0, size / Math.sqrt(2.0))
+  fn (t) {
+    let (x, y) = (t.x0 + half, t.y0 + half)
+    let held = lens.sees(eye, fwd, x, y, 0.0, r, wide) ? s : 1.0
+    let seen = held > 1.0 && lens.sees(eye, fwd, x, y, 0.0, r, cone) ? s : 1.0
+    (seen, held)
+  }
+}
+
+# Each of `tiles` ({x0, y0}, a south-west corner of a square of `size`
+# metres, a tile's unless given) chosen for the eye at world `eye`: its
+# seen distance into `dist` and the tier of `tiers` it should show into
+# `wanted` (choose's), by index, in place; whether any one's changed.
+# `scale`: how many times larger a tile is drawn (scales'; nil: 1).
+fn choose_each(
+  tiers,
+  tiles,
+  eye,
+  wanted,
+  dist,
+  warped,
+  size = area.TILE,
+  *,
+  scale = nil,
+) {
+  mut changed = false
+  for i, t in tiles.enumerate() {
+    let (s, held) = scale == nil ? (1.0, 1.0) : scale(t)
+    dist[i] = distance(eye, t.x0, t.y0, size) / s
+    let w = choose(tiers, wanted[i], dist[i], warped, s, held)
+    changed = changed || w != wanted[i]
+    wanted[i] = w
+  }
+  changed
+}
+
+# Where any of `lists` (thresholds in metres, ascending, each ending in
+# Math.inf) changes: [(until, [the first index in each list reaching it])],
+# the bands a list of tiers is cut into when it is two rules at once.
+fn bands(lists) {
+  let ends = lists.flat_map(|l| l).to_set().to_array().sorted()
+  ends.map(|until| (until, lists.map(|l| l.iter().position(|e| until <= e))))
+}
+
+# The nearest of `tiles` (each with its distance `d`) for which `wants`
+# holds, or nil: what is missing is made nearest first.
+fn nearest(tiles, wants) {
+  mut out = nil
+  for t in tiles {
+    out = t if wants(t) && (out == nil || t.d < out.d)
+  }
+  out
+}
+
+# How near and how far (x, y, h) is from the points of `box` (x0, x1, y0,
+# y1, h0, h1), metres: (0, ...) inside it
+fn box_reach((x0, x1, y0, y1, h0, h1), x, y, h) {
+  let near = |v, lo, hi| Math.max(Math.max(lo - v, v - hi), 0.0)
+  let far = |v, lo, hi| Math.max(Math.abs(v - lo), Math.abs(v - hi))
+  let (nx, ny, nh) = (near(x, x0, x1), near(y, y0, y1), near(h, h0, h1))
+  let (fx, fy, fh) = (far(x, x0, x1), far(y, y0, y1), far(h, h0, h1))
+  (
+    Math.sqrt(nx * nx + ny * ny + nh * nh),
+    Math.sqrt(fx * fx + fy * fy + fh * fh),
+  )
+}
+
+# How a surface whose material fades it by distance (Scene's distance_fade
+# `(gone, whole)`) is drawn when its points are from `near` to `far` metres
+# from the eye, pixel for pixel what that material draws of it there:
+# 'plain' while the dither keeps its every pixel, in a material without the
+# fade; 'off' while it keeps none, not drawn at all; else 'band', in the
+# dithered material. A dithered material is one Scene's shader may drop a
+# pixel of, and what such a surface covers the GPU shades whether it is
+# hidden or not (culebra's docs, the materials).
+fn band((gone, whole), near, far) {
+  # going away from the eye, the surface fades out, or comes in
+  let out = gone > whole
+  cond {
+    far <= Math.min(gone, whole) => out ? 'plain' : 'off',
+    near >= Math.max(gone, whole) => out ? 'off' : 'plain',
+    _ => 'band',
+  }
+}
+
+export {HOLD, distance, pick, choose, zoom, scales, choose_each, bands, nearest, box_reach, band}

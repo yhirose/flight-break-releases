@@ -1,0 +1,407 @@
+# What tools/ground.cul paints, from the palette of render/art/palette.toml: a
+# colour is a palette index, or `{mix = [a, b], t = 0.3}`, the colour a share
+# `t` of the way from palette colour `a` to `b` (a shade inside a family, as
+# the palette allows), or the name of a role below. The colours are art:
+# change them here and bake again, the tool stays.
+
+[role]
+# the woods, by what grows (NLCD 41, 42, 43, 90): the grass's green deepened
+# toward the shade's blue-green, the conifers deepest, all kept sunny; the
+# trees of a park and of a yard are the deciduous ones; the wet woods are
+# the darkest green, the swamp's shade, not the water's
+deciduous = {mix = [17, 16], t = 0.15}
+evergreen = {mix = [17, 18], t = 0.5}
+mixed = {mix = [17, 18], t = 0.25}
+wetwood = {mix = [17, 18], t = 0.35}
+water = 9
+# a stream, narrower than the ponds and rivers, darker than their water as
+# the banks' shade falls over it, not a map's bright blue line
+stream = {mix = [9, 18], t = 0.3}
+sidewalk = 19
+street = {mix = [4, 19], t = 0.3}
+highway = 4
+# a road with no sidewalk where the ground under it is painted rock (the
+# Palisades, Storm King): darker than the street and the highway, for the
+# rock is about their grey (tools/ground.cul colour_tag)
+road_on_rock = {mix = [2, 4], t = 0.5}
+# the tracks of the woods and the fields (roads.bin class 5) by their
+# surface: bare earth the sand's brown, gravel the stone's pale grey, a
+# grass track a worn, sandier green than the meadow; a paved one is a street
+track_dirt = {mix = [20, 22], t = 0.35}
+track_gravel = {mix = [19, 4], t = 0.35}
+track_grass = {mix = [16, 20], t = 0.45}
+
+# The water inside the water polygons: the water colour with
+# ripples, for reading the height before alighting. Noise of `size` metres,
+# where it is under `share` one step darker, where it is over 1 - share one
+# step lighter. A step goes a share `t` of the way from the water toward
+# `toward`, and the darker step lies just as far below the water in each byte,
+# so the ripples average to the water colour, as the far images and the GPU's
+# mip levels average them.
+[water]
+size = 8.0
+share = 0.3
+step = {toward = 10, t = 0.1}
+
+# The land under everything else, by its class (world/data.cul `land`: NLCD's,
+# and tools/land.cul's own 201, 202 and 203) -> material, every class the kind of
+# the ground knows (tools/cover.toml) but water (11) and no data (0, out at
+# sea): those are left only under the water polygons, which paint the water
+# over them (tools/land.cul made the rest land), and paint `grass` under it.
+[nlcd]
+21 = 'open'
+22 = 'houses'
+23 = 'town'
+24 = 'city'
+31 = 'barren'
+41 = 'deciduous'
+42 = 'evergreen'
+43 = 'mixed'
+52 = 'scrub'
+71 = 'grass'
+81 = 'fields'
+82 = 'fields'
+90 = 'wetwood'
+95 = 'marsh'
+201 = 'floor'
+202 = 'mown'
+203 = 'park'
+
+# A park's polygon (world/data/parks.bin) is the park where its land is one
+# of these classes: its lawns and paths, not its woods, its marshes, its
+# beaches (31, tools/land.toml) or a pier's deck, which keep their own. The
+# one list both read: tools/land.cul puts the cells
+# whose centres a polygon holds to the park's class (world/data.cul
+# LAND_PARK), open ground to the kind of the ground (tools/cover.toml), and
+# tools/lib/ground_base.cul paints the `park` material over these and that
+# class in the polygon to the pixel, and over that class past it too: a
+# park's edge cell is the park's, open, as far as its pixels reach (half a
+# cell past the polygon at most, before the warp).
+[parks]
+over = [21, 22, 23, 24, 71, 81, 82, 202]
+
+# Where one land cover meets another: the 30 m cells are looked up at a place
+# moved by noise of `size` metres up to `amount` metres, so the edge wanders
+# instead of stepping.
+[warp]
+size = 70.0
+amount = 22.0
+
+# The macro noise shades the land in this many steps over its `amount`: a
+# few colours a material, so the images pack small.
+[shade]
+steps = 3
+
+# Ground that the heights show steep is rock, whatever the land cover says (it
+# sees the crowns, not the cliff under them; tools/lib/ground_base.cul's
+# is_rock): over `slope.from` (rise over run, taken over `reach` metres
+# each way) a share of the pixels, growing to all of them at `slope.to`, and
+# that share again by how far the point stands over the mean of the ground
+# `position.reach` metres away each way, from none `position.from` metres
+# under it to all of it `position.to` over. The heights are a 100 m grid, so
+# a sheer cliff reads as no more than about 0.7 to 0.8 (the Palisades), not
+# far over the steepest wooded mountainsides of the Highlands; the slope
+# alone cannot tell them apart, nor the cliff's wall from the wooded talus
+# under it, but where the ground stands can: the wall and a brow stand over
+# the ground round them, the talus and a valley's side under it.
+[rock]
+slope = {from = 0.3, to = 0.6}
+reach = 60.0
+position = {reach = 150.0, from = -8.0, to = 8.0}
+size = 16.0
+
+# A material: `base` everywhere, shaded toward `macro.colour` by noise of
+# `macro.size` metres, up to `macro.amount` of the way (the land is never one
+# flat colour); then each layer of `clumps`, in order, where noise of `size`
+# metres is under `share` (about that share of the ground; the larger, the
+# rounder and fewer), in one of `colours` picked for each clump; then `grain`,
+# that share of single pixels in its colour.
+
+# The colours lean warm and light: a casual game in the sun. Grass is the
+# bright yellow-green toward the cream, the yards and the paving warm stone
+# and sand rather than grey.
+
+[material.grass]
+base = {mix = [16, 17], t = 0.35}
+macro = {colour = {mix = [16, 26], t = 0.3}, size = 260.0, amount = 0.6}
+clumps = [{colours = ['deciduous'], share = 0.16, size = 14.0}]
+grain = {colour = {mix = [16, 26], t = 0.4}, share = 0.02}
+
+[material.fields]
+base = {mix = [16, 20], t = 0.2}
+macro = {colour = {mix = [20, 24], t = 0.3}, size = 120.0, amount = 0.7}
+clumps = [{colours = ['deciduous'], share = 0.08, size = 16.0}]
+grain = {colour = 16, share = 0.02}
+
+[material.open]
+base = {mix = [16, 17], t = 0.2}
+macro = {colour = {mix = [16, 26], t = 0.35}, size = 150.0, amount = 0.6}
+clumps = [
+  {colours = ['deciduous'], share = 0.26, size = 11.0},
+  {colours = [{mix = [26, 16], t = 0.3}], share = 0.08, size = 7.0},
+]
+grain = {colour = 16, share = 0.02}
+
+# low-intensity developed: sunny yards under trees (the houses are the
+# buildings, or tools/ground.cul's rows of roofs where there are none)
+[material.houses]
+base = {mix = [16, 17], t = 0.45}
+macro = {colour = {mix = [16, 26], t = 0.35}, size = 200.0, amount = 0.6}
+clumps = [
+  {colours = [{mix = [17, 16], t = 0.3}, 'deciduous'], share = 0.32, size = 10.0},
+  {colours = [{mix = [26, 19], t = 0.4}], share = 0.12, size = 6.0},
+]
+grain = {colour = 26, share = 0.02}
+
+# medium intensity: smaller yards, more paving, fewer trees
+[material.town]
+base = {mix = [17, 26], t = 0.45}
+macro = {colour = {mix = [16, 19], t = 0.5}, size = 200.0, amount = 0.6}
+clumps = [
+  {colours = [{mix = [19, 26], t = 0.3}, {mix = [19, 20], t = 0.35}], share = 0.32, size = 8.0},
+  {colours = [{mix = [17, 16], t = 0.3}, 'deciduous'], share = 0.26, size = 9.0},
+]
+grain = {colour = 27, share = 0.02}
+
+# high intensity: lots and yards between the buildings, a few trees, in warm
+# sand greys of middle brightness (not the light of the rest): ground that
+# light against the dark of the buildings blinks from afar
+[material.city]
+base = {mix = [20, 4], t = 0.3}
+macro = {colour = {mix = [20, 4], t = 0.55}, size = 160.0, amount = 0.6}
+clumps = [
+  {colours = [{mix = [4, 20], t = 0.25}, {mix = [20, 4], t = 0.15}], share = 0.34, size = 12.0},
+  {colours = [{mix = [17, 18], t = 0.4}], share = 0.10, size = 8.0},
+]
+grain = {colour = 20, share = 0.02}
+
+[material.barren]
+base = {mix = [20, 26], t = 0.3}
+macro = {colour = 19, size = 120.0, amount = 0.6}
+clumps = [{colours = [{mix = [20, 16], t = 0.4}], share = 0.15, size = 10.0}]
+grain = {colour = 27, share = 0.03}
+
+# bare stone, the grey-warm of the Palisades' diabase, with a little of the
+# trees that hold on in its cracks
+[material.rock]
+base = {mix = [19, 5], t = 0.45}
+macro = {colour = {mix = [5, 3], t = 0.5}, size = 90.0, amount = 0.7}
+clumps = [{colours = [{mix = [5, 18], t = 0.35}, {mix = [20, 5], t = 0.5}], share = 0.25, size = 9.0}]
+grain = {colour = {mix = [3, 5], t = 0.5}, share = 0.03}
+
+[material.scrub]
+base = {mix = [16, 20], t = 0.3}
+macro = {colour = {mix = [16, 17], t = 0.4}, size = 150.0, amount = 0.6}
+clumps = [{colours = ['deciduous'], share = 0.33, size = 8.0}]
+grain = {colour = 26, share = 0.02}
+
+[material.deciduous]
+base = 'deciduous'
+macro = {colour = {mix = [17, 16], t = 0.5}, size = 220.0, amount = 0.6}
+clumps = [
+  {colours = [{mix = [17, 18], t = 0.15}], share = 0.35, size = 9.0},
+  {colours = [{mix = [16, 17], t = 0.3}], share = 0.12, size = 6.0},
+]
+grain = {colour = 16, share = 0.02}
+
+[material.evergreen]
+base = 'evergreen'
+macro = {colour = {mix = [17, 18], t = 0.3}, size = 220.0, amount = 0.6}
+clumps = [
+  {colours = [{mix = [17, 18], t = 0.7}], share = 0.35, size = 7.0},
+  {colours = [{mix = [17, 16], t = 0.1}], share = 0.12, size = 5.0},
+]
+grain = {colour = {mix = [17, 18], t = 0.8}, share = 0.02}
+
+[material.mixed]
+base = 'mixed'
+macro = {colour = {mix = [17, 16], t = 0.3}, size = 220.0, amount = 0.6}
+clumps = [
+  {colours = [{mix = [17, 18], t = 0.55}], share = 0.30, size = 8.0},
+  {colours = [{mix = [16, 17], t = 0.4}], share = 0.15, size = 6.0},
+]
+grain = {colour = {mix = [17, 18], t = 0.4}, share = 0.02}
+
+[material.wetwood]
+base = 'wetwood'
+macro = {colour = {mix = [18, 9], t = 0.2}, size = 200.0, amount = 0.6}
+clumps = [{colours = [{mix = [17, 18], t = 0.35}], share = 0.30, size = 8.0}]
+grain = {colour = {mix = [18, 16], t = 0.3}, share = 0.02}
+
+# the cordgrass of the salt marshes: a green with the straw of its tips, the
+# tidal creeks' darker green in it, never the water's blue
+[material.marsh]
+base = {mix = [16, 17], t = 0.45}
+macro = {colour = {mix = [17, 20], t = 0.45}, size = 150.0, amount = 0.7}
+clumps = [{colours = [{mix = [17, 18], t = 0.4}], share = 0.22, size = 12.0}]
+grain = {colour = {mix = [16, 20], t = 0.5}, share = 0.02}
+
+# a park: lawns under trees, the crowns in clumps over most of it, darker in
+# their middles (not the one flat green of a map)
+[material.park]
+base = {mix = [16, 17], t = 0.4}
+macro = {colour = {mix = [16, 26], t = 0.3}, size = 180.0, amount = 0.5}
+clumps = [
+  {colours = ['deciduous', {mix = [17, 16], t = 0.3}], share = 0.40, size = 10.0},
+  {colours = [{mix = [17, 18], t = 0.3}], share = 0.14, size = 6.0},
+]
+grain = {colour = {mix = [17, 18], t = 0.2}, share = 0.02}
+
+# an airport's mown grass (world/data.cul LAND_MOWN): one even green, its
+# shades soft and wide, no trees and no bushes
+[material.mown]
+base = {mix = [16, 17], t = 0.3}
+macro = {colour = {mix = [16, 26], t = 0.25}, size = 300.0, amount = 0.5}
+clumps = []
+grain = {colour = {mix = [16, 17], t = 0.5}, share = 0.02}
+
+# a pier's or a wharf's deck over the water (world/data.cul LAND_FLOOR):
+# weathered concrete, the stone's grey a little shaded
+[material.floor]
+base = {mix = [19, 5], t = 0.3}
+macro = {colour = {mix = [5, 19], t = 0.4}, size = 60.0, amount = 0.5}
+clumps = []
+grain = {colour = {mix = [5, 4], t = 0.5}, share = 0.03}
+
+# The roads ([role] sidewalk, street, highway). Near the eye the roads are
+# drawn from images of the distance to their edges, not from the ground
+# image (render/road_field.cul): a pixel's alpha is half at an edge, falling
+# to none `reach` metres outside it and rising to all as far inside, so
+# between two pixels the distance reads straight. `reach` is past a pixel's
+# diagonal on both sides of every edge drawn from it.
+[roads]
+reach = 10.0
+
+# The metres of concrete sidewalk each side of a road roads.bin gives them,
+# by the land cover it runs on (its `place`, an NLCD
+# class: world/data.cul roads()), all of it concrete: the grass strip beside
+# the carriageway of a house's street is narrower than a pixel of the
+# ground's images (some 4 m) and would show as broken lines that blink. The
+# City's sidewalks (NYC DOT's Street Design Manual: 5 ft at least in low-rise
+# residential areas, beside a buffer strip as wide; its Pedestrian Mobility
+# Plan: 8 to 25 ft across a street's sidewalk) and New Jersey's (NJDOT: 5 ft
+# beside a buffer strip), the strip counted with the walk.
+# Its classes are the built land's, the one list of them: NLCD 22 to 24, low,
+# medium and high intensity developed land (21, open space, is lawns and
+# parks as much as streets), where tools/roads.cul makes a way's sidewalks
+# and [houses.kind] lines streets with houses.
+[roads.sidewalk]
+22 = 3.0
+23 = 3.0
+24 = 4.5
+
+# The lane markings (render/ground_art.cul's road_marks,
+# render/road_marks.cul): MUTCD's lines, as wide as painted. A road's marked
+# lanes lie side by side about its middle, each `lane.highway` metres wide on
+# a highway and a ramp and `lane.street` on the rest, or narrower where the
+# carriageway is. Each [marks.line] is painted `width` metres wide in `colour`
+# (an index of render/art/palette.toml: 27 the white, 24 the yellow), `lines`
+# side by side `space` apart, in dashes `dash` metres long `gap` apart (no
+# dash: solid): `lane` between the lanes going one way, `centre` between the
+# two ways, `edge` on a highway's or a ramp's right edge, `median` on its left
+# edge going one way. A line is drawn as a strip `strip` metres wide along it
+# wearing its image (render/road_marks.cul), `texel` metres a pixel,
+# transparent round the paint, a dash and its gap long, or `solid` metres for
+# a line with none.
+[marks]
+lane = {highway = 3.6, street = 3.3}
+strip = 1.6
+texel = 0.025
+solid = 1.0
+# the lines are whole up to `whole` times the reach of the roads near the
+# eye (render/ground.cul NEAR_UNTIL) and gone from `gone` times it
+fade = {whole = 0.75, gone = 1.25}
+
+[marks.line.lane]
+colour = 27
+width = 0.15
+lines = 1
+dash = 3.0
+gap = 9.0
+
+[marks.line.centre]
+colour = 24
+width = 0.10
+lines = 2
+space = 0.10
+
+[marks.line.edge]
+colour = 27
+width = 0.15
+lines = 1
+
+[marks.line.median]
+colour = 24
+width = 0.15
+lines = 1
+
+# The street trees of the city (world/data/trees.bin), each a crown of
+# `crown.base` + `crown.per_inch` x its trunk's inches metres across (at most
+# `crown.max`, a pixel at least), in one of `colours` picked for each tree
+# (render/street_trees.cul). A tile near the eye stands them up
+# (`stand`): a crown `crown_h` of its width high, of `sides` corners round,
+# on a trunk `trunk_h` of its width high to the crown's widest,
+# `trunk.share` of its width across (`trunk.least` metres at least); its
+# shadow's polygon of sides `shadow_side` metres at most across the sun.
+# They are whole to `fade[0]` of the distance a near tile draws its roads
+# to and gone at `fade[1]`, the painted crowns the other way.
+[street_trees]
+crown = {base = 1.5, per_inch = 0.6, max = 18.0}
+colours = ['deciduous', {mix = [17, 18], t = 0.2}, {mix = [17, 16], t = 0.4}]
+
+[street_trees.stand]
+crown_h = 0.9
+trunk_h = 0.4
+sides = 6
+trunk = {least = 0.3, share = 0.06, colour = {mix = [23, 0], t = 0.6}}
+shadow_side = 2.5
+fade = [0.5, 0.8]
+
+# The ground under an airport's buildings and `pad` metres round them,
+# in the aprons' colour (render/pavement.cul's,
+# the street's): the outline and the apron's edge in the airport diagram
+# do not meet, and the grounds' grass would show between.
+[airport_buildings]
+colour = 'street'
+pad = 5.0
+
+# The towns with no building footprints (all but the five boroughs) get their
+# houses here: a roof on each lot along both sides of a street (road classes
+# `streets`), `setback` metres behind the sidewalk, facing the street, of the
+# kind the land cover there asks for; a share `skip` of the lots stays a
+# yard. None within `clear_of_buildings` metres of a footprint (the city's
+# buildings stand there), on an airport's grounds or within
+# `clear_of_airports` of its flat ground, nor `end_gap` metres from a
+# street's ends, where streets cross, nor in the water or within
+# `clear_of_water` metres of a stream.
+[houses]
+streets = [2, 3]
+setback = 4.0
+end_gap = 12.0
+clear_of_buildings = 250.0
+clear_of_airports = 150.0
+clear_of_water = 3.0
+
+# built class (each of [roads.sidewalk]'s) -> a lot of `lot` metres along the
+# street, a roof `width` along it and `depth` back from it, in one of
+# `colours` (none a road's colour)
+[houses.kind.22]
+lot = 15.0
+width = 9.0
+depth = 11.0
+skip = 0.15
+colours = [{mix = [4, 19], t = 0.15}, 22, {mix = [3, 22], t = 0.35}, {mix = [4, 22], t = 0.5}, 23]
+
+[houses.kind.23]
+lot = 16.0
+width = 12.0
+depth = 14.0
+skip = 0.1
+colours = [{mix = [4, 19], t = 0.15}, 22, {mix = [3, 22], t = 0.35}, {mix = [4, 19], t = 0.4}]
+
+[houses.kind.24]
+lot = 34.0
+width = 26.0
+depth = 28.0
+skip = 0.2
+colours = [{mix = [4, 19], t = 0.5}, {mix = [4, 19], t = 0.25}, {mix = [19, 4], t = 0.2}]

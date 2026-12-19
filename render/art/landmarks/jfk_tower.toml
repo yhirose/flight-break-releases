@@ -1,0 +1,48 @@
+# JFK's control tower: the shaft on its base building, 98 m; its cab's glass
+# flaring out 1.2 times from the shaft, its roof and the mast.
+name = "JFK control tower"
+at = [40.64269, -73.78142]
+bins = [4542152]
+
+[[part]]
+kind = "prism"
+ring = { rect = [36, 38], at = [0, -28] }
+z = [0, 15]
+look = "whitewall"
+tint = 1
+
+[[part]]
+kind = "prism"
+ring = { rect = [4, 56], at = [0, 19] }
+z = [0, 6]
+look = "whitewall"
+tint = 1
+
+[[part]]
+kind = "group"
+at = [0, -28]
+
+[[part.part]]
+kind = "prism"
+ring = { ngon = 8, radius = 6, start = 22.5 }
+z = [0, 80]
+look = "white"
+
+[[part.part]]
+kind = "loft"
+ring = { ngon = 8, radius = 6, start = 22.5 }
+upper = { ngon = 8, radius = 7.2, start = 22.5 }
+z = [80, 86]
+look = "window"
+
+[[part.part]]
+kind = "prism"
+ring = { ngon = 8, radius = 7.5, start = 22.5 }
+z = [86, 88]
+look = "white"
+
+[[part.part]]
+kind = "mast"
+radius = [0.4, 0.15]
+z = [88, 98]
+look = "steel"

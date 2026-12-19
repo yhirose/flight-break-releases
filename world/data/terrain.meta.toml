@@ -1,0 +1,57 @@
+source = "AWS Terrain Tiles (terrarium encoding); USGS 3DEP, GMTED2010, SRTM; NOAA ETOPO1 for bathymetry"
+url = "https://registry.opendata.aws/terrain-tiles/"
+tiles_z12 = 272
+tiles_z13 = 49
+despiked_tile_pixels = 2354
+min_m = -57.84766202796096
+max_m = 697.7012581470999
+area = "f42bee69a16d"
+
+[base]
+nx = 841
+ny = 1541
+x0 = -66000.0
+y0 = -17000.0
+step = 100.0
+
+[[insets]]
+airport = "JFK"
+x0 = -2910.0
+y0 = -3030.0
+nodes = 201
+
+[[insets]]
+airport = "LGA"
+x0 = -10830.0
+y0 = 12240.0
+nodes = 201
+
+[[insets]]
+airport = "EWR"
+x0 = -35850.0
+y0 = 2910.0
+nodes = 201
+
+[[insets]]
+airport = "TEB"
+x0 = -26670.0
+y0 = 20370.0
+nodes = 201
+
+[[insets]]
+airport = "4N1"
+x0 = -50220.0
+y0 = 51630.0
+nodes = 201
+
+[[insets]]
+airport = "SWF"
+x0 = -30120.0
+y0 = 93000.0
+nodes = 201
+
+[[insets]]
+airport = "N89"
+x0 = -52650.0
+y0 = 118110.0
+nodes = 201

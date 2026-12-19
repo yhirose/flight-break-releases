@@ -1,0 +1,19 @@
+# Where the player's own data is kept: the settings, the feel, the controls'
+# assignments, the screenshots, the detail the scenery is drawn at. One name
+# for all of them, the one Sys.data_dir keeps the game's data under (under
+# HOME on macOS, XDG_DATA_HOME on Linux, %APPDATA% on Windows); every module
+# that keeps something there asks here, so none can drift from the others.
+# FLIGHT_DATA, when set, puts it elsewhere: the tests' runs (dev/test.sh)
+# set it to a folder of their own, so what the player keeps (a screen
+# chosen, a detail) changes no test. Reads nothing and draws nothing: the
+# tests read it.
+
+# the name the game keeps its data under
+let NAME = 'Flight Break in NY'
+
+# the path of `name` in the player's data
+fn data(name) {
+  FS.join(Sys.env('FLIGHT_DATA', '').presence() ?? Sys.data_dir(NAME), name)
+}
+
+export {NAME, data}

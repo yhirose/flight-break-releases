@@ -1,0 +1,189 @@
+# The boxes afar made ahead: each tile's boxes at every tier
+# of boxes (render/city.cul's TIERS with a `cell`), as city.Sorting sums them
+# up from the tile's buildings, kept under world/data/boxes/ by
+# tools/boxes.cul. Summing a tile's buildings is nearly all of the work of its
+# boxes, and every hole in the city is first covered with boxes: with them
+# made ahead, the buildings' thread (render/city_worker.cul) draws a tile's
+# boxes without reading its buildings, and the city is covered within seconds
+# of a start.
+#
+# A box is the same under every light but for its roof, which is the mean of
+# its buildings' roofs each lit and rounded: one colour is kept for each light
+# a flight can have (render/daytime.cul's drawn times). What a set was made
+# for is in its index (the tiers, the styles' names, the lights, the buildings
+# the landmarks stand in place of): `ahead` gives the boxes only to one who
+# asks for the same, and nil to any other, who sums the buildings up as
+# before. That the set is of this checkout's code and assets is its
+# ledger's to say (tools/lib/bakes.cul). Draws nothing: tests read it.
+#
+#   let ahead = boxes.ahead(light, tint, skip)   # nil: none made for these
+#   ahead.source(k, tier)    # tile k's boxes at tier `tier`, a city.Stood;
+#                            # nil if `tier` is not of boxes, or k has none
+#
+#   boxes.pack(per_tier)     # a tile's file, of [[box]] by tier (Sorting's)
+#   boxes.index(lights, skip)   # the index of a set made for them, a String
+
+import data from '../world/data.cul'
+import city from './city.cul'
+import facade from './facade.cul'
+
+let VERSION = 1
+let DIR = 'boxes'
+let INDEX = "{DIR}/index.json"
+
+# The tiers of boxes (indices of city.TIERS), in the order a tile's file
+# holds them, and what of each the boxes follow.
+let TIERS = iota(city.TIERS.size()).filter(|t| city.TIERS[t].has('cell'))
+fn spec_of(t) {
+  let s = city.TIERS[t]
+  {name: s.name, cell: s.cell, blocks: s.has('blocks')}
+}
+
+# the bytes a box's colours take with `lights` roofs: its style, its tint
+fn colours_of(lights) {
+  4 + 3 * lights
+}
+
+# what a light is known by: all it is
+fn light_id(light) {
+  Hash.sha256(JSON.stringify(light))
+}
+
+# what the buildings left out (a Set of numbers) are known by
+fn skip_id(skip) {
+  Hash.sha256(skip.to_array().sorted().join(','))
+}
+
+# tile k's file under world/data/
+fn name_of(k) {
+  "{DIR}/{k:04}.bin"
+}
+
+# what a set's files are laid out by: this file's version, the tiers of boxes
+# and the styles' names, in their order
+fn layout_id() {
+  Hash.sha256(JSON.stringify({
+    version: VERSION,
+    tiers: TIERS.map(spec_of),
+    styles: facade.STYLES,
+  }))
+}
+
+# The index of a set made for `lights` (its boxes' `tops` in their order) and
+# the buildings `skip` left out, at the tint's full amount.
+fn index(lights, skip) {
+  JSON.stringify({
+    layout: layout_id(),
+    lights: lights.map(light_id),
+    skip: skip_id(skip),
+  })
+}
+
+# A tile's file: `per_tier` its boxes at each of TIERS (city.Sorting's, their
+# `tops` one colour a light), gzipped. A tier is its count (u32), then 8
+# Floats a box (cx, cy, ux, uy, hu, hv, z0, z1: f64, so the vertices come out
+# to the bit whatever patch they are drawn about), then its colours a box
+# (u8: the style's index, the tint, a roof a light).
+fn pack(per_tier) {
+  Compress.gzip(per_tier.map(fn (bs) {
+    let floats = bs.flat_map(|b| [
+      b.cx,
+      b.cy,
+      b.ux,
+      b.uy,
+      b.hu,
+      b.hv,
+      b.z0,
+      b.z1,
+    ])
+    let rgb = |c| [c[0], c[1], c[2]]
+    let colours = bs.flat_map(|b| [facade.STYLES.index_of(b.style)] +
+      rgb(b.tint) +
+      b.tops.flat_map(rgb))
+    String.pack('u32', [bs.size()]) +
+      String.pack('f64', floats) +
+      String.pack('u8', colours)
+  }).join(''))
+}
+
+# The boxes of the `at`th tier of a tile's file `bytes` (`pack`'s), each with
+# the roof of the `light`th of its `lights` as its one `tops`.
+fn unpack(bytes, at, light, lights) {
+  let raw = Compress.gunzip(bytes)
+  let width = colours_of(lights)
+  mut from = 0
+  mut n = 0
+  for _ in 0..at + 1 {
+    from += n * (64 + width)
+    n = String.unpack('u32', raw, at: from, count: 1)[0]
+    from += 4
+  }
+  let f = String.unpack('f64', raw, at: from, count: 8 * n)
+  let c = String.unpack('u8', raw, at: from + 64 * n, count: width * n)
+  iota(n).map(fn (i) {
+    let (p, q) = (8 * i, width * i)
+    let r = q + 4 + 3 * light
+    {
+      cx: f[p],
+      cy: f[p + 1],
+      ux: f[p + 2],
+      uy: f[p + 3],
+      hu: f[p + 4],
+      hv: f[p + 5],
+      z0: f[p + 6],
+      z1: f[p + 7],
+      style: facade.STYLES[c[q]],
+      tint: (c[q + 1], c[q + 2], c[q + 3]),
+      tops: [(c[r], c[r + 1], c[r + 2])],
+    }
+  })
+}
+
+# The boxes made ahead for one light of a set's.
+class Ahead {
+  # `light`: its place among the set's `lights`; `fresh` the tiles whose
+  # boxes are not taken from the set (a Set of keys)
+  new(@light, @lights, @fresh = Set()) {}
+
+  # Tile k's boxes at tier `tier` (an index of city.TIERS): a city.Stood, or
+  # nil when the tier is not of boxes, the set has no file of the tile (a
+  # tile without buildings) or the tile is fresh.
+  source(k, tier) {
+    let name = name_of(k)
+    return nil if !TIERS.contains(tier) || @fresh.contains(k) || !data.has(name)
+    self.stood(data.load(name), tier)
+  }
+
+  # The boxes at tier `tier` of a tile's file `bytes` (`pack`'s), this
+  # light's roofs: a city.Stood, or nil when the tier is not of boxes.
+  stood(bytes, tier) {
+    let at = TIERS.index_of(tier)
+    at < 0 ? nil : city.Stood(unpack(bytes, at, @light, @lights))
+  }
+}
+
+# The boxes of the set whose index is `made` (`index`'s String) for `light`,
+# the tint's `amount` and the buildings `skip` left out (a Set of numbers),
+# or nil when it was not made for them: laid out otherwise (other tiers or
+# styles), for other lights, for other buildings left out, or wanted at a
+# tint's amount but the full one. Of the tiles `fresh` (a Set of keys:
+# where a player's scenery leaves other buildings out than `skip`) none is
+# taken from it.
+fn fits(made, light, amount, skip, fresh = Set()) {
+  let set = JSON.parse(made)
+  # (the layout first: an index laid out otherwise may hold other things)
+  let same = amount == 1.0 &&
+    set.layout == layout_id() &&
+    set.skip == skip_id(skip)
+  return nil unless same
+  let at = set.lights.index_of(light_id(light))
+  at >= 0 ? Ahead(at, set.lights.size(), fresh) : nil
+}
+
+# The boxes made ahead under world/data/ for `light`, `amount`, `skip` and
+# `fresh` (`fits`), or nil: none there, or none made for them.
+fn ahead(light, amount, skip, fresh = Set()) {
+  data.has(INDEX) ? fits(data.load(INDEX), light, amount, skip, fresh) : nil
+}
+
+export {DIR, INDEX, TIERS, name_of, index, pack, unpack, Ahead, fits, ahead}

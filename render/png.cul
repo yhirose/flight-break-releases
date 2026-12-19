@@ -1,0 +1,106 @@
+# A PNG's bytes from its rows, already filtered: the one writer of the
+# ground images the tools bake (tools/lib/png.cul, indexed) and of the
+# images made at start (the clouds, render/cloudscape.cul; a film look's
+# LUT, render/film.cul: RGBA). It draws nothing, so the tests may read it
+# (tests/test_layers.cul's PURE_RENDER).
+#
+#   pngw.encode(w, h, pngw.RGBA, raw, level: 1)
+#   pngw.encode(w, h, pngw.INDEXED, raw, plte: bytes, level: 9)  # with its palette
+#   pngw.image({w, h, px})        # an image of packed colours, as RGBA
+#   pngw.with_plte(bytes, plte)   # an indexed PNG in another palette
+
+# the CRC-32 of PNG's chunks (ISO 3309, as zlib's crc32)
+let CRC_TABLE = range(256).map(fn (n) {
+  mut c = n
+  for _ in 0..8 {
+    c = c & 1 == 1 ? 0xedb88320 ^ c >> 1 : c >> 1
+  }
+  c
+}).collect()
+
+fn crc32(bytes) {
+  mut c = 0xffffffff
+  for b in bytes.bytes() {
+    c = CRC_TABLE[(c ^ b) & 0xff] ^ c >> 8
+  }
+  c ^ 0xffffffff
+}
+
+# the colour types encode writes, 8 bits a sample
+let INDEXED = 3
+let RGBA = 6
+
+let SIGNATURE = String.from_bytes([137, 80, 78, 71, 13, 10, 26, 10])
+
+fn chunk(kind, data) {
+  String.pack('u32', [data.size()], endian: 'big') +
+    kind +
+    data +
+    String.pack('u32', [crc32(kind + data)], endian: 'big')
+}
+
+# The bytes of a PNG `w` by `h` of colour type `colour` (INDEXED or RGBA):
+# `raw` its rows, each its filter byte and its samples,
+# deflated at `level`; `plte` the palette's bytes (r, g, b a colour) when
+# indexed, and `trns` its colours' alphas (a byte each, the palette's first
+# ones; those past it are opaque), nil when all are.
+fn encode(w, h, colour, raw, *, plte = nil, trns = nil, level = -1) {
+  SIGNATURE +
+    chunk(
+      'IHDR',
+      String.pack('u32', [w, h], endian: 'big') +
+        String.pack('u8', [8, colour, 0, 0, 0]),
+    ) +
+    (plte == nil ? '' : chunk('PLTE', plte)) +
+    (trns == nil ? '' : chunk('tRNS', trns)) +
+    chunk('IDAT', Compress.deflate(raw, level:)) +
+    chunk('IEND', '')
+}
+
+# The bytes of an RGBA PNG of the image `l` ({w, h, px}: its colours packed
+# 0xRRGGBBAA, rows from the top), deflated fast: the clouds' high sheet and
+# atlas (render/cloudscape.cul), a film look's LUT (render/film.cul).
+fn image(l) {
+  let (w, h, px) = (l.w, l.h, l.px)
+  let zero = String.pack('u8', [0])
+  let raw = range(h)
+    .map(|r| zero +
+      String.pack('u32', px.slice(r * w, (r + 1) * w), endian: 'big'))
+    .collect()
+    .join('')
+  encode(w, h, RGBA, raw, level: 1)
+}
+
+# The chunks of the PNG `bytes`, in order: [{kind ('IHDR', 'PLTE', ...),
+# from, to}], each from its length's first byte to past its CRC.
+fn chunks(bytes) {
+  mut (out, at) = ([], 8)
+  while at + 8 <= bytes.size() {
+    let n = String.unpack('u32', bytes, at: at, count: 1, endian: 'big')[0]
+    out.push({kind: bytes.slice(at + 4, at + 8), from: at, to: at + 12 + n})
+    at += 12 + n
+  }
+  out
+}
+
+# The kinds of the chunks of the PNG `bytes`, in order ('IHDR', 'PLTE', ...).
+fn kinds(bytes) {
+  chunks(bytes).map(|c| c.kind)
+}
+
+# The indexed PNG `bytes` with palette `plte` (encode's) in place of its own,
+# its pixels and every other chunk as they are: one image baked once drawn
+# in colours chosen when it is read (the map's by the time of day,
+# render/map.cul).
+fn with_plte(bytes, plte) {
+  let cs = chunks(bytes)
+  throw "png: no palette to replace" unless cs.any(|c| c.kind == 'PLTE')
+  SIGNATURE +
+    cs
+      .map(|c| c.kind == 'PLTE'
+        ? chunk('PLTE', plte)
+        : bytes.slice(c.from, c.to))
+      .join('')
+}
+
+export {INDEXED, RGBA, encode, image, kinds, with_plte}

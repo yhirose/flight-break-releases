@@ -1,0 +1,1841 @@
+# The HUD, laid out like a Garmin PFD over the outside view: the G1000
+# NXi with synthetic vision (Pilot's Guide 190-02177-02), its positions
+# measured from the guide's 640-wide figures and moved to centre on the
+# nose. Speed on a tape at the left, altitude at the right with the
+# vertical speed beside it, a rotating heading rose at the bottom, the
+# pitch ladder and the roll scale on the outside view (at its own scale,
+# so the ladder's 0 is the horizon), and the modes along the top. It reads
+# the Obs only, as the instruments read their sensors, and the destination's
+# ILS as its receiver on board does.
+#
+# Colours as the guide uses them, lightened to read on the turquoise
+# grounds: white for values and scales, cyan for what is set, magenta for
+# the trends (and, to come, the flight director's bars), the aircraft symbol
+# yellow as Garmin's, green for what is active and the flight path and for
+# the ILS (its course and deviations, as Garmin draws a localizer's), amber
+# for cautions, red for warnings. The
+# guide shows no number for the pitch; this HUD does.
+#
+# Laid out on a W x H plate of its own, the wireframe's (dev/trainer/), and
+# drawn through `pen`, which places the plate: the wireframe's draws it with
+# Canvas, the game's lays it in the middle of its frame (ui/flight.cul). The
+# lines on the outside view are placed by `cam`, whose `dir(x, y, z)` gives
+# the plate's point of a world direction from the eye (nil behind it) and
+# `screen_dir(x, y, z)` the plate's (right, down) of one near the nose,
+# `nose()` the plate's point of the nose (nil behind the eye):
+# render/space.cul's Eye, with the plate's centre and the picture's focal
+# length.
+#
+# A pen draws in the plate's pixels, colours (r, g, b, a):
+#   line(x0, y0, x1, y1, color)       rect(x, y, w, h, color, fill = true)
+#   circle(x, y, r, color, fill = true)
+#   polygon([x0, y0, x1, y1, ...], color, fill = true)   (convex)
+#   triangle(x0, y0, x1, y1, x2, y2, color)
+#   text(s, x, y, color, scale = 1)   text_width(s, scale = 1)
+#   anchor(ax, ay)
+#                    the parts that follow belong at the plate's left (-1),
+#                    middle (0) or right (1) and top (-1), middle or bottom
+#                    (1): a pen whose picture is another size than the
+#                    plate moves them to its own edges, out or in, the
+#                    left and right ones `inset` in from them
+#   margin           the px of its picture either side of the plate
+# its text's ink 7 px a scale tall from y, and across from x as wide as
+# text_width measures it, as the game's built-in font (raylib's, whose
+# glyphs have no side bearings) draws it: another pen's font sits in its
+# boxes and pointers only roughly.
+
+import geo from '../world/geo.cul'
+import ilsm from '../world/ils.cul'
+import poly from '../world/polygon.cul'
+import fdm from '../sim/fdm.cul'
+import trim from '../sim/trim.cul'
+import units from '../sim/units.cul'
+import windm from '../sim/wind.cul'
+import lens from './lens.cul'
+
+let W = lens.PLATE_W
+let H = lens.PLATE_H
+# the plate's middle, about which the parts round the nose are laid out
+# (moved to the nose's point in the picture: AtNose)
+let CX = W / 2
+let CY = H / 2
+let D2R = geo.D2R
+let KT = units.KT
+let FT = units.FT
+let FPM = units.FPM
+
+# The grounds under the text are one turquoise (the pause's and the
+# debrief's too, render/panel.cul), and nothing has a shadow: the grounds
+# are as see-through as lets the text read on a white runway (white 3.4:1,
+# the colours 2.7:1 or more, by WCAG's contrast ratio). The guide's colours
+# are lightened to read on the turquoise, keeping their roles.
+let TURQUOISE = (0, 108, 122)
+
+# the turquoise at opacity `a`
+fn turquoise(a) {
+  let (r, g, b) = TURQUOISE
+  (r, g, b, a)
+}
+
+let WHITE = (246, 242, 233, 255)
+let CYAN = (170, 232, 240, 255)
+let MAGENTA = (255, 160, 240, 255)
+let GREEN = (150, 240, 210, 255)
+let AMBER = (255, 214, 90, 255)
+let SYMBOL = (227, 179, 65, 215)  # the aircraft symbol at the nose: Garmin's yellow
+# the aircraft on the map and in the debrief's figure: magenta, MSFS's,
+# saturated and opaque so it stands out of the map's lines by day and at night
+let OWNSHIP = (240, 64, 240, 255)
+let RED = (217, 72, 59, 255)
+# the top strip and the small boxes, the plates, the pointers
+let GLASS = turquoise(190)
+let DIM = (214, 220, 226, 255)  # the labels: near white, read on the glass
+let PLATE = turquoise(190)
+# a pointer's fill, opaque: the tape's numbers scroll under the speed's and
+# the altitude's, and showing through they read as digits moving in the box
+let POINTER = turquoise(255)
+let PAD = 6         # a plate's margin round its text's ink
+let BOX_PAD = 4     # a small box's margin round its text's ink
+let STATES_GAP = 8  # the top strip's amber states clear of the stall's box
+# the top strip's autopilot: each of its words clear of the next, boxed or
+# not (a box stands BOX_PAD inside it), and of the fields either side; as
+# wide as the strip has room for at the widest of them all
+let AP_GAP = 7
+# the widest of the top strip's amber states, and of the autopilot's
+# vertical modes with their values (mode, value), boxed and APR's glide
+# slope armed after them, which end short of them
+let WIDEST_STATES = 'PARK BRAKE  RUDDER HELD'
+let WIDEST_VERTICALS = [
+  ('ALT', '99999FT'),
+  ('VS', '-3000FPM'),
+  ('FLC', '250KT'),
+]
+# the autopilot's vertical modes that fly to the altitude set (shown over
+# the altitude tape)
+let TO_ALTITUDE = ['ALT', 'VS', 'FLC']
+let STRIP_H = 7 + 2 * 5  # the top strip: 5 clear above and below the text
+let ARROW_R = 6.0        # a top strip arrow's half length
+# where the time's rate starts on the top strip: past the destination's
+# widest (its runway, the miles and the time to it), short of the bot's phase
+let RATE_X = 200
+# The bottom left: the elevator's trim's scale at the frame's edge, and
+# beside it the controls' plate, a row each, the angle of attack, then the
+# ailerons' trim on an aircraft that has one. No
+# surface's place is shown: a real panel has none, and every device brings
+# a surface let go of back to centre (the rudder Shift keeps is told on the
+# top strip); nor a trim's number, its scale shows it at a glance. The
+# plate's last ink row is fixed and its top follows from the rows, so a row
+# added grows it upward. Its foot (PAD under the last ink row) is on the
+# frame's bottom edge, the dials' and the flaps' on the right the same.
+let PLATES_BOTTOM = H - 7
+let ROW = 12  # px between the rows
+# the ailerons' trim's slot, at the end of its row of the controls' plate,
+# ROLL_GAP past its label
+let ROLL_TRIM_W = 48
+let ROLL_GAP = 6
+# the angle of attack's widest, which the plate is as wide as (the digits
+# change, the plate does not)
+let AOA_WIDEST = 'AOA -00.0'
+# px along the flaps' slot (UP to the last detent, however many there are)
+# and the elevator's trim's (nose down to nose up)
+let SLOT_SPAN = 36
+# the mouse's stick's box, over the controls' plate: its side's pixels, odd
+# so its centre is one
+let STICK_BOX = 49
+# The engine's dials, left of the flaps: a needle over an arc DIAL_SWEEP
+# degrees either side of up, the value and the name under its middle.
+let DIAL_R = 24
+let DIAL_SWEEP = 120.0
+let DIAL_W = 2 * DIAL_R + 1  # a dial's ink across
+# and down: the flaps' ink, its title to its last label (Hud.flaps)
+let DIAL_H = SLOT_SPAN + 19
+let DIAL_GAP = 8   # between the two
+let PLATE_GAP = 4  # between the plates at the bottom right
+# the vertical speed's arrow beside its number, seen from outside: its base
+let VS_ARROW = 6
+# the most the vertical speed's number says (fpm), up or down: four digits,
+# which the altitude's plate seen from outside is as wide as
+let VS_MOST = 9999.0
+# the altitude's plate seen from outside: FT clear of the vertical speed's
+# arrow, as narrow as the least frame has room for
+let FT_GAP = 4
+# the left side of the plates at the frame's left edge, 2 in from it: the
+# elevator's trim's and the caller's notes'
+let SIDE_X = 8 - PAD
+# the widest of the caller's notes (the game's frames a second and memory):
+# whether there is room for them beside the strip goes by this, not by the
+# text of the frame, so their box does not jump as the digits change
+let WIDEST_NOTES = '999 FPS  9999MB'
+# A retractable gear's plate, between the flaps' and the dials' (Hud.gear),
+# as tall as they are: a light a leg between its title and the lever's
+# word under them, the nose's GEAR_ROW over the mains', which are
+# GEAR_APART either side of its middle
+let GEAR_LIGHT = 5  # px, a light's side
+let GEAR_ROW = 8
+let GEAR_APART = 6
+# the tapes' ground (speed, altitude and the vertical speed): more
+# see-through than the plates, as they are large, but less than the rose's,
+# so the numbers read over a busy town
+let TAPE = turquoise(170)
+# the rose's ground
+let SHADE = turquoise(145)
+
+# The tapes' inner edges stand TAPE_GAP either side of the centre. The
+# right side is the tighter: the vertical speed's widest pointer, its
+# number at VS_MOST down ("-9999"), has to end inside the screen.
+let TAPE_GAP = 198
+# the speed tape: 60 kt over its height, a label every 10 kt
+let SPD_X1 = CX - TAPE_GAP
+let SPD_X0 = SPD_X1 - 52
+let SPD_TOP = CY - 106
+let SPD_BOTTOM = CY + 104
+let SPD_PX = 3.5  # px per kt
+# a reference speed's bug (fn bug): its tip this far right of the speed
+# tape, clear of the trend's magenta, and the tip's length
+let BUG_GAP = 4
+let BUG_TIP = 4
+# Below this the speed tape does not read (Garmin's 20 kt): the reference
+# speeds listed at its foot instead, the bug's middle this far up from it
+let LIST_BELOW_KT = 20.0
+let LIST_UP = 12
+# the altitude tape: 600 ft, a label every 100 ft, the readout to 20 ft
+let ALT_X0 = CX + TAPE_GAP
+let ALT_X1 = ALT_X0 + 65
+let ALT_TOP = CY - 106
+let ALT_BOTTOM = CY + 91
+let ALT_PX = 0.33  # px per ft
+# a warning's box this far left of the altitude tape (Hud.warning)
+let WARN_GAP = 6
+# the vertical speed: linear to 2000 fpm, a label each 1000
+let VSI_X0 = ALT_X1
+let VSI_X1 = VSI_X0 + 29
+let VSI_PX = 0.042  # px per fpm
+# the roll scale and the part of the pitch ladder shown around the nose
+let ROLL_R = 110
+let LADDER_R = 72
+# the heading rose: its centre on the plate's bottom edge (the frame's), its
+# upper half shown, no margin under it
+let HSI_X = CX
+let HSI_Y = H
+let HSI_R = 80
+let ROSE_LABELS = [
+  'N',
+  '3',
+  '6',
+  'E',
+  '12',
+  '15',
+  'S',
+  '21',
+  '24',
+  'W',
+  '30',
+  '33',
+]
+# the rose's upper half, as a convex polygon round its ground
+let ROSE_HALF = iota(19).flat_map(|k| {
+  let a = (-90.0 + 10.0 * k) * D2R
+  [HSI_X + HSI_R * Math.sin(a), HSI_Y - HSI_R * Math.cos(a)]
+})
+# The ILS's deviations: dots DOT_PX apart, two either side of the middle,
+# the second at the stops (world/ils.cul's LOC_FULL_DEG and GS_FULL_DEG);
+# the localizer's across under the nose, clear of the pitch ladder and over
+# the heading's box on every frame, the glide slope's up and down left of
+# the altitude tape, clear of the altitude's pointer (8 px out of it). The
+# diamonds DIAMOND either side of their middles; a strip of the rose's
+# ground under each scale, DEV_PAD clear of a diamond across it and half a
+# dot's spacing more than that past its last dots along it. A dot and a
+# diamond are drawn about their points and a rect from its corner, so the
+# strip and the middle's mark are an even number of pixels across, to sit
+# about the same points.
+let DOT_PX = 14
+let DOT_R = 2
+let LOC_Y = CY + 80
+let GS_X = ALT_X0 - 16
+let DIAMOND = 4
+let DEV_PAD = 2
+# the course needle on the rose: the head's tip inside the ring of the
+# track's diamond, the head NEEDLE_HEAD long; the needle from NEEDLE_IN out
+# of the middle, clear of the aircraft there, as is the tail the other way
+let NEEDLE_TIP = HSI_R - 12
+let NEEDLE_HEAD = 10
+let NEEDLE_IN = 28
+# the ILS's words this far either side of the heading's box
+let ILS_GAP = 8
+# radians either side of the heading of the horizon's two points (axes)
+let SPAN = 0.01
+# the flare's cue's top, under the aircraft symbol's wings (Hud.flare_cue)
+let FLARE_Y = CY + 22
+let TREND_S = 6.0  # the trend vectors' look ahead (s)
+let BALL_G = 0.05  # lateral g for one width of the slip's trapezoid
+# The slip's trapezoid under the roll pointer, as the guide's: its top as
+# wide as the pointer's base, wider at the foot
+let SLIP_TOP_W = 14
+let SLIP_FOOT_W = 20
+let SLIP_H = 5
+# The airspeeds, the altitude and the vertical speed lag as a real
+# instrument's do (the first order's time constant, s), and a number moves
+# only once the value is HOLD of its step away: neither the tapes nor the
+# numbers shiver with every gust. What is seen only: nothing flies by it.
+# This lag and the ball's are the defaults, the player's own ui/feel.cul's
+# (Hud.draw's `lags`).
+let LAG_S = 0.4
+let HOLD = 0.7
+# the slip's ball follows the lateral g behind this lag (s): a gust's
+# sideways push shakes the ball when it is drawn raw
+let BALL_LAG_S = 1.0
+# the two lags, the readings' and the ball's, as Hud.draw and
+# Readings.take take them
+let LAGS = (LAG_S, BALL_LAG_S)
+# The angle of attack reads the airflow as the stall warning does
+# (fdm.stall_warning): with next to none it shows nothing.
+let AIRFLOW_KT = fdm.WARNING_AIRFLOW_KT
+
+class Hud {
+  # `vs0_kt`, `vs1_kt`: the stall speeds (KIAS) landing and clean;
+  # `takeoff_trim` the trim a take-off begins with, the trim scale's T/O
+  new(@ac, @vs0_kt, @vs1_kt, @takeoff_trim) {
+    @pen = nil  # draw()'s, for the parts it draws with
+    @read = Readings()
+    @nose = AtNose()  # the pen and camera of the parts round the nose
+    # the destination's ILS's receiver, tuned to the end it is for
+    @rx = ilsm.Receiver()
+    @tuned = nil  # that end's name ('JFK 22L')
+    self.restart()
+  }
+
+  # A new flight: the readings forget the last one.
+  restart() {
+    @read.restart()
+  }
+
+  # One frame through `pen`: `dt` seconds of flight since the last (0 while
+  # paused).
+  # `dest` the runway end the flight is for (world/runways.cul's RunwayEnd),
+  # nil for none: no destination field drawn;
+  # `wind` the flight's (sim/wind.cul: wind_from, wind_kt, gust_kt), `notes`
+  # two short texts of the caller's own, side by side at the frame's top
+  # left (nil: none), not the flight's: the game's frames a second and
+  # memory, the wireframe's keys;
+  # `warning` a warning's text by the altimeter (nil: none), the caller's
+  # words: the game's to turn back near the area's edge (ui/play.cul);
+  # `flare` the flare's cue shows (of the approach guide,
+  # the caller's to decide, ui/play.cul's flare);
+  # `stick` where the mouse's stick is while it is held, (right, toward the
+  # player) in -1..1, nil while it is not;
+  # `outside` seen from outside the aircraft: nothing on the
+  # nose; the flare's cue where the nose ahead has it, and the speed and the
+  # altitude on plates beside the rose (readouts), fixed to the screen
+  draw(
+    pen,
+    cam,
+    o,
+    c,
+    kp,
+    bot_phase,
+    dest,
+    wind,
+    dt,
+    *,
+    rate = 1,
+    notes = (nil, nil),
+    warning = nil,
+    flare = false,
+    stick = nil,
+    outside = false,
+    lags = LAGS,
+  ) {
+    @read.take(o, dt, lags)
+    self.receive(o, dest)
+    # the hands' autopilot flying (not the bot's phase: the hands it took
+    # over from fly nothing)
+    let ap = bot_phase == nil && kp.ap?.engaged == true ? kp.ap : nil
+    # The parts round the nose are fixed to it, as a HUD's glass is to the
+    # airframe: laid out about the plate's middle, which
+    # goes where the nose is in the picture, so they turn away with the
+    # camera, and are not drawn with the nose behind the eye. At the nose
+    # straight ahead the plate's middle is the frame's. Seen from outside
+    # there is no glass: none of them is drawn.
+    let at = outside ? nil : cam.nose()
+    if at != nil {
+      @nose.at(pen, cam, at[0] - CX, at[1] - CY)
+      @pen = @nose
+      @pen.anchor(0, 0)
+      self.horizon(@nose, o)
+      self.symbol()
+      # The instruments from here by whole pixels: the nose is projected each
+      # frame with a last digit's noise, and Scene truncates the positions of
+      # text and rects, so a number laid on 261 would be drawn on 260 and 261
+      # by turns. (What is laid on the outside view, through the pen's dir,
+      # lands there either way.)
+      @nose.at(pen, cam, Math.round(at[0] - CX), Math.round(at[1] - CY))
+      self.roll_scale(@nose, o)
+      # over the aircraft symbol: the path is what is flown on the approach
+      # (onto the touchdown point), and the symbol is large where it is
+      # small
+      self.path(@nose, o)
+      self.flare_cue() if flare
+      self.speed_tape(o, ap)
+      self.altitude_tape(ap)
+      self.vsi()
+      self.deviations()
+    }
+    # the parts along the edges, at the pen's edges (see the pen), fixed
+    # to the screen
+    @pen = pen
+    @pen.anchor(0, 1)
+    self.rose(o)
+    @pen.anchor(0, -1)
+    self.modes(o, c, kp, ap, bot_phase, rate, notes)
+    self.destination(o, dest) if dest != nil
+    self.wind(o, wind)
+    @pen.anchor(-1, 1)
+    let controls_left = self.trim_scale(c, SIDE_X) + PLATE_GAP
+    self.controls(o, c, controls_left)
+    self.mouse_stick(stick, controls_left) if stick != nil
+    @pen.anchor(1, 1)
+    mut left = self.flaps(o, c)
+    left = self.gear(o, c, left - PLATE_GAP) if @ac.retracts
+    self.engine(o, c, left - PLATE_GAP)
+    # fixed to the screen too, where the nose ahead puts it, so it is seen
+    # wherever the camera looks
+    @pen.anchor(0, 0)
+    self.warning(warning)
+    # outside, the flare's cue (the approach guide is drawn outside too)
+    # where the nose ahead has it, and the speed and the altitude beside the
+    # rose
+    if outside {
+      self.flare_cue() if flare
+      self.readouts()
+    }
+  }
+
+  # --- the outside view -------------------------------------------------
+
+  # The screen's direction along the horizon (right of the nose), as
+  # (ux, uy), and the heading's sine and cosine. The horizon is one straight
+  # line on the screen, so its direction is that between two of its points
+  # either side of the heading: right wherever the camera looks. With them
+  # behind the eye, the direction near the view's middle of the world's
+  # horizontal right of the nose, (cos h, -sin h, 0).
+  axes(cam, o) {
+    let h = o.heading * D2R
+    let (sh, ch) = (Math.sin(h), Math.cos(h))
+    let left = cam.dir(Math.sin(h - SPAN), Math.cos(h - SPAN), 0.0)
+    let right = cam.dir(Math.sin(h + SPAN), Math.cos(h + SPAN), 0.0)
+    let (
+      ux,
+      uy,
+    ) = left != nil && right != nil
+      ? (right[0] - left[0], right[1] - left[1])
+      : cam.screen_dir(ch, -sh, 0.0)
+    let n = Math.max(Math.sqrt(ux * ux + uy * uy), 1.0e-6)
+    (ux / n, uy / n, sh, ch)
+  }
+
+  # A mark every 30 deg of heading on the horizon, and the pitch ladder
+  # about the nose: a line every 2.5 deg, a number every 10. The horizon
+  # itself is the outside view's, with no line drawn over it.
+  horizon(cam, o) {
+    let (ux, uy, sh, ch) = self.axes(cam, o)
+    for k in range(12) {
+      let mag = 30.0 * k
+      let t = (mag + geo.MAGVAR) * D2R
+      let p = cam.dir(Math.sin(t), Math.cos(t), 0.0)
+      continue if p == nil
+      let (x, y) = p
+      continue if x < SPD_X1 + 4 || x > ALT_X0 - 4
+      @pen.line(x, y, x + 5.0 * uy, y - 5.0 * ux, WHITE)
+      text_mid(@pen, geo.direction_text(mag), x, y - 16, WHITE)
+    }
+    for k in range(-36, 37) {
+      continue if k == 0
+      let e = 2.5 * k * D2R
+      let p = cam.dir(sh * Math.cos(e), ch * Math.cos(e), Math.sin(e))
+      continue if p == nil
+      let (x, y) = p
+      continue if (x - CX) ** 2 + (y - CY) ** 2 > LADDER_R * LADDER_R
+      let half = k % 4 == 0 ? 40.0 : k % 2 == 0 ? 22.0 : 10.0
+      @pen.line(
+        x - half * ux,
+        y - half * uy,
+        x + half * ux,
+        y + half * uy,
+        WHITE,
+      )
+      if k % 4 == 0 {
+        let label = "{Math.abs(2.5 * k):.0f}"
+        for side in [-1.0, 1.0] {
+          let tx = x + side * (half + 12.0) * ux
+          let ty = y + side * (half + 12.0) * uy
+          text_mid(@pen, label, tx, ty - 4, WHITE)
+        }
+      }
+    }
+  }
+
+  # where the aircraft is going: a green circle with wings (over 30 kt
+  # across the ground, as the guide shows it), its lines two pixels wide so
+  # it stands out on the outside view
+  path(cam, o) {
+    return nil if o.gs < 30.0 * KT
+    let t = o.track * D2R
+    let p = cam.dir(o.gs * Math.sin(t), o.gs * Math.cos(t), o.vs)
+    return nil if p == nil
+    let (x, y) = p
+    for d in [0, 1] {
+      @pen.circle(x, y, 5 - d, GREEN, fill: false)
+      @pen.line(x - 13, y + d, x - 6, y + d, GREEN)
+      @pen.line(x + 6, y + d, x + 13, y + d, GREEN)
+      @pen.line(x + d, y - 6, x + d, y - 11, GREEN)
+    }
+  }
+
+  # The flare's cue under the aircraft symbol, as a head-up guidance
+  # system's FLARE: the word in green on the glass, a head pointing up
+  # either side of it (pull)
+  flare_cue() {
+    let s = 'FLARE'
+    let w = ink_w(@pen, s) + 2 * BOX_PAD
+    let x = CX - w / 2
+    boxed(@pen, s, x, FLARE_Y, GREEN)
+    let mid = FLARE_Y + box_h() / 2
+    for side in [-1, 1] {
+      let hx = CX + side * (w / 2 + 10)
+      @pen.triangle(hx, mid - 5, hx - 5, mid + 3, hx + 5, mid + 3, GREEN)
+    }
+  }
+
+  # the aircraft symbol at the nose: plain yellow, a little see-through, so
+  # the runway shows faintly through it on the approach
+  symbol() {
+    for side in [-1, 1] {
+      let wing = [CX, CY, CX + side * 48, CY + 12, CX, CY + 6]
+      @pen.polygon(wing, SYMBOL)
+      let x = side > 0 ? CX + 96 : CX - 124
+      @pen.rect(x, CY - 2, 28, 5, SYMBOL)
+    }
+  }
+
+  # The roll scale: an arc that turns with the horizon, marked at 10, 20,
+  # 30, 45 and 60 deg, under a fixed pointer with the slip's trapezoid
+  # right under it, and the pitch in degrees under that.
+  roll_scale(cam, o) {
+    let (ux, uy, _, _) = self.axes(cam, o)
+    let tilt = Math.atan2(uy, ux)  # the horizon's turn on the screen
+    let at = |deg, r| polar(CX, CY, r, deg * D2R + tilt)
+    mut (px, py) = at(-60.0, ROLL_R)
+    for k in range(1, 25) {
+      let (x, y) = at(-60.0 + 5.0 * k, ROLL_R)
+      @pen.line(px, py, x, y, WHITE)
+      px = x
+      py = y
+    }
+    for m in [-60.0, -45.0, -30.0, -20.0, -10.0, 10.0, 20.0, 30.0, 45.0, 60.0] {
+      let len = Math.abs(m) == 30.0 || Math.abs(m) == 60.0 ? 12.0 : 7.0
+      spoke(@pen, at, m, ROLL_R, ROLL_R + len)
+    }
+    # the zero mark, an inverted triangle outside the arc
+    let (tx, ty) = at(0.0, ROLL_R + 1)
+    let (lx, ly) = at(-4.0, ROLL_R + 12)
+    let (rx, ry) = at(4.0, ROLL_R + 12)
+    @pen.triangle(tx, ty, lx, ly, rx, ry, WHITE)
+    # the fixed pointer, pointing up at the arc
+    let top = CY - ROLL_R
+    let half = SLIP_TOP_W / 2
+    @pen.triangle(CX, top + 2, CX - half, top + 12, CX + half, top + 12, WHITE)
+    # the slip's trapezoid, moving as a ball does, against the lateral g
+    # (behind its lag, the readings'): its top's width is one ball
+    let off = Math.clamp(
+      -@read.ny / BALL_G * SLIP_TOP_W,
+      -2.0 * SLIP_TOP_W,
+      2.0 * SLIP_TOP_W,
+    )
+    let (x, y) = (CX + off, top + 14)
+    let foot = SLIP_FOOT_W / 2
+    @pen.polygon(
+      [x - half, y, x + half, y, x + foot, y + SLIP_H, x - foot, y + SLIP_H],
+      WHITE,
+    )
+    # the pitch, which the guide leaves to the ladder
+    let label = "{o.pitch:+.1f}"
+    let lw = @pen.text_width(label)
+    @pen.text(label, CX - lw / 2 - 2, top + 22, WHITE)
+    @pen.circle(CX + lw / 2 + 1, top + 23, 1, WHITE, fill: false)
+  }
+
+  # --- the tapes --------------------------------------------------------
+
+  # The airspeed: the bands at the right edge (red below VS0, white to VFE,
+  # green from VS1 to VNO, amber to VNE, red and white above), the trend
+  # in magenta, the value in a black pointer, the true airspeed below.
+  # On the ground or the water, the rotation's speed (VR, the aircraft's
+  # `rotate_kt`) as Garmin's reference speed bug (Hud.rotate_mark).
+  speed_tape(o, ap) {
+    let v = @read.ias
+    @pen.rect(SPD_X0, SPD_TOP, SPD_X1 - SPD_X0, SPD_BOTTOM - SPD_TOP, TAPE)
+    let at = |kt| CY - (kt - v) * SPD_PX
+    let band = |lo, hi, x0, x1, color| {
+      let y0 = Math.max(at(hi), SPD_TOP)
+      let y1 = Math.min(at(lo), SPD_BOTTOM)
+      @pen.rect(x0, y0, x1 - x0, y1 - y0, color) if y1 > y0
+    }
+    let x6 = SPD_X1 - 6
+    let x3 = SPD_X1 - 3
+    band(20.0, @vs0_kt, x6, SPD_X1, RED)
+    band(@vs0_kt, @vs1_kt, x6, SPD_X1, WHITE)
+    band(@vs1_kt, @ac.vno_kt, x6, SPD_X1, GREEN)
+    band(@vs1_kt, @ac.vfe_kt, x6, x3, WHITE)
+    band(@ac.vno_kt, @ac.vne_kt, x6, SPD_X1, AMBER)
+    mut b = @ac.vne_kt
+    while b < v + 40.0 {
+      band(b, b + 2.0, x6, SPD_X1, RED)
+      band(b + 2.0, b + 4.0, x6, SPD_X1, WHITE)
+      b += 4.0
+    }
+    mut u = Math.max(Math.floor((v - 32.0) / 5.0) * 5.0, 20.0)
+    while u <= v + 32.0 {
+      let y = at(u)
+      if y >= SPD_TOP && y <= SPD_BOTTOM {
+        let label = Math.round(u) % 10 == 0
+        @pen.line(x6 - (label ? 8 : 4), y, x6 - 1, y, WHITE)
+        # the number only where it fits wholly inside the tape
+        text_right(
+          @pen,
+          "{u:.0f}",
+          x6 - 12,
+          y - 4,
+          WHITE,
+        ) if label && y - 5 >= SPD_TOP && y + 5 <= SPD_BOTTOM
+      }
+      u += 5.0
+    }
+    self.rotate_mark(at, o.afloat > 0) if fdm.supported(o)
+    if Math.abs(@read.accel) > 0.1 {
+      let ty = Math.clamp(at(v + TREND_S * @read.accel), SPD_TOP, SPD_BOTTOM)
+      @pen.rect(SPD_X1 + 1, Math.min(ty, CY), 2, Math.abs(ty - CY), MAGENTA)
+    }
+    self.speed_value()
+    boxed(
+      @pen,
+      "TAS {@read.tas_number:.0f}KT",
+      SPD_X0 - 8,
+      SPD_BOTTOM,
+      WHITE,
+      w: SPD_X1 - SPD_X0 + 8,
+    )
+    # the target speed over it while FLC or the autothrottle holds it (`ap`
+    # flying), as the set altitude over the altitude tape: on cyan while [
+    # and ] move the autothrottle's (FLC's is boxed on the top strip, as
+    # its mode's value), and the autothrottle flying, A/T in green over it
+    # (the top strip has no room for it on the least frame)
+    if ap != nil && (ap.vertical == 'FLC' || ap.autothrottle) {
+      let (x, y, w) = (SPD_X0 - 8, SPD_TOP - box_h(), SPD_X1 - SPD_X0 + 8)
+      let speed = "{ap.speed:.0f}KT"
+      if ap.selected == 'SPD' {
+        boxed(@pen, speed, x, y, POINTER, bg: CYAN, w:)
+      } else {
+        boxed(@pen, speed, x, y, CYAN, w:)
+      }
+      boxed(@pen, 'A/T', x, y - box_h(), GREEN, w:) if ap.autothrottle
+    }
+  }
+
+  # The destination `dest`'s ILS (none: nil, or an end with none) read at
+  # `o`, its receiver tuned anew only when the end changes
+  receive(o, dest) {
+    let end = dest?.ident
+    if end != @tuned {
+      @tuned = end
+      @rx.tune(end == nil ? nil : ilsm.BY_END.get(end, nil))
+    }
+    @rx.sense(o.x, o.y, o.alt)
+  }
+
+  # The ILS's deviations, each while its beam is received: the localizer's
+  # across under the nose, the glide slope's beside the altitude tape, a
+  # green diamond on white dots on the side the course and the path are
+  # (right of the course, it is left; above the path, below)
+  deviations() {
+    self.deviation(CX, LOC_Y, 1, 0, -@rx.loc) if @rx.loc_ok
+    self.deviation(GS_X, CY, 0, 1, @rx.gs) if @rx.gs_ok
+  }
+
+  # A deviation's scale about (x, y) along (ux, uy), right or down: on a
+  # strip of the rose's ground, its dots, a mark across its middle, and the
+  # diamond `dev` of the stops along it
+  deviation(x, y, ux, uy, dev) {
+    let half = 2 * DOT_PX + DOT_PX / 2 + DEV_PAD  # along
+    let side = DIAMOND + DEV_PAD                  # across
+    @pen.rect(
+      x - ux * half - uy * side,
+      y - uy * half - ux * side,
+      2 * (ux * half + uy * side),
+      2 * (uy * half + ux * side),
+      SHADE,
+    )
+    for k in [-2, -1, 1, 2] {
+      @pen.circle(
+        x + ux * k * DOT_PX,
+        y + uy * k * DOT_PX,
+        DOT_R,
+        WHITE,
+        fill: false,
+      )
+    }
+    @pen.rect(
+      x - 3 * uy - ux,
+      y - 3 * ux - uy,
+      2 * ux + 6 * uy,
+      2 * uy + 6 * ux,
+      WHITE,
+    )
+    let off = Math.round(dev * 2.0 * DOT_PX)
+    diamond(@pen, x + ux * off, y + uy * off, GREEN)
+  }
+
+  # VR as Garmin's reference speed bug: a tab with a cyan R just right of
+  # the tape, pointing at where `at` puts VR on it, only where the tab fits
+  # wholly beside the tape. Below LIST_BELOW_KT, before the tape reads, the
+  # tab at the tape's foot instead, VR's number beside it. Afloat, the
+  # water's take-off's VR (fdm Aircraft.takeoff).
+  rotate_mark(at, water) {
+    let vr = @ac.takeoff(water).rotate_kt
+    if @read.ias < LIST_BELOW_KT {
+      let y = SPD_BOTTOM - LIST_UP
+      bug(@pen, 'R', y)
+      ink_text_right(@pen, "{vr:.0f}", SPD_X1 - 9, y - ink_h() / 2, CYAN)
+      return nil
+    }
+    let y = Math.round(at(vr))
+    let top = y - box_h() / 2
+    bug(@pen, 'R', y) if top >= SPD_TOP && top + box_h() <= SPD_BOTTOM
+  }
+
+  # The indicated airspeed in its pointer at the tape's middle
+  speed_value() {
+    pointer(
+      @pen,
+      [
+        SPD_X0 - 8,
+        CY - 11,
+        SPD_X1 - 8,
+        CY - 11,
+        SPD_X1 - 1,
+        CY,
+        SPD_X1 - 8,
+        CY + 10,
+        SPD_X0 - 8,
+        CY + 10,
+      ],
+    )
+    let number = "{Math.max(@read.ias_number, 0.0):.0f}"
+    text_right(@pen, number, SPD_X1 - 11, CY - 7, WHITE, 2)
+  }
+
+  # The altitude: the trend in magenta at the left edge, the value in a
+  # black pointer with its last two digits small and to 20 ft, the set
+  # altitude above in cyan (the one `ap`, the autopilot flying, holds in
+  # ALT; none else), the barometric setting below.
+  altitude_tape(ap) {
+    let alt = @read.alt
+    @pen.rect(ALT_X0, ALT_TOP, ALT_X1 - ALT_X0, ALT_BOTTOM - ALT_TOP, TAPE)
+    let at = |ft| CY - (ft - alt) * ALT_PX
+    mut u = Math.floor((alt - 300.0) / 20.0) * 20.0
+    while u <= alt + 300.0 {
+      let y = at(u)
+      if y >= ALT_TOP && y <= ALT_BOTTOM {
+        let label = Math.round(u) % 100 == 0
+        @pen.line(ALT_X0, y, ALT_X0 + (label ? 8 : 4), y, WHITE)
+        text_right(
+          @pen,
+          "{u:.0f}",
+          ALT_X1 - 4,
+          y - 4,
+          WHITE,
+        ) if label && y - 5 >= ALT_TOP && y + 5 <= ALT_BOTTOM
+      }
+      u += 20.0
+    }
+    let vs_ft = @read.vs / 60.0
+    if Math.abs(vs_ft) > 0.5 {
+      let ty = Math.clamp(at(alt + TREND_S * vs_ft), ALT_TOP, ALT_BOTTOM)
+      @pen.rect(ALT_X0 + 1, Math.min(ty, CY), 2, Math.abs(ty - CY), MAGENTA)
+    }
+    self.altitude_value()
+    let set = TO_ALTITUDE.contains(ap?.vertical) ? set_feet(ap) : '----'
+    boxed(@pen, set, ALT_X0, ALT_TOP - box_h(), CYAN, w: ALT_X1 - ALT_X0)
+    boxed(@pen, '29.92IN', ALT_X0, ALT_BOTTOM, CYAN, w: VSI_X1 - ALT_X0)
+  }
+
+  # The altitude in its pointer at the tape's middle, its last two digits
+  # small
+  altitude_value() {
+    pointer(
+      @pen,
+      [
+        ALT_X0 - 8,
+        CY,
+        ALT_X0,
+        CY - 11,
+        ALT_X1,
+        CY - 11,
+        ALT_X1,
+        CY + 10,
+        ALT_X0,
+        CY + 10,
+      ],
+    )
+    self.altitude_number(ALT_X1 - 4, CY - 7)
+  }
+
+  # The altitude read, its hundreds large and its last two digits small,
+  # ending at `right`, the large digits' top at `y`
+  altitude_number(right, y) {
+    let shown = @read.alt_number
+    let hundreds = Math.floor(Math.abs(shown) / 100.0)
+    let rest = "{Math.abs(shown) - hundreds * 100.0:02.0f}"
+    let rw = @pen.text_width(rest)
+    @pen.text(rest, right - rw, y + 4, WHITE)
+    if hundreds > 0.0 {
+      let s = "{shown < 0.0 ? '-' : ''}{hundreds:.0f}"
+      text_right(@pen, s, right - 1 - rw, y, WHITE, 2)
+    }
+  }
+
+  # The vertical speed: a scale to 2000 fpm up and down beside the
+  # altimeter, and a black pointer with the value in it (over 100 fpm).
+  vsi() {
+    let fpm = @read.vs
+    # from one pixel past the altitude pointer's right edge, which is VSI_X0
+    # itself: a background or a tick drawn on it covers half that edge's line
+    let inside = VSI_X0 + 1
+    @pen.rect(inside, CY - 96, VSI_X1 - inside, 192, TAPE)
+    for k in [-4, -3, -2, -1, 1, 2, 3, 4] {
+      let y = CY - k * 500.0 * VSI_PX
+      let major = k % 2 == 0
+      @pen.line(inside, y, inside + (major ? 6 : 3), y, WHITE)
+      @pen.text("{Math.abs(k / 2)}", VSI_X0 + 10, y - 4, WHITE) if major
+    }
+    let y = CY - Math.clamp(fpm, -2000.0, 2000.0) * VSI_PX
+    let digits = Math.abs(@read.vs_number) >= 100.0
+    let s = "{@read.vs_number:.0f}"
+    let tx = VSI_X0 + 12  # 3 clear of the outline at the notch (VSI_X0 + 8)
+    let right = digits ? tx + ink_w(@pen, s) + 3 : VSI_X0 + 14
+    pointer(
+      @pen,
+      [
+        VSI_X0 + 1,
+        y,
+        VSI_X0 + 8,
+        y - 7,
+        right,
+        y - 7,
+        right,
+        y + 7,
+        VSI_X0 + 8,
+        y + 7,
+      ],
+    )
+    @pen.text(s, tx, y - 3, WHITE) if digits
+  }
+
+  # --- the heading ------------------------------------------------------
+
+  # The rose's upper half, turning with the heading (magnetic), the heading
+  # in a box above it, the turn rate as a magenta arc 6 s long over its top,
+  # the track as a magenta diamond.
+  rose(o) {
+    let hdg = geo.wrap_deg(o.heading - geo.MAGVAR)
+    @pen.polygon(ROSE_HALF, SHADE)
+    let at = |deg, r| polar(HSI_X, HSI_Y, r, (deg - hdg) * D2R)
+    # whether a heading is `within` degrees of the top of the rose
+    let up = |deg, within| {
+      let off = geo.wrap_deg(deg - hdg)
+      off <= within || off >= 360.0 - within
+    }
+    for k in range(72) {
+      let d = 5.0 * k
+      continue unless up(d, 90.0)
+      spoke(@pen, at, d, HSI_R, HSI_R - (k % 2 == 0 ? 9.0 : 5.0))
+      if k % 6 == 0 && up(d, 75.0) {
+        let (lx, ly) = at(d, HSI_R - 19)
+        text_mid(@pen, ROSE_LABELS[k / 6], lx, ly - 4, WHITE)
+      }
+    }
+    # the track
+    let trk = geo.wrap_deg(o.track - geo.MAGVAR)
+    if o.gs > 5.0 * KT && up(trk, 85.0) {
+      let (dx, dy) = at(trk, HSI_R - 4)
+      @pen.polygon([dx, dy - 4, dx + 3, dy, dx, dy + 4, dx - 3, dy], MAGENTA)
+    }
+    # the destination's ILS's course: a needle through the middle, its
+    # head out the course's way, its tail the other
+    let ils = @rx.ils
+    if ils != nil {
+      let crs = ils.course_mag
+      needle(@pen, (crs - hdg) * D2R, NEEDLE_IN, NEEDLE_TIP - NEEDLE_HEAD)
+      needle(@pen, (crs + 180.0 - hdg) * D2R, NEEDLE_IN, NEEDLE_TIP)
+      let (tx, ty) = at(crs, NEEDLE_TIP)
+      let (lx, ly) = at(crs - 7.0, NEEDLE_TIP - NEEDLE_HEAD)
+      let (rx, ry) = at(crs + 7.0, NEEDLE_TIP - NEEDLE_HEAD)
+      @pen.triangle(tx, ty, lx, ly, rx, ry, GREEN)
+    }
+    # the aircraft, above the middle
+    @pen.rect(HSI_X - 1, HSI_Y - 24, 3, 16, WHITE)
+    @pen.rect(HSI_X - 8, HSI_Y - 19, 17, 3, WHITE)
+    @pen.rect(HSI_X - 4, HSI_Y - 10, 9, 2, WHITE)
+    # turn rate: the heading in 6 s, marks at the standard rate (18 deg)
+    let rate = (o.q * Math.sin(o.roll * D2R) + o.r * Math.cos(o.roll * D2R)) /
+      Math.max(Math.cos(o.pitch * D2R), 0.1) /
+      D2R
+    let ahead = Math.clamp(TREND_S * rate, -24.0, 24.0)
+    let arc = |deg| at(hdg + deg, HSI_R + 5)
+    for m in [-18.0, -9.0, 9.0, 18.0] {
+      spoke(@pen, at, hdg + m, HSI_R + 2, HSI_R + (Math.abs(m) == 18.0 ? 9 : 6))
+    }
+    if Math.abs(ahead) > 0.5 {
+      let n = to_long(Math.ceil(Math.abs(ahead) / 2.0))
+      mut (ax, ay) = arc(0.0)
+      for i in range(1, n + 1) {
+        let (x, y) = arc(ahead * i / n)
+        @pen.line(ax, ay, x, y, MAGENTA)
+        @pen.line(ax, ay - 1, x, y - 1, MAGENTA)
+        ax = x
+        ay = y
+      }
+    }
+    # The heading box and the lubber line. The box as wide at every heading:
+    # each digit in a cell of the widest's width, a narrower (1) in the
+    # middle of its own, so that no digit nor the box moves as the heading
+    # turns past a 1; the degree mark, a dot of the digits' font (twice its
+    # size), a dot clear of the last cell
+    let s = geo.direction_text(hdg)
+    let cell = ink_w(@pen, '8', 2)
+    let step = ink_w(@pen, '88', 2) - cell
+    let cells_w = 2 * step + cell
+    let dot = 2
+    let bw = cells_w + 2 * dot + 2 * BOX_PAD
+    let bh = box_h(2)
+    let (bx, by) = (HSI_X - Math.floor(bw / 2.0), HSI_Y - HSI_R - 34)
+    @pen.rect(bx, by, bw, bh, GLASS)
+    @pen.rect(bx, by, bw, bh, WHITE, fill: false)
+    mut x = bx + BOX_PAD
+    for d in s {
+      let inset = Math.floor((cell - ink_w(@pen, d, 2)) / 2.0)
+      @pen.text(d, x + inset, by + BOX_PAD, WHITE, 2)
+      x += step
+    }
+    @pen.rect(bx + BOX_PAD + cells_w + dot, by + BOX_PAD, dot, dot, WHITE)
+    # the ILS's ident and frequency left of the box, its course right, in
+    # boxes of their own
+    if ils != nil {
+      let y = by + (bh - box_h()) / 2
+      let id = "I-{ils.id} {ils.freq_mhz:.2f}"
+      let id_w = ink_w(@pen, id) + 2 * BOX_PAD
+      boxed(@pen, id, bx - ILS_GAP - id_w, y, GREEN)
+      boxed(
+        @pen,
+        "CRS {geo.direction_text(ils.course_mag)}",
+        bx + bw + ILS_GAP,
+        y,
+        GREEN,
+      )
+    }
+    @pen.triangle(
+      HSI_X,
+      HSI_Y - HSI_R + 1,
+      HSI_X - 5,
+      HSI_Y - HSI_R - 8,
+      HSI_X + 5,
+      HSI_Y - HSI_R - 8,
+      WHITE,
+    )
+  }
+
+  # A warning, the caller's words white on red, to the upper left of the
+  # altimeter as the nose ahead lays it out, where the G1000 shows TAWS's
+  # (PULL UP): on the selected altitude's row, left of its box. Fixed to
+  # the screen, not to the nose: a camera turned away still shows it
+  warning(s) {
+    return nil if s == nil
+    let w = ink_w(@pen, s) + 2 * BOX_PAD
+    boxed(@pen, s, ALT_X0 - WARN_GAP - w, ALT_TOP - box_h(), WHITE, bg: RED)
+  }
+
+  # --- around the edges -------------------------------------------------
+
+  # The strip along the top, as the autopilot's: the bot's phase while it
+  # flies (nothing while the hands do, as an autopilot off shows none), the
+  # flight's time sped up (`rate`, x2 to x8, none at x1) left of it in cyan
+  # as a value set, the states that last in amber (the brakes, and the
+  # rudder Shift keeps while the hands fly, no amount:
+  # the keyboard's input) and the stall warning right of it (the wind at
+  # the right end), and a strike below it at the left. The caller's notes
+  # are on a plate of their own, as tall as the strip, in the frame's top
+  # left corner, over the trim scale's left side; under the strip where the
+  # frame has no room beside it.
+  modes(o, c, kp, ap, bot_phase, rate, notes) {
+    @pen.rect(0, 0, W, STRIP_H, GLASS)
+    @pen.text("x{rate}", RATE_X, 5, CYAN) if rate != 1
+    text_mid(@pen, "BOT  {bot_phase.upper()}", CX, 5, GREEN) if bot_phase != nil
+    let brake = kp.parking ? 'PARK BRAKE' : c.brake > 0.0 ? 'BRAKE' : ''
+    let rudder = kp.rudder_set && bot_phase == nil ? 'RUDDER HELD' : ''
+    # ending short of the stall's box, whether it shows or not, so they
+    # neither run under it nor move when it comes: the two together reach
+    # into the middle, free while the hands fly (the bot's phase is there
+    # only while it does, and RUDDER HELD only while they do)
+    let states = [brake, rudder].filter(|s| !s.empty()).join('  ')
+    let stall_x = stall_left(@pen)
+    let states_x = stall_x - 1 - STATES_GAP
+    ink_text_right(@pen, states, states_x, 5, AMBER)
+    # (where the widest begin, as ink_text_right has them)
+    self.autopilot(ap, states_x - ink_w(@pen, WIDEST_STATES) + 1) if ap != nil
+    boxed(@pen, 'STALL', stall_x, 1, WHITE, bg: RED) if fdm.stall_warning(o)
+    let (first, second) = notes
+    let noted = [first, second].filter(|s| s != nil).join('  ')
+    mut strike_y = STRIP_H + 5
+    if !noted.empty() {
+      let w = ink_w(@pen, noted) + 2 * PAD
+      let widest = ink_w(@pen, WIDEST_NOTES) + 2 * PAD
+      let beside = @pen.margin >= SIDE_X + widest
+      let top = beside ? 0 : STRIP_H + PLATE_GAP
+      @pen.anchor(-1, -1)
+      @pen.rect(SIDE_X, top, w, STRIP_H, GLASS)
+      @pen.text(noted, SIDE_X + PAD, top + 5, DIM)
+      @pen.anchor(0, -1)
+      strike_y += top + STRIP_H unless beside
+    }
+    @pen.text("STRIKE {o.strike}", 8, strike_y, RED) unless o.strike.empty()
+  }
+
+  # The autopilot `ap` flying, as Garmin's autopilot bar has it:
+  # AP, the lateral mode left of it and the vertical
+  # right, in green, each with its value in cyan (the heading magnetic, the
+  # altitude in feet, VS's climb rate in feet a minute, FLC's speed in
+  # knots); the value [ and ] move (`selected`) boxed in cyan, as a value
+  # set. APR's beams, LOC and GS, are modes in green captured, and in white
+  # after the mode flying while armed. AP stands where the widest vertical
+  # mode ends short of the widest amber states, so no value's width moves it, and it keeps clear of
+  # them and of the destination's field at the left on every frame
+  # (tests/render/test_hud.cul); `states` where the widest states begin.
+  autopilot(ap, states) {
+    let ap_w = ink_w(@pen, 'AP')
+    let widest = WIDEST_VERTICALS
+      .map(|(mode, value)| self.mode_w(mode, value, 'GS'))
+      .max()
+    let left = states - AP_GAP - widest - AP_GAP - ap_w
+    @pen.text('AP', left, 5, GREEN)
+    let lat = ap.lateral
+    let lat_value = lat == 'HDG' ? ap_value('HDG', ap.heading) : nil
+    let lat_armed = ap.loc_armed ? 'LOC' : nil
+    let vert = ap.vertical
+    let vert_value = ap_value(vert, match vert {
+      'ALT' => ap.altitude,
+      'VS' => ap.climb,
+      'FLC' => ap.speed,
+      _ => nil,
+    })
+    let lat_w = self.mode_w(lat, lat_value, lat_armed)
+    self.ap_mode(
+      lat,
+      lat_value,
+      lat_armed,
+      left - AP_GAP - lat_w,
+      ap.selected == lat,
+    )
+    self.ap_mode(
+      vert,
+      vert_value,
+      ap.gs_armed ? 'GS' : nil,
+      left + ap_w + AP_GAP,
+      ap.selected == vert,
+    )
+  }
+
+  # A mode's words from `x`, AP_GAP apart (ap_words): its value boxed
+  # when `selected`, the box round it where it stands, so nothing moves as
+  # [ and ] go from one lane to the other
+  ap_mode(mode, value, armed, x, selected) {
+    let mut at = x
+    for (w, color) in ap_words(mode, value, armed) {
+      if color == CYAN && selected {
+        boxed(@pen, w, at - BOX_PAD, 1, POINTER, bg: CYAN)
+      } else {
+        @pen.text(w, at, 5, color)
+      }
+      at = at + ink_w(@pen, w) + AP_GAP
+    }
+  }
+
+  # The width of ap_mode's words
+  mode_w(mode, value, armed = nil) {
+    let words = ap_words(mode, value, armed)
+    words.map(|(w, _)| ink_w(@pen, w)).sum() + AP_GAP * (words.size() - 1)
+  }
+
+  # Where the flight is headed, at the left of the top strip as Garmin's
+  # navigation field: the runway in magenta, an arrow in cyan the way its
+  # landing threshold lies seen from the nose (up ahead), as a bearing
+  # pointer, then the distance to it and the time to it at the present
+  # ground speed.
+  destination(o, dest) {
+    let (tx, ty) = dest.threshold()
+    let nm = Math.sqrt((tx - o.x) ** 2 + (ty - o.y) ** 2) / 1852.0
+    let ete = cond {
+      o.gs < 5.0 * KT => '--:--',
+      _ => {
+        let s = to_long(Math.round(nm * 1852.0 / o.gs))
+        s >= 6000 ? '--:--' : "{s / 60}:{s % 60:02}"
+      },
+    }
+    @pen.text(dest.ident, 8, 5, MAGENTA)
+    let x = 8 + @pen.text_width(dest.ident) + 8 + ARROW_R
+    self.strip_arrow(x, geo.bearing(o.x, o.y, tx, ty) - o.heading, CYAN)
+    @pen.text("{nm:.1f}NM  {ete}", x + ARROW_R + 6, 5, WHITE)
+  }
+
+  # An arrow on the top strip about (`x`, its middle), turned `deg`
+  # clockwise from up
+  strip_arrow(x, deg, color) {
+    let y = 8.0
+    let a = deg * D2R
+    let (dx, dy) = (Math.sin(a), -Math.cos(a))
+    let (hx, hy) = (x + ARROW_R * dx, y + ARROW_R * dy)
+    @pen.line(x - ARROW_R * dx, y - ARROW_R * dy, hx, hy, color)
+    # the head: back 4 from the tip, 3 either side
+    let (bx, by) = (hx - 4.0 * dx, hy - 4.0 * dy)
+    @pen.triangle(
+      hx,
+      hy,
+      bx - 3.0 * dy,
+      by + 3.0 * dx,
+      bx + 3.0 * dy,
+      by - 3.0 * dx,
+      color,
+    )
+  }
+
+  # The wind at the right end of the top strip, as the G1000's wind box: an
+  # arrow the way the air goes seen from the nose (up a tailwind, right a
+  # wind from the left), then the wind as reported (none while calm).
+  wind(o, w) {
+    let calm = windm.calm(w)
+    let s = calm ? 'CALM' : windm.text(w)
+    ink_text_right(@pen, s, W - 8, 5, WHITE)
+    return nil if calm
+    let x = W - 8 - ink_w(@pen, s) - 6 - ARROW_R
+    self.strip_arrow(x, w.get('wind_from', 0.0) + 180.0 - o.heading, WHITE)
+  }
+
+  # The flaps as a stepped scale, like a lever's slot and the indicator
+  # beside it: a step for each detent over one height, UP at the top, each
+  # named as the aircraft's table has it. The detent set is cyan; the bar fills down to where the
+  # flaps are, following them at their rate. A plate of its own at the
+  # bottom right, whose left side it returns.
+  flaps(o, c) {
+    let dets = @ac.flap_detents
+    let last = dets.size() - 1
+    let bottom = PLATES_BOTTOM                          # the last label's last ink row
+    let y0 = slot_top()                                 # the UP step
+    let title_y = y0 - (ink_h() - 1) / 2 - 5 - ink_h()  # 5 clear above UP
+    let labels = @ac.flap_labels
+    # the plate's ink is as wide as the title or the scale and its labels,
+    # which start `indent` in; its right side 2 in from the plate's, as the
+    # controls' left
+    let indent = 12  # the labels, past the scale and its marks
+    let widest = labels.map(|l| ink_w(@pen, l)).max()
+    let w = Math.max(indent + widest, ink_w(@pen, 'FLAPS'))
+    let x = W - 2 - PAD - w
+    @pen.rect(
+      x - PAD,
+      title_y - PAD,
+      w + 2 * PAD,
+      bottom - title_y + 1 + 2 * PAD,
+      PLATE,
+    )
+    @pen.text('FLAPS', x, title_y, DIM)
+    # where the flaps are, between the steps either side
+    let i = range(last).find(|j| o.flap <= dets[j + 1]) ?? last - 1
+    let f = Math.clamp((o.flap - dets[i]) / (dets[i + 1] - dets[i]), 0.0, 1.0)
+    let ny = to_long(Math.round(y0 + SLOT_SPAN * (i + f) / last))
+    slot(@pen, x)
+    @pen.rect(x + 1, y0, 3, ny - y0 + 1, AMBER)
+    for j, l in labels.enumerate() {
+      let y = y0 + SLOT_SPAN * j / last
+      let color = j == c.flaps ? CYAN : DIM
+      @pen.line(x + 6, y, x + 8, y, color)
+      @pen.text(l, x + indent, y - (ink_h() - 1) / 2, color)
+    }
+    x - PAD
+  }
+
+  # A retractable gear, as a light jet's indicator shows it: a light a
+  # leg, the nose's over the mains', green down and locked, amber on its
+  # way, out (its outline) up; under them the lever as set, in cyan (DOWN
+  # or UP). A plate of its own ending at `right`, as tall as the flaps'
+  # and the dials', whose left side it returns.
+  gear(o, c, right) {
+    let w = ['GEAR', 'DOWN'].map(|l| ink_w(@pen, l)).max()
+    let x = right - PAD - w
+    let top = tall_plate(@pen, x - PAD, w)
+    @pen.text('GEAR', x, top, DIM)
+    let lever = c.gear_down ? 'DOWN' : 'UP'
+    let mid = x + (w - 1) / 2
+    let lever_y = PLATES_BOTTOM - ink_h() + 1
+    @pen.text(lever, mid - (ink_w(@pen, lever) - 1) / 2, lever_y, CYAN)
+    # the lights in the middle of the room between the title and the word
+    let between = (top + ink_h() + lever_y - 1) / 2
+    let (nose_y, mains_y) = (between - GEAR_ROW / 2, between + GEAR_ROW / 2)
+    let (color, lit) = cond {
+      o.gear >= 1.0 => (GREEN, true),
+      o.gear > 0.0 => (AMBER, true),
+      _ => (DIM, false),
+    }
+    let r = GEAR_LIGHT / 2
+    let legs = [
+      (mid, nose_y),
+      (mid - GEAR_APART, mains_y),
+      (mid + GEAR_APART, mains_y),
+    ]
+    for (cx, cy) in legs {
+      @pen.rect(cx - r, cy - r, GEAR_LIGHT, GEAR_LIGHT, color, fill: lit)
+    }
+    x - PAD
+  }
+
+  # The throttle as the lever stands and the engine's answer to it, as a
+  # dial each, on one plate ending at `right`: the second named and written
+  # as the engine's kind has it (RPM, or N1 in percent), its end, the most,
+  # in red
+  engine(o, c, right) {
+    let w = 2 * DIAL_W + DIAL_GAP
+    let x = right - PAD - w
+    let cy = tall_plate(@pen, x - PAD, w) + DIAL_R
+    let thr = "{c.throttle * 100.0:.0f}%"
+    dial(@pen, x + DIAL_R, cy, c.throttle, thr, 'THR', WHITE)
+    let rx = x + DIAL_W + DIAL_GAP + DIAL_R
+    let eng = @ac.engine
+    let value = "{o.rpm:.0f}{eng.rpm_unit}"
+    dial(@pen, rx, cy, o.rpm / eng.rpm_max, value, eng.rpm_name, RED)
+  }
+
+  # Seen from outside, the speed and the altitude on plates
+  # of their own either side of the rose, as tall as those at the edges: the
+  # indicated airspeed in knots on the left, the altitude in feet on the
+  # right, its last two digits small as the tape's, with the vertical speed
+  # under it (from 100 fpm, as the VSI's number), the tapes' readings.
+  # The least frame (render/lens.cul's MIN_W, a 4:3 one) has room for them
+  # between the rose and the plates at its edges, every aircraft's (the
+  # tests hold it to that)
+  readouts() {
+    let lw = [
+      ink_w(@pen, 'IAS'),
+      ink_w(@pen, '888', 2),
+      ink_w(@pen, 'KT'),
+    ].max()
+    let vs_w = VS_ARROW + 2 + ink_w(@pen, "{VS_MOST:.0f}")
+    # the altitude's widest: its hundreds to FL 999, its last two digits
+    let alt_w = @pen.text_width('999', 2) + 1 + @pen.text_width('99')
+    let rw = [
+      ink_w(@pen, 'ALT'),
+      alt_w,
+      ink_w(@pen, 'FT') + FT_GAP + vs_w,
+    ].max()
+    let lx = HSI_X - HSI_R - PLATE_GAP - PAD - lw
+    let rx = HSI_X + HSI_R + PLATE_GAP + PAD
+    let top = PLATES_BOTTOM - DIAL_H + 1
+    let foot = PLATES_BOTTOM - ink_h() + 1
+    let mid = top + (DIAL_H - ink_h(2)) / 2
+    @pen.anchor(0, 1)
+    @pen.rect(lx - PAD, top - PAD, lw + 2 * PAD, DIAL_H + 2 * PAD, PLATE)
+    @pen.text('IAS', lx, top, DIM)
+    let ias = "{Math.max(@read.ias_number, 0.0):.0f}"
+    ink_text_right(@pen, ias, lx + lw - 1, mid, WHITE, 2)
+    ink_text_right(@pen, 'KT', lx + lw - 1, foot, DIM)
+    @pen.rect(rx - PAD, top - PAD, rw + 2 * PAD, DIAL_H + 2 * PAD, PLATE)
+    @pen.text('ALT', rx, top, DIM)
+    self.altitude_number(rx + rw, mid)
+    @pen.text('FT', rx, foot, DIM)
+    let fpm = @read.vs_number
+    if Math.abs(fpm) >= 100.0 {
+      let s = "{Math.abs(fpm):.0f}"
+      let right = rx + rw - 1
+      ink_text_right(@pen, s, right, foot, WHITE)
+      let ax = right - ink_w(@pen, s) - 2 - VS_ARROW
+      let (y0, y1) = (foot, foot + ink_h() - 1)
+      if fpm > 0.0 {
+        @pen.triangle(ax, y1, ax + VS_ARROW, y1, ax + VS_ARROW / 2, y0, WHITE)
+      } else {
+        @pen.triangle(ax, y0, ax + VS_ARROW, y0, ax + VS_ARROW / 2, y1, WHITE)
+      }
+    }
+    # the pen left centred, as the cockpit's leaves it
+    @pen.anchor(0, 0)
+  }
+
+  # The elevator's trim as a Skyhawk's indicator has it: a slot with nose
+  # down at the top and nose up at the bottom, and the takeoff mark where a
+  # take-off begins (the trim a flight starts on the runway with); on an
+  # aircraft whose indicator paints a take-off band, as the SF50's, that
+  # band green in the slot. A plate of its own from `left`, as tall as those
+  # at the bottom right, whose right side it returns.
+  trim_scale(c, left) {
+    let x = left + PAD + 2  # the mark's overhang left of the slot
+    let y0 = slot_top()
+    let at = |trim| y0 +
+      SLOT_SPAN / 2 +
+      to_long(Math.round(trim * SLOT_SPAN / 2))
+    let text_x = x + 11  # past the slot and the takeoff mark
+    let right = text_x + ink_w(@pen, 'T/O')
+    let top = tall_plate(@pen, left, right - left - PAD)
+    @pen.text('TRIM', left + PAD, top, DIM)
+    slot(@pen, x)
+    if @ac.takeoff_trim_band != nil {
+      let (
+        lo,
+        hi,
+      ) = (at(@ac.takeoff_trim_band[0]), at(@ac.takeoff_trim_band[1]))
+      @pen.rect(x + 1, lo, 3, hi - lo + 1, GREEN)
+    }
+    let to = at(@takeoff_trim)
+    @pen.line(x + 6, to, x + 8, to, WHITE)
+    for (
+      word,
+      y,
+      color,
+    ) in [('DN', y0, DIM), ('T/O', to, WHITE), ('UP', y0 + SLOT_SPAN, DIM)] {
+      @pen.text(word, text_x, y - (ink_h() - 1) / 2, color)
+    }
+    @pen.rect(x - 2, at(c.trim) - 1, 9, 3, AMBER)
+    right + PAD
+  }
+
+  # The mouse's stick, which the locked pointer cannot show: a box over the
+  # controls' plate's left side (at `left`), its centre marked, and where the
+  # stick is (down when pulled toward the player)
+  mouse_stick((x, y), left) {
+    let top = controls_top(self.roll_trim_rows()) - PAD
+    let y0 = top - PLATE_GAP - STICK_BOX
+    let half = STICK_BOX / 2
+    let (cx, cy) = (left + half, y0 + half)
+    @pen.rect(left, y0, STICK_BOX, STICK_BOX, PLATE)
+    @pen.line(cx - 4, cy, cx + 5, cy, WHITE)
+    @pen.line(cx, cy - 4, cx, cy + 5, WHITE)
+    let reach = half - 2
+    let px = cx + to_long(Math.round(x * reach))
+    let py = cy + to_long(Math.round(y * reach))
+    @pen.rect(px - 2, py - 2, 5, 5, AMBER)
+  }
+
+  # the controls' plate's rows under its first: the ailerons' trim's on an
+  # aircraft that has one to move (the jet's), none on the others
+  roll_trim_rows() {
+    @ac.aileron_trims ? 1 : 0
+  }
+
+  # The controls' plate from `left` (bottom left, beside the elevator's
+  # trim): the angle of attack, then on the jet the ailerons' trim, its
+  # place on a slot at the row's end, + to the right (a trim by its scale
+  # alone, as the elevator's beside it). A dark plate under the text, which
+  # is drawn for a dark backdrop, PAD clear of its ink all round, as wide as
+  # its widest row: the angle of attack's widest number, so the plate keeps
+  # its width as the number changes.
+  controls(o, c, left) {
+    let air = o.ias > AIRFLOW_KT * KT
+    let top = controls_top(self.roll_trim_rows())
+    let aoa = air ? "AOA {o.alpha / D2R:.1f}" : 'AOA --'
+    let x = left + PAD
+    let roll_w = ink_w(@pen, 'ROLL') + ROLL_GAP + ROLL_TRIM_W + 1
+    let aoa_w = ink_w(@pen, AOA_WIDEST)
+    let w = @ac.aileron_trims ? Math.max(aoa_w, roll_w) : aoa_w
+    @pen.rect(
+      left,
+      top - PAD,
+      w + 2 * PAD,
+      PLATES_BOTTOM - top + 1 + 2 * PAD,
+      PLATE,
+    )
+    @pen.text(aoa, x, top, DIM)
+    if @ac.aileron_trims {
+      let y = top + ROW
+      @pen.text('ROLL', x, y, DIM)
+      let sx = x + w - 1 - ROLL_TRIM_W
+      let sy = y + 1
+      @pen.rect(sx, sy, ROLL_TRIM_W + 1, 5, DIM, fill: false)
+      let centre = sx + ROLL_TRIM_W / 2
+      @pen.line(centre, sy - 2, centre, sy + 6, WHITE)
+      let at = centre + to_long(Math.round(c.aileron_trim * ROLL_TRIM_W / 2))
+      @pen.rect(at - 1, sy - 2, 3, 9, AMBER)
+    }
+  }
+}
+
+# What the tapes and their numbers read: the airspeeds (kt), the altitude
+# (ft) and the vertical speed (fpm) behind the lag, each `_number` as
+# written, in its steps, and `accel`, the airspeed's rate of change (kt/s)
+# its trend shows, smoothed over about a second. The vertical speed's
+# number stops at VS_MOST either way, as many instruments' does.
+class Readings {
+  new() {
+    self.restart()
+  }
+
+  # the lateral g the ball shows, behind BALL_LAG_S
+  get ny() {
+    @ny
+  }
+
+  # the next take() is read as it is, with nothing before it to lag behind
+  # (and so on until a step has run: the air data are none before it)
+  restart() {
+    @fresh = true
+    @sensed = 0.0  # the airspeed last taken, as sensed
+    @accel = 0.0
+    @ny = 0.0  # the lateral g, behind BALL_LAG_S
+    @ias = 0.0
+    @tas = 0.0
+    @alt = 0.0
+    @vs = 0.0
+    @ias_number = 0.0
+    @tas_number = 0.0
+    @alt_number = 0.0
+    @vs_number = 0.0
+  }
+
+  # `dt` seconds of flight on from the last (0 while paused: nothing moves),
+  # `lags` the readings' lag and the ball's (s, 0: none)
+  take(o, dt, lags = LAGS) {
+    let sensed = o.ias / KT
+    if !@fresh && dt > 0.0 {
+      let share = Math.min(dt / 1.0, 1.0)
+      @accel += share * ((sensed - @sensed) / dt - @accel)
+    }
+    @sensed = sensed
+    let k = lagged(@fresh, dt, lags[0])
+    let kb = lagged(@fresh, dt, lags[1])
+    @ny += kb * (o.ny - @ny)
+    @ias += k * (o.ias / KT - @ias)
+    @tas += k * (o.tas / KT - @tas)
+    @alt += k * (o.alt / FT - @alt)
+    @vs += k * (o.vs * FPM - @vs)
+    @ias_number = held_number(@ias_number, @ias, 1.0, @fresh)
+    @tas_number = held_number(@tas_number, @tas, 1.0, @fresh)
+    @alt_number = held_number(@alt_number, @alt, 20.0, @fresh)
+    @vs_number = Math.clamp(
+      held_number(@vs_number, @vs, 50.0, @fresh),
+      -VS_MOST,
+      VS_MOST,
+    )
+    @fresh = o.tick == 0
+  }
+}
+
+# The share of the way a reading behind a first order's lag of `lag_s`
+# goes to the value in `dt` seconds: all of it when `fresh` or with no lag
+fn lagged(fresh, dt, lag_s) {
+  fresh || lag_s <= 0.0 ? 1.0 : 1.0 - Math.exp(-dt / lag_s)
+}
+
+# The number to write for `v` in steps of `step`: the one `written` until `v`
+# is HOLD of a step from it
+fn held_number(written, v, step, fresh) {
+  !fresh && Math.abs(v - written) < HOLD * step
+    ? written
+    : Math.round(v / step) * step
+}
+
+# The pen and the camera of the parts round the nose: the plate's middle
+# moved (dx, dy) to where the nose is in the picture. Drawn through it, a
+# part goes that far; a world direction's point is given back on the plate
+# as the parts lay it out, so through both a line laid on the outside view
+# lands where the eye sees it.
+class AtNose {
+  new() {
+    @pen = nil
+    @cam = nil
+    @dx = 0.0
+    @dy = 0.0
+  }
+
+  at(pen, cam, dx, dy) {
+    (@pen, @cam, @dx, @dy) = (pen, cam, dx, dy)
+  }
+
+  dir(x, y, z) {
+    let p = @cam.dir(x, y, z)
+    p == nil ? nil : (p[0] - @dx, p[1] - @dy)
+  }
+
+  screen_dir(x, y, z) {
+    @cam.screen_dir(x, y, z)
+  }
+
+  anchor(ax, ay) {
+    @pen.anchor(ax, ay)
+  }
+
+  line(x0, y0, x1, y1, color) {
+    @pen.line(x0 + @dx, y0 + @dy, x1 + @dx, y1 + @dy, color)
+  }
+
+  rect(x, y, w, h, color, fill = true) {
+    @pen.rect(x + @dx, y + @dy, w, h, color, fill:)
+  }
+
+  circle(x, y, radius, color, fill = true) {
+    @pen.circle(x + @dx, y + @dy, radius, color, fill:)
+  }
+
+  polygon(pts, color, fill = true) {
+    @pen.polygon(poly.moved(pts, @dx, @dy), color, fill:)
+  }
+
+  triangle(x0, y0, x1, y1, x2, y2, color) {
+    @pen.triangle(
+      x0 + @dx,
+      y0 + @dy,
+      x1 + @dx,
+      y1 + @dy,
+      x2 + @dx,
+      y2 + @dy,
+      color,
+    )
+  }
+
+  text(s, x, y, color, scale = 1) {
+    @pen.text(s, x + @dx, y + @dy, color, scale)
+  }
+
+  text_width(s, scale = 1) {
+    @pen.text_width(s, scale)
+  }
+}
+
+# A reference speed's bug right of the speed tape: `label` in cyan on an
+# opaque tab whose tip points left at the tape's edge at height `y`
+fn bug(pen, label, y) {
+  let top = y - box_h() / 2
+  let bottom = top + box_h()
+  let x0 = SPD_X1 + BUG_GAP
+  let x1 = x0 + BUG_TIP
+  let x2 = x1 + ink_w(pen, label) + 2 * BOX_PAD
+  pen.polygon([x0, y, x1, top, x2, top, x2, bottom, x1, bottom], POINTER)
+  pen.text(label, x1 + BOX_PAD, top + BOX_PAD, CYAN)
+}
+
+# A pointer box, outlined in white: dark and opaque, so nothing under it
+# shows in it (POINTER)
+fn pointer(pen, pts) {
+  pen.polygon(pts, POINTER)
+  pen.polygon(pts, WHITE, fill: false)
+}
+
+# the width of the string's ink, trailing spaces left out
+fn ink_w(pen, s, scale = 1) {
+  let t = s.trim_end()
+  return 0 if t.empty()
+  pen.text_width(t, scale)
+}
+
+# draw so that the ink ends at `right`
+fn ink_text_right(pen, s, right, y, color, scale = 1) {
+  pen.text(s, right - ink_w(pen, s, scale) + 1, y, color, scale)
+}
+
+fn ink_h(scale = 1) {
+  7 * scale
+}
+
+fn box_h(scale = 1) {
+  ink_h(scale) + 2 * BOX_PAD
+}
+
+# The words of an autopilot mode with their colours, in order: the mode in
+# green, its value in cyan and the beam armed after it in white, each when
+# there is one
+fn ap_words(mode, value, armed) {
+  [(mode, GREEN), (value, CYAN), (armed, WHITE)].filter(|(w, _)| w != nil)
+}
+
+# Text in a box BOX_PAD clear of its ink on every side; `w` widens the box
+# and the text centres in it.
+fn boxed(pen, s, x, y, fg, *, bg = GLASS, w = 0, scale = 1) {
+  let tw = ink_w(pen, s, scale)
+  # widened to keep the two side margins equal (an even surplus)
+  let wide = Math.max(w, tw + 2 * BOX_PAD)
+  let bw = wide + (wide - tw) % 2
+  pen.rect(x, y, bw, box_h(scale), bg)
+  pen.text(s, x + (bw - tw) / 2, y + BOX_PAD, fg, scale)
+}
+
+fn text_mid(pen, s, x, y, color, scale = 1) {
+  pen.text(s, x - pen.text_width(s, scale) / 2, y, color, scale)
+}
+
+fn text_right(pen, s, x, y, color, scale = 1) {
+  pen.text(s, x - pen.text_width(s, scale), y, color, scale)
+}
+
+# A diamond in `color` about (x, y)
+fn diamond(pen, x, y, color) {
+  pen.polygon(
+    [x, y - DIAMOND, x + DIAMOND, y, x, y + DIAMOND, x - DIAMOND, y],
+    color,
+  )
+}
+
+# A green bar 2 px wide from `r0` to `r1` out of the rose's middle, `a`
+# radians clockwise from its top
+fn needle(pen, a, r0, r1) {
+  let (sx, sy) = (Math.cos(a), Math.sin(a))  # across it
+  let (x0, y0) = polar(HSI_X, HSI_Y, r0, a)
+  let (x1, y1) = polar(HSI_X, HSI_Y, r1, a)
+  pen.polygon(
+    [x0 - sx, y0 - sy, x1 - sx, y1 - sy, x1 + sx, y1 + sy, x0 + sx, y0 + sy],
+    GREEN,
+  )
+}
+
+# the point `r` from (cx, cy) at `a` radians clockwise from up
+fn polar(cx, cy, r, a) {
+  (cx + r * Math.sin(a), cy - r * Math.cos(a))
+}
+
+# a tick on a dial (`at(deg, r)` places it) from radius r0 to r1
+fn spoke(pen, at, deg, r0, r1, color = WHITE) {
+  let (x0, y0) = at(deg, r0)
+  let (x1, y1) = at(deg, r1)
+  pen.line(x0, y0, x1, y1, color)
+}
+
+# The top of a slot's travel, SLOT_SPAN down to the last ink row
+fn slot_top() {
+  PLATES_BOTTOM - (ink_h() - 1) / 2 - SLOT_SPAN
+}
+
+# the flaps' and the trim's upright slot, its left side at `x`
+fn slot(pen, x) {
+  pen.rect(x, slot_top() - 1, 5, SLOT_SPAN + 3, DIM, fill: false)
+}
+
+# A plate as tall as the flaps', the gear's, the dials' and the trim's, from
+# `left` and `w` of ink wide; returns its ink's top
+fn tall_plate(pen, left, w) {
+  let top = PLATES_BOTTOM - DIAL_H + 1
+  pen.rect(left, top - PAD, w + 2 * PAD, DIAL_H + 2 * PAD, PLATE)
+  top
+}
+
+# the autopilot's altitude set, in feet
+fn set_feet(ap) {
+  "{ap.altitude / FT:.0f}"
+}
+
+# An autopilot mode's value `v` (pilots/autopilot.cul's setting) as the top
+# strip writes it: the heading magnetic, the altitude in feet, VS's climb
+# rate in feet a minute (signed, but 0 alone), the speed in knots; nil for
+# a mode with none
+fn ap_value(mode, v) {
+  match mode {
+    'HDG' => geo.direction_text(v - geo.MAGVAR),
+    'ALT' => "{v / FT:.0f}FT",
+    'VS' => {
+      let fpm = Math.round(v * FPM)
+      "{fpm > 0 ? '+' : ''}{fpm}FPM"
+    },
+    'FLC' | 'SPD' => "{v:.0f}KT",
+    _ => nil,
+  }
+}
+
+# the wind's left end in the top strip, its widest text's (HUD.wind)
+fn wind_left(pen) {
+  W - 8 - ink_w(pen, '000/00G00') - 6 - to_long(2.0 * ARROW_R)
+}
+
+# the stall's box's left side in the top strip, 10 short of the wind
+fn stall_left(pen) {
+  wind_left(pen) - 10 - (ink_w(pen, 'STALL') + 2 * BOX_PAD)
+}
+
+# The controls' plate's first ink row, with `extra` rows under it: the last
+# row's ink ending on PLATES_BOTTOM.
+fn controls_top(extra) {
+  PLATES_BOTTOM - extra * ROW - (ink_h() - 1)
+}
+
+# A dial about (cx, cy): the arc with a mark each quarter (the end's in
+# `end_color`), the needle at `v` (0..1, held to the arc: an rpm past full
+# stays at its end), `value` and `label` under the middle
+fn dial(pen, cx, cy, v, value, label, end_color) {
+  # radians clockwise from up of the share `f` of the arc
+  let angle = |f| DIAL_SWEEP * (2.0 * f - 1.0) * D2R
+  let at = |f, r| polar(cx, cy, r, angle(f))
+  mut (px, py) = at(0.0, DIAL_R)
+  for k in range(1, 25) {
+    let (x, y) = at(k / 24.0, DIAL_R)
+    pen.line(px, py, x, y, WHITE)
+    px = x
+    py = y
+  }
+  for q in range(5) {
+    let color = q == 4 ? end_color : WHITE
+    spoke(pen, at, q / 4.0, DIAL_R - 4, DIAL_R, color)
+  }
+  let share = Math.clamp(v, 0.0, 1.0)
+  let (tx, ty) = at(share, DIAL_R - 3)
+  # the needle's foot, 2.5 either side of the middle, square to it
+  let (lx, ly) = polar(cx, cy, 2.5, angle(share) - Math.pi / 2.0)
+  let (rx, ry) = polar(cx, cy, 2.5, angle(share) + Math.pi / 2.0)
+  pen.triangle(tx, ty, lx, ly, rx, ry, AMBER)
+  let foot = cy - DIAL_R + DIAL_H  # under the dial's last ink row
+  text_mid(pen, value, cx, foot - 18, WHITE)
+  text_mid(pen, label, cx, foot - 7, DIM)
+}
+
+# The HUD of aircraft `ac`: its airspeed bands start at the model's own stall
+# speeds, landing and clean (sim/trim.cul, in calm air), and its trim scale's
+# T/O is at `takeoff_trim`, the flight's take-off setting
+# (pilots/session.cul takeoff_setting)
+fn of(ac, takeoff_trim) {
+  Hud(
+    ac,
+    trim.stall_kt(ac, ac.flap_detents.size() - 1),
+    trim.stall_kt(ac, 0),
+    takeoff_trim,
+  )
+}
+
+# The pen that lays the plate in the middle of the game's frame
+# (render/frame.cul), in its pixels. Its text is Scene's built-in font
+# (raylib's, proportional) at TEXT_PX a scale, the font the plate's ink is
+# measured for
+# the rows above the built-in font's ink a scale
+let INK_TOP = 1.0
+# The built-in font's pixels a scale: 10, the least it is drawn at (raylib's
+# DrawText draws anything smaller at 10, with a whole pixel between the
+# letters), so that the text is as wide as text_width measures it
+let TEXT_PX = 10.0
+
+# Colour `c` (r, g, b, a) drawn at `look` ({ink, ground}: the time of day's
+# overlay, render/daytime.cul): its red, green and blue multiplied by
+# `ink`, its hue kept; the turquoise the grounds are of (TURQUOISE) darker
+# besides, its red, green and blue multiplied by `ground` too, and where it
+# is seen through already (a ground: opacity under 255) more so, its
+# opacity multiplied by `ground`, so that at night the city's lights show
+# through the plates and the panels; an opaque turquoise (POINTER, which
+# hides the tape's digits under its own) stays opaque. At 1 and 1 the colour
+# itself, to the bit
+fn dimmed(c, look) {
+  let (r, g, b, a) = c
+  let ground = (r, g, b) == TURQUOISE
+  let k = ground ? look.ink * look.ground : look.ink
+  let a2 = ground && a < 255 ? to_long(Math.round(a * look.ground)) : a
+  return c if k == 1.0 && a2 == a
+  let ch = |v| to_long(Math.round(v * k))
+  (ch(r), ch(g), ch(b), a2)
+}
+
+# The pen draws at `look` ({ink, ground}, dimmed's): the time of day's
+# overlay (render/daytime.cul), the HUD dimmer when the scenery is dark, its
+# colours, its lines and its turquoise together, the turquoise grounds
+# darker and seen through besides. The
+# pause's, the debrief's and the notices' plates over the view are drawn
+# through it too, and dim with it.
+class FramePen {
+  new(@frame, @look) {
+    self.anchor(0, 0)
+  }
+
+  get margin() {
+    (@frame.overlay_w - W) / 2.0
+  }
+
+  # The offset of the parts that follow: the plate centred, or out at the
+  # frame's edges by its margin either side, as large as the frame is now
+  # (the game's follows its window: whoever draws anchors first)
+  anchor(ax, ay) {
+    @ox = (@frame.overlay_w - W) / 2.0 * (1 + ax)
+    @oy = (@frame.overlay_h - H) / 2.0 * (1 + ay)
+  }
+
+  line(x0, y0, x1, y1, color) {
+    let (r, g, b, a) = dimmed(color, @look)
+    @frame.alpha(a)
+    @frame.line(@ox + x0, @oy + y0, @ox + x1, @oy + y1, 1.0, r, g, b)
+  }
+
+  rect(x, y, w, h, color, fill = true) {
+    let (r, g, b, a) = dimmed(color, @look)
+    @frame.alpha(a)
+    if fill {
+      @frame.rect(@ox + x, @oy + y, w, h, r, g, b)
+    } else {
+      @frame.rect_line(@ox + x, @oy + y, w, h, 1.0, r, g, b)
+    }
+  }
+
+  circle(x, y, radius, color, fill = true) {
+    let (r, g, b, a) = dimmed(color, @look)
+    @frame.alpha(a)
+    if fill {
+      @frame.circle(@ox + x, @oy + y, radius, r, g, b)
+    } else {
+      @frame.circle_line(@ox + x, @oy + y, radius, r, g, b)
+    }
+  }
+
+  polygon(pts, color, fill = true) {
+    let (r, g, b, a) = dimmed(color, @look)
+    @frame.alpha(a)
+    @frame.polygon(poly.moved(pts, @ox, @oy), r, g, b, thick: fill ? nil : 1.0)
+  }
+
+  triangle(x0, y0, x1, y1, x2, y2, color) {
+    let (r, g, b, a) = dimmed(color, @look)
+    @frame.alpha(a)
+    @frame.triangle(
+      @ox + x0,
+      @oy + y0,
+      @ox + x1,
+      @oy + y1,
+      @ox + x2,
+      @oy + y2,
+      r,
+      g,
+      b,
+    )
+  }
+
+  # The font's ink lies a pixel a scale below the top of its line: raised by
+  # that, it starts at y, as the plate's boxes are made round
+  text(s, x, y, color, scale = 1) {
+    let (r, g, b, a) = dimmed(color, @look)
+    @frame.alpha(a)
+    @frame.text(s, @ox + x, @oy + y - INK_TOP * scale, TEXT_PX * scale, r, g, b)
+  }
+
+  text_width(s, scale = 1) {
+    @frame.text_width(s, TEXT_PX * scale)
+  }
+
+  # the frame's size as it is now, in the pen's pixels (the overlay's,
+  # render/frame.cul): what a part wider than the plate (render/panel.cul's
+  # key list) may spread to
+  get frame_w() {
+    @frame.overlay_w
+  }
+
+  get frame_h() {
+    @frame.overlay_h
+  }
+}
+
+# What the map at the frame's top right keeps clear of (render/map_view.cul's
+# box): the top strip, STRIP_H high at the frame's top, and the right
+# column's top, the selected altitude's box over the altitude tape, this far
+# down the plate (centred in the frame)
+let COLUMN_TOP = ALT_TOP - box_h()
+
+export {ap_value, Hud, Readings, LAG_S, BALL_LAG_S, W, H, PLATES_BOTTOM, ROW, HSI_R, STRIP_H, GEAR_LIGHT, TEXT_PX, COLUMN_TOP, ALT_X0, ALT_X1, ALT_TOP, TAPE, turquoise, WHITE, DIM, CYAN, MAGENTA, GREEN, AMBER, RED, POINTER, SYMBOL, OWNSHIP, of, FramePen, ink_h, AP_GAP, BOX_PAD, CX, CY, DOT_PX, LOC_Y, GS_X, GLASS, SHADE}

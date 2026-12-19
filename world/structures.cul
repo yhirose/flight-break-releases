@@ -1,0 +1,137 @@
+# The roads the bridges and the tunnels of a street network carry, for a
+# source that files a bridge or a tunnel as a kind of road of its own (NYC
+# Street Centerline's rw_type 3 and 4) rather than as what lies under a road
+# of some kind: a structure is drawn as the road it carries, which is the
+# road it joins at its ends, and one that joins no road (a footbridge in a
+# park, joined to its paths alone) carries none.
+#
+# A structure's parts that meet end to end are one structure (a long bridge
+# is many). At each end of its parts, what goes on most nearly straight from
+# it, a road or another of its parts, goes on there (the "good continuity" a
+# road's strokes are built by in the maps' generalisation, Thomson and
+# Richardson 1999). Where that is one of its parts, the structure goes on, and
+# a road meeting it there (a ramp off a viaduct, a highway under it) meets it
+# on its way; where it is a road, that is an end of the structure and the
+# road it carries there: where a street bridge lands over a highway, the
+# highway's pieces meet it there too, crossing it, and the street goes on
+# ahead; where a road forks into a bridge's two carriageways, the road goes
+# on from each. A structure none of whose ends joins a road (the source's
+# lines go on there as something it files as no road, or beyond it) carries
+# what the roads meeting it on its way do. Its ends may disagree (a ramp's
+# bridge goes on from the highway at one end and from the ramp at the
+# other): it carries the class most of them do, the higher rank where as
+# many do each (a highway's colour is the one that says a road is wide and
+# fast, and a bridge carries the larger road through a junction), as wide
+# as the widest of those roads.
+
+# The node an end point (plane metres) is at: the source's lines meet end to
+# end at points equal to the last bit, so the same point projects to the same
+# floats.
+fn node(x, y) {
+  "{x} {y}"
+}
+
+# The unit vector from line `p`'s (flat plane points) end `last` (whether its
+# last point) along it to its next point that differs, or nil for a line of
+# one point. `outward` turns it round: along the line out of its end.
+fn end_dir(p, last, outward) {
+  let n = p.size() / 2
+  let (e, step) = last ? (n - 1, -1) : (0, 1)
+  mut i = e + step
+  while i >= 0 && i < n {
+    let (dx, dy) = (p[2 * i] - p[2 * e], p[2 * i + 1] - p[2 * e + 1])
+    let len = Math.sqrt(dx * dx + dy * dy)
+    if len > 0.0 {
+      return outward ? (-dx / len, -dy / len) : (dx / len, dy / len)
+    }
+    i += step
+  }
+  nil
+}
+
+# The ends of item `it`'s lines: [(node, line, last)].
+fn ends(it) {
+  it.lines.flat_map(|p| [
+    (node(p[0], p[1]), p, false),
+    (node(p[p.size() - 2], p[p.size() - 1]), p, true),
+  ])
+}
+
+# What each item carries. `items`: [{structure, class, width, lines}], each a
+# road (`structure` false) or a structure (true), `class` and `width` (m) the
+# road's, `lines` its polylines (flat plane points). Returns an array as long
+# as `items`: for a structure, {class, width} of the road it carries, or nil
+# when it joins none; nil for a road.
+fn carried(items) {
+  # where the roads' ends are: node -> [(class, width, dx, dy)], each along
+  # its road away from the node
+  let roads_at = {}
+  # where the structures' ends are: node -> [(item index, line, last, dx,
+  # dy)], each along its part away from the node
+  let structures_at = {}
+  for i, it in items.enumerate() {
+    for (k, p, last) in ends(it) {
+      let d = end_dir(p, last, false)
+      if it.structure {
+        structures_at.get_or_put(k, []).push((i, p, last, d))
+      } else if d != nil {
+        roads_at.get_or_put(k, []).push((it['class'], it.width, d[0], d[1]))
+      }
+    }
+  }
+  let out = repeat(items.size(), nil)
+  let seen = repeat(items.size(), false)
+  for i0, it0 in items.enumerate() {
+    continue if !it0.structure || seen[i0]
+    # the structure: its parts that meet end to end
+    let parts = [i0]
+    seen[i0] = true
+    mut q = 0
+    while q < parts.size() {
+      for (k, _, _) in ends(items[parts[q]]) {
+        for (j, _, _, _) in structures_at[k] {
+          continue if seen[j]
+          seen[j] = true
+          parts.push(j)
+        }
+      }
+      q += 1
+    }
+    # at each end where a road goes on most nearly straight, that road; and
+    # at the points along it, the road meeting it there
+    let ahead = []
+    let along = []
+    for i in parts {
+      for (k, p, last) in ends(items[i]) {
+        let rs = roads_at.get(k, [])
+        let d = end_dir(p, last, true)
+        continue if rs.empty() || d == nil
+        let straight = |dx, dy| d[0] * dx + d[1] * dy
+        let best = rs.max_by(|(_, _, dx, dy)| straight(dx, dy))
+        # another of its parts going on more nearly straight: no end
+        let on = structures_at[k].any(fn ((j, line, l, e)) {
+          !(j == i && line == p && l == last) &&
+            e != nil &&
+            straight(e[0], e[1]) > straight(best[2], best[3])
+        })
+        (on ? along : ahead).push((best[0], best[1]))
+      }
+    }
+    # where its ends join no road (the source's lines go on as something it
+    # does not file as a road), the roads it meets along its way
+    let met = ahead.empty() ? along : ahead
+    continue if met.empty()
+    let votes = {}
+    for (c, _) in met {
+      votes[to_string(c)] = votes.get(to_string(c), 0) + 1
+    }
+    let cls = met.map(|(c, _)| c).min_by(|c| (-votes[to_string(c)], c))
+    let width = met.filter(|(c, _)| c == cls).map(|(_, w)| w).max()
+    for i in parts {
+      out[i] = {class: cls, width}
+    }
+  }
+  out
+}
+
+export {carried}

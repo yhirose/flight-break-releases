@@ -1,0 +1,315 @@
+# Water of the whole area, cut to the tiles: TIGER/Line Area Hydrography (the
+# shore of the sea, bays, rivers, lakes, ponds, canals, marshes) and Linear
+# Hydrography (streams), and the ocean beyond the county lines (below). US
+# Census Bureau, no copyright. Written to
+# world/data/water.bin and world/data/streams.bin (layout:
+# world/data/README.md). The terrain tiles cannot tell water from low land;
+# these polygons do.
+#
+#   culebra --jit tools/water.cul [--refresh]
+#
+# Rings are simplified to 1 m and cut at the tile's edge; polygons whose
+# biggest ring is under 100 m2 are dropped. TIGER cuts its water at the
+# county lines, and the ocean ends at them: a vertex on a county line is
+# kept, and so is a piece of water however small, so the pieces meet along
+# the line itself (checked at the end). Streams are simplified to 1 m and
+# cut to the tile grown by 8 m. A record's `kind` is the Census feature class
+# number (MTFCC without its letter).
+#
+# TIGER's water has no hole for some small islands (the
+# Hudson's Pollepel Island): the land NLCD has round a point GNIS
+# names an island (world/data/landcover.bin, world/islands.cul) is put
+# in the water polygon round it as a hole, where it lies inside that polygon
+# whole and reaches no further than ISLAND_MOST cells (else it is the shore,
+# or an island TIGER already has). The islands taken out are in the notes.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import geo from '../world/geo.cul'
+import cut from '../world/cut.cul'
+import common from './lib/common.cul'
+import gnis from './lib/gnis.cul'
+import islands from '../world/islands.cul'
+import notes from './lib/notes.cul'
+import tiger from './lib/tiger.cul'
+import shp from './lib/shp.cul'
+import clip from './lib/clip.cul'
+import poly from './lib/polygons.cul'
+import tiled from './lib/tiled.cul'
+
+let TOLERANCE = 1.0
+let MIN_AREA = 100.0
+let STREAM_MARGIN = 8.0
+# the most cells of NLCD's 30 m an island taken out of the water may have:
+# 9 km2, the smallest TIGER holes are far less and the shores reach far more
+let ISLAND_MOST = 10000
+
+let polygons = tiled.empty()
+let streams = tiled.empty()
+let stats = {
+  mut polygons: 0,
+  mut records: 0,
+  mut rings: 0,
+  mut vertices: 0,
+  mut streams: 0,
+  mut stream_pieces: 0,
+  mut sea_tiles: 0,
+}
+
+fn mtfcc_number(code) {
+  to_long(code.slice(1, code.size()))
+}
+
+# TIGER's water as it comes (plane coordinates), put in the tiles once the
+# islands are holes in it, and for the check at the end: [{kind, rings,
+# pinned, box}], pinned a Bool a vertex (on a county line), box (lo_x, hi_x,
+# lo_y, hi_y)
+let raw = []
+for code in tiger.ALL_COUNTIES {
+  let area_water = tiger.county('areawater', code)
+  let mtfcc = shp.column(area_water.dbf, 'MTFCC')
+  shp.each_shape(area_water.shp, fn (rec, parts) {
+    let open = parts.map(shp.open_part)
+    let rings = open.map(clip.project)
+    raw.push({
+      kind: mtfcc_number(mtfcc[rec]),
+      rings,
+      pinned: open.map(tiger.on_county_line),
+      box: clip.extent(rings.flat_map(|r| r)),
+    })
+  }, box: area.latlon_box())
+  let linear = tiger.county('linearwater', code)
+  let lmtfcc = shp.column(linear.dbf, 'MTFCC')
+  shp.each_shape(linear.shp, fn (rec, parts) {
+    for part in parts {
+      let kind = mtfcc_number(lmtfcc[rec])
+      let (
+        pieces,
+        _,
+      ) = tiled.put_line(
+        streams,
+        clip.project(part),
+        TOLERANCE,
+        STREAM_MARGIN,
+        |n, _along, _length| String.pack('u16', [kind, n]),
+      )
+      stats.streams += 1 if pieces > 0
+      stats.stream_pieces += pieces
+    }
+  })
+  println("  {code}: {raw.size()} water polygons, {stats.streams} streams so far")
+}
+
+# --- the islands TIGER has no hole for ------------------------------------------
+
+fn in_box(w, x, y) {
+  w.box[0] <= x && x <= w.box[1] && w.box[2] <= y && y <= w.box[3]
+}
+
+# The edges of the rings `rings` (flat [x, y, ...]): [(ax, ay, bx, by)].
+fn edges(rings) {
+  rings.flat_map(fn (r) {
+    let n = r.size() / 2
+    range(n)
+      .map(|i| (
+        r[2 * i],
+        r[2 * i + 1],
+        r[2 * (i + 1) % (2 * n)],
+        r[(2 * (i + 1) + 1) % (2 * n)],
+      ))
+      .collect()
+  })
+}
+
+# Whether the rings `island` lie in the water `w` whole, its holes (and the
+# islands taken out of it before) apart: a corner of each in it, and no edge
+# of theirs crossing one of the water's.
+fn in_water(w, island) {
+  return false unless island.all(|r| data.inside(w.rings, r[0], r[1]))
+  let (x0, x1, y0, y1) = clip.extent(island.flat_map(|r| r))
+  let near = edges(w.rings).filter(fn ((ax, ay, bx, by)) {
+    Math.max(ax, bx) >= x0 &&
+      Math.min(ax, bx) <= x1 &&
+      Math.max(ay, by) >= y0 &&
+      Math.min(ay, by) <= y1
+  })
+  !edges(island).any(fn ((ax, ay, bx, by)) {
+    near.any(|(
+      cx,
+      cy,
+      dx,
+      dy,
+    )| cut.crossing(ax, ay, bx, by, cx, cy, dx, dy) != nil)
+  })
+}
+let cover = data.landcover(data.load('landcover.bin'))
+let taken = []
+let seen_cells = Set()
+gnis.each(fn (name, class, lat, lon) {
+  return if class != 'Island'
+  let (x, y) = geo.to_xy(lat, lon)
+  return unless area.contains(x, y)
+  let w = raw.find(|r| in_box(r, x, y) && data.inside(r.rings, x, y))
+  return if w == nil
+  let cells = islands.land_round(cover, cover.index(x, y), ISLAND_MOST)
+  # two names of one island
+  return if cells == nil || seen_cells.contains(cells[0])
+  return unless cells.all(fn (k) {
+    let (cx, cy) = cover.centre(k)
+    data.inside(w.rings, cx, cy)
+  })
+  let rings = islands.outline(cover, cells)
+  return unless in_water(w, rings)
+  seen_cells.add(cells[0])
+  w.rings.extend(rings)
+  w.pinned.extend(rings.map(|r| repeat(r.size() / 2, false)))
+  taken.push({name, cells})
+})
+println("islands taken out of the water: {taken.map(|t| "{t.name} ({t.cells.size()} cells)")}")
+
+for w in raw {
+  poly.emit(
+    polygons,
+    w.kind,
+    w.rings,
+    TOLERANCE,
+    MIN_AREA,
+    stats,
+    pinned: w.pinned,
+  )
+}
+
+# --- the sea beyond the counties ----------------------------------------------
+
+# TIGER's water ends at the county lines, 3 nautical miles out at sea, and the
+# area reaches further out south of JFK. What of a tile no county covers is
+# the ocean: the tile's square and the counties' outlines cut to it, filled
+# even-odd (the counties do not overlap), a record of kind OCEAN where that
+# leaves MIN_AREA or more.
+let OCEAN = 2053
+let county_cells = tiled.empty()
+for c in tiger.OUTLINES {
+  for (k, ring) in c.cells {
+    county_cells[k].push(ring)
+  }
+}
+for k in area.TILES {
+  let (x0, y0) = area.tile_origin(k)
+  let (x1, y1) = (x0 + area.TILE, y0 + area.TILE)
+  let cells = county_cells[k]
+  # the counties' rings wind one way and their holes (an island of another
+  # county) the other, so the signed sum is the area they cover
+  let open = area.TILE * area.TILE -
+    Math.abs(cells.map(|c| clip.area2(c)).sum()) / 2.0
+  continue if open < MIN_AREA
+  poly.put(
+    polygons,
+    k,
+    OCEAN,
+    [[x0, y0, x1, y0, x1, y1, x0, y1]] + cells,
+    stats,
+  )
+  stats.sea_tiles += 1
+}
+
+let packed = tiled.pack(polygons)
+
+# --- the check: the water meets along the county lines ------------------------
+
+# Wherever a county line has water on both sides (3 m out), the band within a
+# metre of it is water as far as TIGER's own is, or the ocean's (outside
+# every county): no seam opens where pieces of water, or the ocean, meet at
+# a line. Sampled every 2 m.
+let SAMPLE_STEP = 2.0
+let BAND = [0.1, 0.25, 0.5, 1.0]
+fn in_raw(x, y) {
+  raw.any(|w| in_box(w, x, y) && data.inside(w.rings, x, y))
+}
+let gaps = []
+mut lines_m = 0.0
+for k in area.TILES {
+  let cells = county_cells[k]
+  let records = data.polygons(packed, k)
+  continue if cells.empty() || records.empty()
+  let wet = |x, y| records.any(|p| data.inside(p.rings, x, y))
+  let (x0, y0) = area.tile_origin(k)
+  let (x1, y1) = (x0 + area.TILE, y0 + area.TILE)
+  let inside_tile = |x, y| x0 < x && x < x1 && y0 < y && y < y1
+  let along = |a, b, edge| Math.abs(a - edge) < 1e-6 &&
+    Math.abs(b - edge) < 1e-6
+  for r in cells {
+    let n = r.size() / 2
+    for i in 0..n {
+      let j = (i + 1) % n
+      let (ax, ay, bx, by) = (r[2 * i], r[2 * i + 1], r[2 * j], r[2 * j + 1])
+      # the cut along the tile's edge is not a county line
+      continue if along(ax, bx, x0) ||
+        along(ax, bx, x1) ||
+        along(ay, by, y0) ||
+        along(ay, by, y1)
+      let len = Math.sqrt((bx - ax) ** 2 + (by - ay) ** 2)
+      continue if len < 1e-3
+      let (ux, uy) = ((bx - ax) / len, (by - ay) / len)
+      let steps = Math.max(1, to_long(Math.ceil(len / SAMPLE_STEP)))
+      for q in 0..steps {
+        let t = (to_float(q) + 0.5) / to_float(steps) * len
+        let (px, py) = (ax + ux * t, ay + uy * t)
+        let side = |d| (px - uy * d, py + ux * d)
+        let (lx, ly) = side(3.0)
+        let (rx, ry) = side(-3.0)
+        continue unless inside_tile(lx, ly) &&
+          inside_tile(rx, ry) &&
+          wet(lx, ly) &&
+          wet(rx, ry)
+        lines_m += len / to_float(steps)
+        for d in BAND {
+          for (sx, sy) in [side(d), side(-d)] {
+            continue if wet(sx, sy)
+            # dry where TIGER is wet, or where the ocean is (outside every county)
+            gaps.push((
+              k,
+              sx,
+              sy,
+            )) if !data.inside(cells, sx, sy) || in_raw(sx, sy)
+          }
+        }
+      }
+    }
+  }
+}
+println("county outlines in water: {lines_m / 1000.0:.0f} km (a line between two counties is walked from each), {gaps.size()} samples dry where TIGER is wet")
+if !gaps.empty() {
+  throw "the water has seams along the county lines, as {gaps.iter().take(5).collect()}"
+}
+
+# --- the check: the islands are land ------------------------------------------
+
+# every centre of an island's cells out of every water polygon of its tile,
+# the sea's and another county's too
+let wet_islands = taken.filter(|t| t.cells.any(fn (k) {
+  let (x, y) = cover.centre(k)
+  data.polygons(packed, area.tile_of(x, y)).any(|p| data.inside(p.rings, x, y))
+}))
+throw "islands still under the water: {wet_islands.map(|t| t.name)}" if !wet_islands.empty()
+
+FS.write("{common.DATA}/water.bin", packed)
+FS.write("{common.DATA}/streams.bin", tiled.pack(streams))
+notes.write(
+  'water',
+  {
+    source: 'US Census Bureau TIGER/Line Area Hydrography and Linear Hydrography',
+    url: "https://www2.census.gov/geo/tiger/TIGER{tiger.YEAR}/",
+    tiger_year: tiger.YEAR,
+    counties: tiger.ALL_COUNTIES,
+    polygons: stats.polygons,
+    records: stats.records,
+    rings: stats.rings,
+    vertices: stats.vertices,
+    streams: stats.streams,
+    stream_pieces: stats.stream_pieces,
+    sea_tiles: stats.sea_tiles,
+    islands_source: 'USGS GNIS domestic names (feature class Island) and the land NLCD has round them',
+    islands: taken.map(|t| t.name),
+  },
+)
+println("water: {stats}")

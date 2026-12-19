@@ -1,0 +1,179 @@
+# Fetching the player's scenery packages from public GitHub repositories,
+# when the player adds one or updates it, and never else: a flight reads
+# what was fetched (world/packages.cul), offline as well. A source's branch
+# or tag is taken to the commit it names now, whose zip is kept in
+# cache/github/ as GitHub gives it, the commit and the zip's SHA-256 in
+# scenery.lock.toml, the source in scenery.toml. GitHub is sent the
+# repository's name and the ref, and nothing else; it is asked without a
+# key, so a private repository is none it has.
+#
+#   github.add('acme/nyc-churches', ref: 'v1.2', path: 'scenery')
+#   github.update('acme-nyc-churches')
+#
+# Each gives the package fetched (world/packages.cul's, with its commit), or
+# a String that says why nothing was kept; what was kept before stays.
+#
+# `get` is how GitHub is asked, the tests' own in place of the network's.
+
+import packages from './packages.cul'
+
+let API = 'https://api.github.com/repos'
+let CODELOAD = 'https://codeload.github.com'
+# seconds for each of connecting, sending and receiving
+let TIMEOUT = 30
+# the most bytes of a repository's zip, which is held whole to be checked
+let MOST_BYTES = 32 * 1024 * 1024
+# what GitHub answers a commit's name with
+let COMMIT = Regex.compile('^[0-9a-f]{40}$')
+
+# GitHub's answer to `url` with the headers `headers`, its body passed to
+# `into` a part at a time (nil: kept in the answer's `body`)
+fn http(url, headers, into) {
+  Http.get(url, headers:, into:, timeout: TIMEOUT)
+}
+
+# Why GitHub's answer `r` to the source called `where` is no good one
+fn refused(r, where, what) {
+  let why = cond {
+    r.status == 404 => 'GitHub has no public repository of that name',
+    r.status == 422 => 'the repository has no such branch, tag or commit',
+    _ => "GitHub answered {r.status} {r.reason} to {what}",
+  }
+  "{where}: {why}"
+}
+
+# The commit `src` names now and the bytes of its zip, by `get`, or a String
+# that says why not
+fn download(src, get) {
+  let where = packages.source_name(src)
+  mut size = 0
+  try {
+    let ref = src.ref.empty() ? 'HEAD' : src.ref
+    let r = get(
+      "{API}/{src.github}/commits/{ref}",
+      {Accept: 'application/vnd.github.sha'},
+      nil,
+    )
+    return refused(r, where, 'the ref') unless r.ok
+    let commit = r.body.trim()
+    if !COMMIT.test(commit) {
+      return "{where}: GitHub answered {commit.slice(0, 40)}, not a commit"
+    }
+    let parts = []
+    let z = get("{CODELOAD}/{src.github}/zip/{commit}", {}, |part| {
+      size += part.size()
+      throw 'over' if size > MOST_BYTES
+      parts.push(part)
+    })
+    return refused(z, where, 'the zip') unless z.ok
+    (commit, parts.join(''))
+  } catch e {
+    let mb = MOST_BYTES / 1024 / 1024
+    return "{where}: its zip is over {mb} MB" if size > MOST_BYTES
+    throw e unless e is Object && e.get('kind', nil) == 'HttpError'
+    "{where}: GitHub cannot be reached ({e.message})"
+  }
+}
+
+# The package of `src` as it is now, by `get`, with its commit, and its zip's
+# bytes: (package, bytes), or a String that says why not. A package of
+# another id than `id`, when it is given, is none.
+fn fetch(src, get, id = nil) {
+  let got = download(src, get)
+  return got if got is String
+  let (commit, bytes) = got
+  let p = packages.opened(bytes, src, packages.source_name(src), id)
+  return p if p is String
+  ({...p, commit}, bytes)
+}
+
+# Write `text` to `path` whole or not at all
+fn put(path, text) {
+  FS.mkdir(FS.dirname(path))
+  FS.write("{path}.part", text)
+  FS.rename("{path}.part", path)
+}
+
+# Keep the package `p` (fetch's) of the zip `bytes`: the zip in the folder
+# `cache` and the commit and the zip's SHA-256 in the lock file `lock`,
+# beside the others it has. A lock file that does not read is written
+# afresh: the flights read none of it (world/packages.cul), so nothing is
+# lost that was read.
+fn keep(p, bytes, lock, cache) {
+  let (locks, _) = packages.locks_at(lock)
+  put(FS.join(cache, "{p.id}.zip"), bytes)
+  let row = {
+    id: p.id,
+    ...p.github,
+    commit: p.commit,
+    sha256: Hash.sha256(bytes),
+  }
+  let rows = locks.values().filter(|r| r.id != p.id).collect() + [row]
+  put(lock, TOML.stringify({package: rows}))
+}
+
+# scenery.toml's row of `r` (order_of's), its source's keys only as given
+fn order_row(r) {
+  let out = {id: r.id}
+  out.enabled = false unless r.enabled
+  for key, v in r.github ?? {} {
+    out[key] = v unless v.empty()
+  }
+  out
+}
+
+# Add the package of the repository `repo` (owner/name), at its branch, tag
+# or commit `ref` ("": its default branch) and in its folder `path` (""
+# its root), as the highest of scenery.toml at `order`, its zip in `cache`
+# and its commit in the lock file `lock`. A package whose id scenery.toml
+# already has is not added.
+fn add(
+  repo,
+  *,
+  ref = '',
+  path = '',
+  get = http,
+  order = packages.order_path(),
+  lock = packages.lock_path(),
+  cache = packages.cache_dir(),
+) {
+  let src = {github: repo, ref, path}
+  let e = packages.source_error(src)
+  return "{packages.source_name(src)}: {e}" if e != nil
+  let rows = packages.order_at(order)
+  return "{rows}; mend it to add a package" if rows is String
+  let got = fetch(src, get)
+  return got if got is String
+  let (p, bytes) = got
+  if rows.any(|r| r.id == p.id) {
+    return "{p.where} is {p.id}, which scenery.toml has already"
+  }
+  keep(p, bytes, lock, cache)
+  let row = {id: p.id, enabled: true, github: p.github}
+  put(order, TOML.stringify({package: ([row] + rows).map(order_row)}))
+  p
+}
+
+# Fetch again the GitHub package `id` of scenery.toml at `order` from its
+# source, as it is now: its zip in `cache`, its commit in the lock file
+# `lock`.
+fn update(
+  id,
+  *,
+  get = http,
+  order = packages.order_path(),
+  lock = packages.lock_path(),
+  cache = packages.cache_dir(),
+) {
+  let rows = packages.order_at(order)
+  return "{rows}; mend it to update a package" if rows is String
+  let row = rows.find(|r| r.id == id && r.github != nil)
+  return "scenery.toml has no package {id} of GitHub" if row == nil
+  let got = fetch(row.github, get, id)
+  return got if got is String
+  let (p, bytes) = got
+  keep(p, bytes, lock, cache)
+  p
+}
+
+export {MOST_BYTES, add, update}

@@ -1,0 +1,39 @@
+# USS Intrepid on the south side of Pier 86, her bow out to the river (west,
+# -x) and her island to starboard (north, the pier's side): the grey hull,
+# the flight deck over it (the data's outline, its angled deck out to port)
+# and the island and its mast to 55 m.
+name = "USS Intrepid"
+at = [40.76475, -74.00089]
+bins = [1027183]
+
+[[part]]
+kind = "prism"
+ring = { points = [[-133, 8.5], [-105, -6.5], [122, -6.5], [128, -2], [128, 19], [122, 23.5], [-105, 23.5]] }
+z = [0, 14]
+look = "grey"
+
+[[part]]
+kind = "prism"
+ring = "footprint"
+z = [14, 16]
+look = "deck_dark"
+
+# the island
+[[part]]
+kind = "prism"
+ring = { rect = [32, 6], at = [20, 24] }
+z = [16, 30]
+look = "grey"
+
+[[part]]
+kind = "prism"
+ring = { rect = [14, 5], at = [16, 24] }
+z = [30, 38]
+look = "grey"
+
+[[part]]
+kind = "mast"
+at = [16, 24]
+radius = [0.6, 0.2]
+z = [38, 55]
+look = "grey"

@@ -1,0 +1,90 @@
+# The ground each building of both buildings' files stands on
+# (world/footings.cul `ground`): of the game's
+# terrain under its outline, the pads cut in it (world/terrain.cul,
+# cut_cells.bin of tools/mesh.cul), written over the record's ground in
+# world/data/buildings.bin and world/data/buildings_out.bin. The tools that
+# write those (tools/buildings.cul, tools/overture.cul) leave the ground 0;
+# tools/benches.cul cut the pads from their outlines before the terrain's
+# meshes were made, so this runs after tools/mesh.cul, and before the tools
+# that read the buildings' grounds (obstructions, solids, blocks, boxes).
+#
+#   culebra --jit tools/footings.cul
+#
+# Holds that every building's roof as the city draws it (render/facade.cul
+# roof_of) stands over the highest ground under it, at its outline's corners
+# and middle (world/footings.cul span): it fails, naming some, if one does
+# not. The same assets give the same bytes, and running it again changes
+# none.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import footings from '../world/footings.cul'
+import terrain_mod from '../world/terrain.cul'
+import facade from '../render/facade.cul'
+import clip from './lib/clip.cul'
+import common from './lib/common.cul'
+import footprints from './lib/footprints.cul'
+import notes from './lib/notes.cul'
+import tiled from './lib/tiled.cul'
+
+let terrain = terrain_mod.load()
+
+# How many of `values` fall in each band of `edges`, keyed "<e" and ">=last".
+fn bands(values, edges) {
+  let top = ">={edges[-1]}"
+  let out = (edges.map(|e| ("<{e}", 0)) + [(top, 0)]).to_object()
+  for v in values {
+    let at = edges.find(|e| v < e)
+    out[at == nil ? top : "<{at}"] += 1
+  }
+  out
+}
+
+# The file `name` with each record's ground set: {bytes, falls (each one's
+# ground less the lowest under it, metres), buried (how far under the
+# highest the ground of those set into the slope is), sunk (the numbers of
+# those whose roof is not over the highest ground)}.
+fn grounded(name) {
+  let src = data.load(name)
+  let buckets = tiled.empty()
+  let falls = []
+  let buried = []
+  let sunk = []
+  for k in area.TILES {
+    let (start, count) = data.span(src, k)
+    mut at = start
+    for _ in 0..count {
+      let (b, next) = data.building(src, k, at)
+      let span = footings.span(b.pts, |x, y| terrain.height(x, y))
+      let g = clip.dm(footings.ground(span))
+      let ground = to_float(g) * data.DM
+      falls.push(ground - span[0])
+      buried.push(span[1] - ground) if span[1] - ground > data.DM
+      sunk.push(b.bin) if ground + facade.roof_of(b) <= span[1]
+      buckets[k].push(footprints.with_ground(src.slice(at, next), g))
+      at = next
+    }
+  }
+  {bytes: tiled.pack(buckets), falls, buried, sunk}
+}
+
+let t0 = Time.monotonic()
+let made = data.BUILDING_FILES.map(|name| (name, grounded(name)))
+let sunk = made.flat_map(|(_, m)| m.sunk)
+throw "{sunk.size()} roofs at or under the highest ground under them, as {sunk.slice(0, 8)}" if !sunk.empty()
+let stats = {plinth_m: footings.PLINTH_M, reach_m: footings.REACH_M}
+for (name, m) in made {
+  FS.write("{common.DATA}/{name}", m.bytes)
+  let key = name.replace('.bin', '')
+  let fall = bands(m.falls, [0.5, 1.0, 2.0, 4.0, 5.0, 6.0])
+  let into = bands(m.buried, [1.0, 2.0, 4.0, 8.0])
+  stats["{key}_buildings"] = m.falls.size()
+  stats["{key}_fall_m"] = fall
+  stats["{key}_set_into_slope_m"] = into
+  println("{name}: the ground under a building falls {fall}; set into the slope {into}")
+}
+notes.write(
+  'footings',
+  {source: "cut_cells.bin, heights.bin and the buildings' outlines", ...stats},
+)
+println("footings: {Time.monotonic() - t0:.0f} s")

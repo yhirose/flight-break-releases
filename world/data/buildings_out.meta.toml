@@ -1,0 +1,16 @@
+source = "Overture Maps Foundation, buildings theme (OpenStreetMap, Microsoft, Esri)"
+url = "https://docs.overturemaps.org/guides/buildings/"
+licence = "ODbL 1.0: © OpenStreetMap contributors, Overture Maps Foundation"
+release = "2026-11-18.0"
+buildings = 1691993
+vertices = 10040920
+outside_area = 534653
+degenerate_outlines = 7
+estimated = 266654
+floors_only = 2750
+unclassed_houses = 1208695
+unclassed_on_grounds = 420
+canopies = 1655
+number_clashes = 1072
+inside_city = 185
+area = "f42bee69a16d"

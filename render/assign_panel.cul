@@ -1,0 +1,116 @@
+# The assignment screen over the stopped flight (ui/assign.cul): the devices
+# read across its top, the device shown green and underlined; under them the
+# input pressed last and what it does; its rows, each an action and what it is
+# bound to, as many as the frame has room for about the cursor; or the open
+# row's menu; then what it listens for or what the cursor's row shares, and
+# the hint. Drawn as render/panel.cul's panels are, through its plate and
+# colours: the cursor's row green, a row lit by the input held now cyan on a
+# darker ground, a row sharing an input amber behind a mark, a fixed row the
+# labels' near white.
+
+import hud from './hud.cul'
+import panel from './panel.cul'
+
+let (
+  WHITE,
+  GREEN,
+  AMBER,
+  DIM,
+  CYAN,
+) = (hud.WHITE, hud.GREEN, hud.AMBER, hud.DIM, hud.CYAN)
+let LINE = panel.LINE
+let PAD = panel.PAD
+# the panel's width, and its margin from the frame's edges
+let MOST_W = 600.0
+let MARGIN = 8.0
+# px the actions' names take before what they are bound to
+let NAME_W = 190.0
+# the fewest rows shown, however low the frame
+let FEWEST = 3
+
+# A row of the list, `w` wide: the cursor's mark, the action's name, `mark`
+# after it when it shares an input, what it is bound to
+fn row(pen, l, on, w, mark) {
+  let color = cond {
+    on => GREEN,
+    l.lit => CYAN,
+    l.fixed => DIM,
+    l.shared => AMBER,
+    _ => WHITE,
+  }
+  {
+    h: LINE,
+    draw: fn (x, y) {
+      # as far above the text as below it
+      pen.rect(x - 2, y - panel.UNDER / 2, w + 4, LINE, panel.BOX) if l.lit
+      let cursor = on ? '> ' : '  '
+      let name = l.shared ? "{l.name} {mark}" : l.name
+      pen.text(panel.fit(pen, "{cursor}{name}", NAME_W - 6), x, y, color)
+      pen.text(panel.fit(pen, l.inputs, w - NAME_W), x + NAME_W, y, color)
+    },
+  }
+}
+
+# The rows about the cursor that `n` lines hold: a line of dots where more
+# are above or below
+fn window(pen, a, n, w, mark) {
+  let ls = a.lines
+  let at = a.at
+  let one = |i| row(pen, ls[i], i == at, w, mark)
+  return range(ls.size()).map(one).collect() if ls.size() <= n
+  let shown = Math.max(n - 2, 1)
+  let first = Math.clamp(at - shown / 2, 0, ls.size() - shown)
+  let last = first + shown
+  let dots = |more| (more ? '  ...' : '', DIM, 1, 0)
+  [dots(first > 0)] +
+    range(first, last).map(one).collect() +
+    [dots(last < ls.size())]
+}
+
+# The open row's menu, `w` wide: its action and what it is bound to, then
+# its rows, each cut to the width
+fn opened(pen, a, w) {
+  let d = a.detail
+  let l = a.lines[a.at]
+  let indent = 12
+  [
+    (panel.fit(pen, d.title, w), WHITE, 1, 0),
+    (panel.fit(pen, l.inputs, w - indent), DIM, 1, indent),
+    nil,
+  ] + d.rows.enumerate().map(|(i, s)| {
+    let on = i == d.at
+    (panel.fit(pen, "{on ? '> ' : '  '}{s}", w), on ? GREEN : WHITE, 1, 0)
+  }).collect()
+}
+
+# The screen: its title, the devices, its rows or the open row's menu, the
+# notice and the hint, as wide as the frame allows (MOST_W at most)
+fn draw(pen, play) {
+  let a = play.assign
+  return if a == nil
+  pen.anchor(0, 0)
+  let w = Math.min(pen.frame_w - 2.0 * MARGIN, MOST_W)
+  let inner = w - 2 * PAD
+  let head = [
+    (play.text.get('assign.title'), WHITE, 2, 0),
+    panel.tabs_across(pen, a.devices.map(|d| (d.name, d.on))),
+    # the line kept when empty, so the rows stay where they are
+    (panel.fit(pen, a.found ?? '', inner), CYAN, 1, 0),
+    nil,
+  ]
+  let note = a.notice
+  let color = a.state == 'listen' ? WHITE : AMBER
+  let tail = (note == nil ? [] : [nil] + panel.para(pen, w, note, color, 0)) +
+    panel.hint(pen, play, w)
+  let body = if a.detail == nil {
+    let rest = (head + tail).reduce(0, |s, l| s + panel.height(l))
+    let high = Math.min(pen.frame_h, panel.H) - 2.0 * MARGIN - 2 * PAD - rest
+    let n = Math.max(Math.floor(high / LINE), FEWEST)
+    window(pen, a, n, inner, play.text.get('assign.shared_mark'))
+  } else {
+    opened(pen, a, inner)
+  }
+  panel.draw_lines(pen, w, head + body + tail)
+}
+
+export {draw}

@@ -1,0 +1,152 @@
+# A top-down picture of everything under world/data/, to look at after a
+# conversion: build/data_preview.png, north up, one pixel per 40 m (or
+# `--step <m>`). Land cover is the ground, the terrain shades it, parks and
+# water are filled over it, then streams, roads, and a dot per building
+# coloured by its height.
+#
+#   culebra --jit tools/preview.cul [--step 40] [--window x0,y0,x1,y1]
+#
+# It reads the assets through world/data.cul, so it also checks that the
+# decoders read what the tools wrote.
+
+import area from '../world/area.cul'
+import data from '../world/data.cul'
+import clip from './lib/clip.cul'
+import common from './lib/common.cul'
+import raster from './lib/raster.cul'
+
+let a = Args.parse(
+  Sys.argv,
+  {
+    name: 'preview',
+    doc: 'draw world/data/ from above',
+    args: [
+      {name: 'step', type: 'Float', default: 40.0, doc: 'metres a pixel'},
+      {
+        name: 'window',
+        type: 'String',
+        default: '',
+        doc: 'x0,y0,x1,y1 in the plane (default: the whole area)',
+      },
+    ],
+  },
+)
+let (
+  wx0,
+  wy0,
+  wx1,
+  wy1,
+) = a.window.empty()
+  ? (area.X0, area.Y0, area.X1, area.Y1)
+  : a.window.split(',').map(to_float)
+let STEP = a.step
+let W = to_long((wx1 - wx0) / STEP)
+let H = to_long((wy1 - wy0) / STEP)
+let img = Scene.Image.new(W, H)
+let OUT = "{common.ROOT}/build/data_preview.png"
+
+fn to_px(pts) {
+  raster.project(pts, wx0, wy1, STEP)
+}
+
+# class of the land (world/data.cul `land`: NLCD's and the land tool's own) ->
+# colour
+let LAND = {
+  '0': (40, 60, 95),  # no data, out at sea
+  '11': (60, 90, 140),
+  '21': (200, 200, 180),
+  '22': (190, 180, 170),
+  '23': (170, 150, 140),
+  '24': (140, 120, 120),
+  '31': (180, 170, 150),
+  '41': (110, 150, 90),
+  '42': (60, 110, 70),
+  '43': (90, 130, 80),
+  '52': (160, 160, 110),
+  '71': (190, 200, 140),
+  '81': (210, 210, 120),
+  '82': (190, 160, 90),
+  '90': (120, 170, 160),
+  '95': (110, 160, 170),
+  '201': (175, 175, 170),  # a pier's deck
+  '202': (150, 190, 110),  # an airport's mown grass
+  '203': (130, 180, 100),  # a park's lawns and paths
+}
+let terrain = data.terrain(data.load('terrain.bin'))[0]
+let land = data.land(data.load('landcover.bin'), data.load('land.bin'))
+for j in 0..H {
+  for i in 0..W {
+    let (
+      x,
+      y,
+    ) = (wx0 + (to_float(i) + 0.5) * STEP, wy1 - (to_float(j) + 0.5) * STEP)
+    let (r, g, b) = LAND.get(to_string(to_long(land.cell(x, y))), (255, 0, 255))
+    # shade by the slope towards the north-west
+    let shade = Math.clamp(
+      1.0 +
+        (terrain.at(x - 100.0, y + 100.0) - terrain.at(x + 100.0, y - 100.0)) /
+          60.0,
+      0.6,
+      1.4,
+    )
+    img.pixel(
+      i,
+      j,
+      Math.min(255, to_long(to_float(r) * shade)),
+      Math.min(255, to_long(to_float(g) * shade)),
+      Math.min(255, to_long(to_float(b) * shade)),
+    )
+  }
+}
+
+let tiles = area.TILES.filter(fn (k) {
+  let (ox, oy) = area.tile_origin(k)
+  ox + area.TILE > wx0 && ox < wx1 && oy + area.TILE > wy0 && oy < wy1
+})
+
+let water = data.load('water.bin')
+let parks = data.load('parks.bin')
+let streams = data.load('streams.bin')
+let roads = data.load('roads.bin')
+let buildings = data.load_buildings()
+let counts = {
+  mut parks: 0,
+  mut water: 0,
+  mut streams: 0,
+  mut roads: 0,
+  mut buildings: 0,
+}
+for k in tiles {
+  for p in data.polygons(parks, k) {
+    raster.fill(img, p.rings.map(to_px), 90, 170, 80)
+    counts.parks += 1
+  }
+  for p in data.polygons(water, k) {
+    raster.fill(img, p.rings.map(to_px), 70, 110, 190)
+    counts.water += 1
+  }
+  for s in data.streams(streams, k) {
+    raster.line(img, to_px(s.pts), 1, 70, 110, 190)
+    counts.streams += 1
+  }
+  for r in data.roads(roads, k) {
+    continue if r.class == data.ROAD_TRACK  # the roads a car drives alone
+    let (
+      cr,
+      cg,
+      cb,
+    ) = r.class == data.ROAD_HIGHWAY ? (230, 190, 60) : (90, 90, 90)
+    raster.line(img, to_px(r.pts), 1, cr, cg, cb)
+    counts.roads += 1
+  }
+  for b in buildings.of(k) {
+    let (x, y) = clip.centroid(b.pts)
+    let (cx, cy) = (to_long((x - wx0) / STEP), to_long((wy1 - y) / STEP))
+    continue if cx < 0 || cy < 0 || cx >= W || cy >= H
+    img.pixel(cx, cy, Math.min(255, 60 + to_long(b.height * 3.0)), 60, 60)
+    counts.buildings += 1
+  }
+}
+FS.mkdir(FS.dirname(OUT))
+img.save_png(OUT)
+println("{W} x {H} -> {OUT}: {counts}")

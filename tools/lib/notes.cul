@@ -1,0 +1,15 @@
+# The notes written next to an asset: data/<name>.meta.toml, its source, url,
+# licence credit, version, counts and format, with the area it was made for
+# (world/area.cul FINGERPRINT), which tests/world/test_data.cul checks. Apart
+# from tools/lib/common.cul because the area follows runways.toml: the tool
+# that writes runways.toml (tools/runways.cul) does not read it.
+
+import area from '../../world/area.cul'
+import common from './common.cul'
+
+fn write(name, meta) {
+  let notes = {...meta, area: area.FINGERPRINT}
+  FS.write("{common.DATA}/{name}.meta.toml", TOML.stringify(notes))
+}
+
+export {write}

@@ -1,0 +1,1059 @@
+# What a building looks like, as values: the facade styles and the roof as
+# pixels, the far colour each shrinks to, the light on a wall, a building's
+# style and its own tint. render/art/ has the numbers; nothing here draws or
+# names the screen side, so tests/render/ can read it. render/city.cul turns
+# these colours into vertices, render/buildings.cul onto the screen.
+#
+# One rule per colour, used at every distance: a wall's colour is
+#   tile colour x light (shade_k) x tint x gradient
+# close up the tile colour is the texture (`tile_pixels`), farther it is the
+# colour that texture shrinks to (`far_wall`), so a building keeps its colour
+# as it goes from windows to a footprint to a box.
+
+import counter from '../sim/counter.cul'
+import grounds from '../world/airport_grounds.cul'
+import lamps from './lamps.cul'
+import pal from './palette.cul'
+import poly from '../world/polygon.cul'
+
+let ART = TOML.parse(Dir.embedded('art').read('facades.toml'))
+let STYLES = ART.style.keys()
+
+# The styles of the player's packages the scenery is drawn with
+# (`use_styles`), by their names `<package id>/<name>`: beside the built-in
+# ones, never among them (STYLES, and what is made ahead of them, the boxes
+# afar too, are the built-in ones alone). Only a landmark of a package wears
+# one, made on this thread; the threads of the city's buildings have none.
+let ADDED = {}
+
+# The table of style `s` (facades.toml's [style.<s>], or a package's)
+fn style_def(s) {
+  ART.style.get(s, nil) ?? ADDED[s]
+}
+
+# Whether `s` is the name of a style, built-in or of a package in use
+fn is_style(s) {
+  ART.style.has(s) || ADDED.has(s)
+}
+
+# Every style drawn: the built-in ones, then the packages' in use
+fn styles() {
+  STYLES + ADDED.keys()
+}
+
+# Make the styles of the player's packages `added` (each a style's table,
+# its rows its own, by its full name: render/package_styles.cul reads and
+# checks them) those drawn, in place of any before, and their lit windows
+# render/lamps.cul's
+fn use_styles(added) {
+  for s in ADDED.keys() {
+    ADDED.remove(s)
+  }
+  for s, st in added {
+    ADDED[s] = st
+  }
+  lamps.use_windows(added
+    .keys()
+    .filter(|s| added[s].has('windows'))
+    .map(|s| (s, added[s].windows))
+    .to_object())
+}
+let TILE_M = ART.tile.metres
+let ANISOTROPY = ART.tile.anisotropy
+# the tiles a side of a wall's day texture (day_levels)
+let DOTS = to_long(ART.tile.dots)
+# how far a dot's colour goes toward the far colour (far_wall) in those levels
+let DOTS_MIX = ART.tile.dots_mix
+# how high a building's walls are at the least to wear their dots in the far
+# outlines (render/city.cul's dotted)
+let FAR_DOTS_M = ART.tile.far_dots_m
+let ROOF_PX = ART.roof.px
+let ROOF_M = ART.roof.metres
+# what stands on a flat roof (facades.toml [rooftop], render/city.cul)
+let ROOFTOP = ART.rooftop
+let FOOT_M = ART.gradient.foot_m
+let WHITE = (255, 255, 255)
+
+fn to_tuple(a) {
+  (a[0], a[1], a[2])
+}
+
+let FOOT = to_tuple(ART.gradient.foot)
+let MID = to_tuple(ART.gradient.mid)
+let TOP = to_tuple(ART.gradient.top)
+
+# --- tiles ---------------------------------------------------------------------
+
+# A square tile: `px` pixels a side, `pixels` row by row, each an (r, g, b).
+fn tile(px, pixels) {
+  {px, pixels}
+}
+
+# The rows of `style`'s tile, a letter a pixel: rows naming a style are that
+# style's, the same windows in other colours
+fn rows_of(style) {
+  let st = style_def(style)
+  st.rows is String ? ART.style[st.rows].rows : st.rows
+}
+
+# `rows` (a letter of `style`'s roles a pixel, as many rows as letters a
+# row) in `style`'s colours, a tile.
+fn painted(style, rows) {
+  let roles = style_def(style).roles
+  let colours = roles.keys().map(|k| (k, pal.rgb(roles[k]))).to_object()
+  tile(
+    rows.size(),
+    rows.flat_map(|row| range(row.size())
+      .map(|x| colours[row.slice(x, x + 1)])
+      .collect()),
+  )
+}
+
+# The facade tile of `style` as it is drawn, in full colour.
+fn tile_pixels(style) {
+  painted(style, rows_of(style))
+}
+
+# The roof tile: concrete (what stands on a roof is a shape of its own,
+# render/city.cul's rooftop).
+fn roof_pixels() {
+  let px = to_long(ROOF_PX)
+  tile(px, repeat(px * px, pal.rgb(ART.roof.ground)))
+}
+
+# The tile shrunk to `px` pixels a side, each pixel the most common colour of
+# its block (the first seen wins a tie), so a window row stays a darker pixel
+# and a wall keeps its own colour: an average would mix the dark windows into
+# every wall and turn a far city grey.
+fn shrink(t, px) {
+  let k = t.px / px
+  let out = []
+  for by in 0..px {
+    for bx in 0..px {
+      let counts = {}
+      mut (best, best_n) = (nil, 0)
+      for y in 0..k {
+        for x in 0..k {
+          let (r, g, b) = t.pixels[(by * k + y) * t.px + bx * k + x]
+          let key = (r << 16) + (g << 8) + b
+          counts[key] = counts.get(key, 0) + 1
+          if counts[key] > best_n {
+            best_n = counts[key]
+            best = (r, g, b)
+          }
+        }
+      }
+      out.push(best)
+    }
+  }
+  tile(px, out)
+}
+
+# Every level of a tile down to 1 x 1, each shrunk from the tile itself: the
+# mipmaps the facades take.
+fn mode_levels(t) {
+  mut out = [t]
+  mut px = t.px / 2
+  while px >= 1 {
+    out.push(shrink(t, px))
+    px /= 2
+  }
+  out
+}
+
+# `t` repeated `n` times each way
+fn repeated(t, n) {
+  let px = t.px * n
+  tile(
+    px,
+    range(px * px)
+      .map(|i| t.pixels[(i / px % t.px) * t.px + i % px % t.px])
+      .collect(),
+  )
+}
+
+# The levels of `style`'s day texture, the mipmaps its walls take: DOTS tiles
+# a side, each level the tile shrunk (mode_levels) and repeated while a tile
+# is a pixel or more a side, past that the far colour (the most common of a
+# block of whole tiles is the tile's own: the levels of the tiles shrunk as
+# one, made a tile at a time); coarser than a tile two pixels a side, but
+# for the last (1 x 1, the far colour), its `afar` cell repeated, a dot a
+# pixel apart in its own colours gone DOTS_MIX of the way to the far colour (a
+# whole window colour a pixel apart blinks as the view moves), so its
+# windows stay dots however far. A style with no
+# `afar` keeps every level shrunk. A style with `stones` has its blocks of
+# stone mottled (stone_colours) while a tile is two pixels or more a side.
+fn day_levels(style) {
+  let own = mode_levels(tile_pixels(style))
+  let far = own[-1].pixels[0]
+  mut levels = own.map(|l| repeated(l, DOTS))
+  if style_def(style).has('stones') {
+    let colours = stone_colours(style)
+    let stone = stones_of(style)[0]
+    levels = levels.map(|l| l.px >= 2 * DOTS ? mottled(l, colours, stone) : l)
+  }
+  mut px = DOTS / 2
+  while px >= 1 {
+    levels.push(tile(px, repeat(px * px, far)))
+    px /= 2
+  }
+  return levels if !dotted(style)
+  let cell = painted(style, style_def(style).afar)
+  let soft = tile(2, cell.pixels.map(|c| mix(c, far, DOTS_MIX)))
+  levels.map(|l| l.px > 1 && l.px <= 2 * DOTS ? repeated(soft, l.px / 2) : l)
+}
+
+# The colours a block of `style`'s stone takes, one for each letter of its
+# `stones` (the first the stone's own colour in its tile); none without
+fn stones_of(style) {
+  let st = style_def(style)
+  return [] if !st.has('stones')
+  range(st.stones.size())
+    .map(|i| pal.rgb(st.roles[st.stones.slice(i, i + 1)]))
+    .collect()
+}
+
+# The colour of each pixel of `style`'s tile repeated DOTS a side as its
+# `stones` paint it: a block of stone (the pixels of the first letter of
+# `stones`, joined side by side, across the tile's edges too) takes one
+# letter of `stones`, picked by the block's number in a fixed scramble, so
+# each letter comes about as often as `stones` writes it; a pixel of a joint
+# (any other letter) is nil. Real stones are each a little different, and a
+# tower of one colour of stone reads as a flat board once its joints are
+# too thin to see.
+fn stone_colours(style) {
+  let st = style_def(style)
+  let rows = rows_of(style)
+  let n = rows.size()
+  let px = n * DOTS
+  let stone = st.stones.slice(0, 1)
+  let is_stone = |i| rows[i / px % n].slice(i % px % n, i % px % n + 1) == stone
+  let block = repeat(px * px, -1)
+  mut count = 0
+  for i in 0..px * px {
+    continue if block[i] >= 0 || !is_stone(i)
+    block[i] = count
+    let todo = [i]
+    while !todo.empty() {
+      let j = todo.pop()
+      let (x, y) = (j % px, j / px)
+      for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+        let k = (y + dy + px) % px * px + (x + dx + px) % px
+        if block[k] < 0 && is_stone(k) {
+          block[k] = count
+          todo.push(k)
+        }
+      }
+    }
+    count += 1
+  }
+  let picks = stones_of(style)
+  let picked = range(count)
+    .map(|b| picks[scrambled(b) % picks.size()])
+    .collect()
+  block.map(|b| b < 0 ? nil : picked[b])
+}
+
+# `n` scrambled to another number under 2^32, every bit of it stirring every
+# bit of the answer (MurmurHash3's finaliser), so numbers in a row come out
+# in no pattern
+fn scrambled(n) {
+  mut h = n & 0xFFFFFFFF
+  h = times32(h ^ h >> 16, 0x85EBCA6B)
+  h = times32(h ^ h >> 13, 0xC2B2AE35)
+  h ^ h >> 16
+}
+
+# `a` times `b` (both under 2^32) to 32 bits, b taken a half at a time so the
+# product never passes a Long's 63 bits
+fn times32(a, b) {
+  a * (b & 0xFFFF) + ((a * (b >> 16) & 0xFFFF) << 16) & 0xFFFFFFFF
+}
+
+# `level` (`style`'s tile shrunk and repeated) with each of its pixels of
+# stone (the colour `stone`) in the colour most of the stone under it has
+# (`colours`, stone_colours); its joints as they were, so the stone and the
+# joints shrink as the tile does and only the stone's colour changes.
+fn mottled(level, colours, stone) {
+  let full = to_long(Math.sqrt(colours.size()))
+  let k = full / level.px
+  let pixels = range(level.px * level.px).map(|o| {
+    return level.pixels[o] if level.pixels[o] != stone
+    let (bx, by) = (o % level.px, o / level.px)
+    let counts = {}
+    mut (best, best_n) = (stone, 0)
+    for y in 0..k {
+      for x in 0..k {
+        let c = colours[(by * k + y) * full + bx * k + x]
+        continue if c == nil
+        let key = (c[0] << 16) + (c[1] << 8) + c[2]
+        counts[key] = counts.get(key, 0) + 1
+        if counts[key] > best_n {
+          best_n = counts[key]
+          best = c
+        }
+      }
+    }
+    best
+  }).collect()
+  tile(level.px, pixels)
+}
+
+# Whether `style`'s day levels draw its windows as dots afar (its `afar`)
+fn dotted(style) {
+  style_def(style).has('afar')
+}
+
+# Every level of a night's tile `t` down to 1 x 1, unrounded and in linear
+# light (render/palette.cul's, 0 to 1 a channel), each pixel the mean of its
+# block of the tile, as the light of a lit window and of the dark wall about
+# it add up in a pixel that holds both (a night's lit windows are few, so
+# that from afar a wall glows with the share of its windows lit rather than
+# losing them to the most common colour; and the mean of the bytes
+# themselves would turn a warm lamp and a navy wall a dim grey): the tile
+# itself, then each level the mean of two by two of the one above.
+fn mean_sums(t) {
+  linear_means(t.px, t.pixels.map(linear))
+}
+
+# mean_sums of a tile `px` pixels a side whose pixels `sums` are in linear
+# light already
+fn linear_means(px0, sums0) {
+  mut px = px0
+  mut sums = sums0
+  let out = [tile(px, sums)]
+  while px > 1 {
+    let half = px / 2
+    let next = repeat(half * half, nil)
+    for y in 0..half {
+      for x in 0..half {
+        let at = 2 * y * px + 2 * x
+        let (
+          a,
+          b,
+          c,
+          d,
+        ) = (sums[at], sums[at + 1], sums[at + px], sums[at + px + 1])
+        next[y * half +
+          x] = (
+          (a[0] + b[0] + c[0] + d[0]) / 4.0,
+          (a[1] + b[1] + c[1] + d[1]) / 4.0,
+          (a[2] + b[2] + c[2] + d[2]) / 4.0,
+        )
+      }
+    }
+    sums = next
+    px = half
+    out.push(tile(px, sums))
+  }
+  out
+}
+
+# colour (r, g, b) in linear light, 0 to 1 a channel (render/palette.cul's),
+# and back to the nearest bytes
+fn linear((r, g, b)) {
+  (pal.to_linear(r), pal.to_linear(g), pal.to_linear(b))
+}
+
+fn from_linear((r, g, b)) {
+  (pal.from_linear(r), pal.from_linear(g), pal.from_linear(b))
+}
+
+# Linear colour `a` taken `t` (0 to 1) of the way to linear `b`, as bytes
+fn mixed_linear(a, b, t) {
+  let m = |i| a[i] + (b[i] - a[i]) * t
+  from_linear((m(0), m(1), m(2)))
+}
+
+let FAR_WALLS = STYLES
+  .map(|s| (s, shrink(tile_pixels(s), 1).pixels[0]))
+  .to_object()
+let FAR_ROOF = shrink(roof_pixels(), 1).pixels[0]
+
+# The colour a style's facade shrinks to, which a footprint or a box wears.
+fn far_wall(style) {
+  FAR_WALLS.get(style, nil) ?? shrink(tile_pixels(style), 1).pixels[0]
+}
+
+fn far_roof() {
+  FAR_ROOF
+}
+
+# How much of its colour a city roof keeps at each corner of its outline `p`
+# ([x0, y0, ...], world metres): a faint shading across a large roof
+# (facades.toml [roof] `vary`, `vary_m`), from values on a grid of `vary_m`
+# read between them bilinearly, so the corners of a roof close together keep
+# nearly the same and a roof of a block's size goes from light to dark. The
+# same at every distance: it is the corners'. The values of the grid's
+# points round the roof are drawn once for it.
+let ROOF_VARY = ART.roof.vary
+let VARY_M = ART.roof.vary_m
+let VARY_KEY = 386
+
+fn roof_shades(p) {
+  let (x0, x1, y0, y1) = poly.extent(p)
+  let cell = |v| to_long(Math.floor(v / VARY_M))
+  let (i0, j0) = (cell(x0), cell(y0))
+  # the grid's points from (i0, j0), a row of w at a time
+  let w = cell(x1) - i0 + 2
+  let at = range(w * (cell(y1) - j0 + 2))
+    .map(|k| counter.uniform(VARY_KEY, (i0 + k % w) * 1000003 + j0 + k / w))
+    .collect()
+  range(p.size() / 2).map(|c| {
+    let (gx, gy) = (p[2 * c] / VARY_M, p[2 * c + 1] / VARY_M)
+    let (ix, iy) = (to_long(Math.floor(gx)), to_long(Math.floor(gy)))
+    let (fx, fy) = (gx - ix, gy - iy)
+    let k = (iy - j0) * w + ix - i0
+    let v = (at[k] * (1.0 - fx) + at[k + 1] * fx) * (1.0 - fy) +
+      (at[k + w] * (1.0 - fx) + at[k + w + 1] * fx) * fy
+    1.0 + ROOF_VARY * (2.0 * v - 1.0)
+  }).collect()
+}
+
+# `roof_shades` at the one point (x, y)
+fn roof_shade(x, y) {
+  roof_shades([x, y])[0]
+}
+
+# --- colours ---------------------------------------------------------------------
+
+fn mul((r, g, b), (mr, mg, mb)) {
+  (r * mr / 255, g * mg / 255, b * mb / 255)
+}
+
+# Colour `a` taken `t` (0 to 1) of the way to `b`
+fn mix(a, b, t) {
+  let m = |i| to_long(Math.round(a[i] + (b[i] - a[i]) * t))
+  (m(0), m(1), m(2))
+}
+
+# a colour channel's value `v` as a byte, rounded
+fn byte(v) {
+  to_long(Math.clamp(Math.round(v), 0.0, 255.0))
+}
+
+fn scaled((r, g, b), k) {
+  (byte(r * k), byte(g * k), byte(b * k))
+}
+
+fn grey(k) {
+  let c = byte(255.0 * k)
+  (c, c, c)
+}
+
+# --- light -----------------------------------------------------------------------
+
+# What a face's colour is multiplied by in a light that leaves it as it is,
+# the day's sun's and sky's (render/art/daytime.toml)
+let NO_TINT = (1.0, 1.0, 1.0)
+# the kind Light.face takes for a one-colour face (Light.plain): no facade
+# style, so it keeps none of the sky in shade
+let PLAIN = 'plain'
+
+# What a style keeps of the light a wall in shade loses: glass reflects the
+# sky on every side (a style's `sky_keep`); the roof and the others, nothing.
+let SKY_KEEP = STYLES
+  .map(|s| (s, ART.style[s].get('sky_keep', 0.0)))
+  .to_object()
+
+# The share of its colour a face of `kind` keeps in shade: `shade_floor`,
+# and its `sky_keep` of the rest.
+fn floor_of(kind) {
+  let floor = ART.light.shade_floor
+  let keep = SKY_KEEP.get(kind, nil) ?? ADDED.get(kind, {}).get('sky_keep', 0.0)
+  floor + keep * (1.0 - floor)
+}
+
+# The share of its colour a face of `kind` (a style or 'roof') keeps at light
+# `t`, 0 to 1, in white light (the day's: Light.keep has it in the light's
+# colours). A face in shade keeps floor_of's.
+fn shade_k(kind, t) {
+  let lo = floor_of(kind)
+  lo + (1.0 - lo) * t
+}
+
+# The light the shade is baked from (render/daytime.cul makes it for a
+# flight's time): the sun at `azimuth` (degrees clockwise from north) and
+# `elevation` (degrees up), and the colours of the sun's light and of the
+# sky's, `sun` and `sky`, each the (r, g, b) a colour is multiplied by (0 to
+# 1). `shade` is how lit a face of unit normal (nx, ny, nz) is, 0 (away) to 1
+# (full): flat ground lands a little above the middle of the range whatever
+# the sun's height, and the light's colours dim it.
+#
+# A light whose sun gives none (a time after sunset) has its lamps on
+# (`lamps`, render/lamps.cul's lights), the one rule of when they are: with no
+# sun every face of a kind keeps the same of its colour whichever way it
+# faces, so the walls of a style with windows take it in their tile
+# (night_tile), its lit windows in their own colour, and their vertices only
+# the tint and the gradient. `shine` is the share of their light what gives
+# off light is drawn at, more than 0 and at most 1: its lit windows `shine`
+# of the way from the dark window to their light, and the lights drawn as
+# Scene's lines that share opaque over what is behind them (render/lamps.cul's
+# material), as the eye, used to a sky still light, sees the city's lights
+# fainter at twilight than in the dark of the night.
+class Light {
+  new(azimuth, elevation, *, @sun = NO_TINT, @sky = NO_TINT, @shine = 1.0) {
+    throw "facade: a light's shine of {@shine}, not more than 0 and at most 1" unless @shine >
+      0.0 &&
+      @shine <= 1.0
+    @lamps = @sun[0] <= 0.0 && @sun[1] <= 0.0 && @sun[2] <= 0.0
+    let a = azimuth * Math.pi / 180.0
+    let e = elevation * Math.pi / 180.0
+    @x = Math.sin(a) * Math.cos(e)
+    @y = Math.cos(a) * Math.cos(e)
+    @z = Math.sin(e)
+    @lo = @z - 0.45
+    @hi = @z + 0.3
+    # the colour each style with lit windows shrinks to in this light, lit
+    # windows and all (night_far); and of a wall with no dots, the dots'
+    # light too
+    let lit = styles().filter(|st| @lamps && lamps.window_role(st) != nil)
+    @glow = lit.map(|st| (st, night_far(st, self))).to_object()
+    @bare = lit
+      .map(|st| (st, night_far(st, self, more: lamps.look().windows.far.light)))
+      .to_object()
+  }
+
+  # Whether a face of `kind` glows: a style with windows, at a time with
+  # lamps. Its colour is in its tile (textured) or its far colour (night_far):
+  # the light is not laid over it again.
+  glows(kind) {
+    @glow.has(kind)
+  }
+
+  # The share of a face of `kind`'s light that is its own (its lit windows'
+  # `shine`, 0 where it does not glow): that much of its tint and its
+  # gradient it does not take (lifted), a lamp's light being its own colour,
+  # not its wall's, and lit as much at a wall's foot as at its top.
+  own(kind) {
+    self.glows(kind) ? @shine : 0.0
+  }
+
+  shade(nx, ny, nz) {
+    self.lit(nx * @x + ny * @y + nz * @z)
+  }
+
+  # How lit a face is whose unit normal meets the way to the sun at cosine
+  # `c` (shade's, the dot product worked out by the caller in any axes)
+  lit(c) {
+    Math.clamp((c - @lo) / (@hi - @lo), 0.0, 1.0)
+  }
+
+  # The share of its colour, (r, g, b), a face of `kind` (a style, 'roof',
+  # 'ground'; any other, a landmark's one colour, keeps none of the sky) keeps
+  # lit `t` (shade): of shade_k's, the part a face in shade keeps in the sky's
+  # light and the rest in the sun's. In white light, shade_k's to the bit.
+  keep(kind, t) {
+    let lo = floor_of(kind)
+    let lit = (1.0 - lo) * t
+    let (sr, sg, sb) = @sun
+    let (kr, kg, kb) = @sky
+    (kr * lo + sr * lit, kg * lo + sg * lit, kb * lo + sb * lit)
+  }
+
+  # One face's colour before the building's tint, for `kind` lit `lit`
+  # (shade): a grey where a texture supplies the colour (close up), else
+  # `far`, the colour the texture shrinks to, either in the light's colours.
+  # The one rule of the near walls, the far walls, the roofs, the boxes, the
+  # landmarks and the ground. `more`, as `plain`'s, light of other sources
+  # added to the time's (a landmark's floodlights). `dots`: whether the lit
+  # windows' dots afar stand on a far wall that glows (lamps.dots_on), or its
+  # colour carries their light too.
+  face(kind, far, lit, textured, more = nil, *, dots = true) {
+    if self.glows(kind) {
+      return textured ? WHITE : dots ? @glow[kind] : @bare[kind]
+    }
+    mut (r, g, b) = self.keep(kind, lit)
+    if more != nil {
+      r += more[0]
+      g += more[1]
+      b += more[2]
+    }
+    textured
+      ? (byte(255.0 * r), byte(255.0 * g), byte(255.0 * b))
+      : (byte(far[0] * r), byte(far[1] * g), byte(far[2] * b))
+  }
+
+  # A one-colour face's colour (a landmark's part, the aircraft's), (r, g,
+  # b) `rgb` lit `lit`: no facade style, so it keeps none of the sky in shade.
+  # `more`, (r, g, b) shares of its colour, is light of other sources added
+  # to the time's (the aircraft's at night: the city's from below, its own
+  # lights'; render/aircraft.cul)
+  plain(rgb, lit, more = nil) {
+    self.face(PLAIN, rgb, lit, false, more)
+  }
+
+  # face(kind, nil, t, true) as a function of `t`, the terms that do not
+  # change worked out once and in keep's order (the same bytes): for the
+  # many vertices of a mesh of one kind (render/ground.cul's colours).
+  greys(kind) {
+    let lo = floor_of(kind)
+    let rest = 1.0 - lo
+    let (sr, sg, sb) = @sun
+    let (kr, kg, kb) = @sky
+    let (ar, ag, ab) = (kr * lo, kg * lo, kb * lo)
+    |t| {
+      let lit = rest * t
+      (
+        byte(255.0 * (ar + sr * lit)),
+        byte(255.0 * (ag + sg * lit)),
+        byte(255.0 * (ab + sb * lit)),
+      )
+    }
+  }
+
+  # Colour `c` (r, g, b) in the light a share `t` of the way from the sky's,
+  # taken `gain` times as strong (no more than white's), to the sun's (a
+  # cloud's tones: render/cloudscape.cul): as it is in white light.
+  tinted(c, t, gain = 1.0) {
+    let ch = |i| {
+      let sky = Math.min(@sky[i] * gain, 1.0)
+      byte(c[i] * (sky + (@sun[i] - sky) * t))
+    }
+    (ch(0), ch(1), ch(2))
+  }
+
+  # What a surface drawn without a shade of its own (a runway's paint, a
+  # taxiway) is multiplied by, (r, g, b) bytes: flat ground's colour in this
+  # light over its grey in white light, so it goes with the time of day as
+  # the ground beside it does. White in white light.
+  flat() {
+    let t = self.shade(0.0, 0.0, 1.0)
+    let k = shade_k('ground', t)
+    let (r, g, b) = self.keep('ground', t)
+    (byte(255.0 * r / k), byte(255.0 * g / k), byte(255.0 * b / k))
+  }
+
+  # What a shadow cast on ground of unit normal (nx, ny, nz) multiplies it
+  # by, (r, g, b) bytes: what the ground keeps out of the sun over what it
+  # keeps in it, lit as its slope is, so a shadow darkens as the scenery's
+  # own shade does (and not at all on a slope already turned from the sun).
+  # Nil with no sun.
+  shadowed(nx = 0.0, ny = 0.0, nz = 1.0) {
+    return nil if @lamps
+    let (sr, sg, sb) = self.keep('ground', self.shade(nx, ny, nz))
+    let (kr, kg, kb) = self.keep('ground', 0.0)
+    let k = |a, b| byte(255.0 * Math.min(a / Math.max(b, 1.0e-6), 1.0))
+    (k(kr, sr), k(kg, sg), k(kb, sb))
+  }
+}
+
+# the share of a wall's colour in full light that a 200 m box's faces take (see
+# `flat_box` in facades.toml)
+let FLAT_BOX_K = ART.light.flat_box
+
+# --- the windows at night ----------------------------------------------------------
+
+# The tile of `style` at a time with lamps, in `light` (a facade.Light with
+# lamps): render/art/lights.toml's [windows] `bays` x `bays` of its tile, each
+# pixel in the light (the same on every face, there being no sun), but the
+# windows of a lit bay (lamps.lit_bays), which give off their own colour, the
+# light of its own (lamps.light_of), `glow` of the way to it from the dark
+# window (1: all of it), and its mullions between them (mullions_of), which
+# catch [windows] `mullion` of that. A building's walls start at a bay of their own in it (render/city.cul), so which of its
+# windows are lit is its own. Its walls' vertices multiply the tile by the
+# building's tint and the wall's gradient (wall_colours), lit windows and all:
+# a building's light takes a little of its own colour, never the time's light.
+fn night_tile(style, light, *, glow = 1.0, close = false) {
+  laid({
+    kinds: bay_kinds(style, light, glow),
+    grid: bay_grid(style, close:),
+    across: lamps.look().windows.bays,
+  })
+}
+
+# The kinds of bay of `style`'s night tile in `light`, a tile each, its lit
+# windows `glow` of the way to their light: dark first, then lit by each of
+# lamps.look().window_lights in turn (with `lit` false, the dark alone)
+fn bay_kinds(style, light, glow, *, lit = true) {
+  let t = tile_pixels(style)
+  let window = windows_of(style)
+  let mullion = mullions_of(window, t.px)
+  let dark = t.pixels.map(|c| in_dark(c, style, light))
+  let shine = glow * light.shine
+  let lit_by = |colour| iota(dark.size()).map(|k| window[k]
+    ? lit_window(dark[k], shine, colour)
+    : mullion[k]
+      ? lit_window(dark[k], shine * lamps.look().windows.mullion, colour)
+      : dark[k])
+  [tile(t.px, dark)] +
+    (lit
+      ? lamps.look().window_lights.map(|l| tile(t.px, lit_by(l.colour)))
+      : [])
+}
+
+# Each bay's kind (bay_kinds') in `style`'s night tile: of bay i of row j at
+# i + j * lamps.look().windows.bays, 0 when it is dark, 1 + its light when it is lit; with
+# `lit` false, every bay dark
+fn bay_grid(style, *, lit = true, close = false) {
+  let on = lit ? lamps.lit_bays(style, close:) : Set()
+  iota(lamps.look().windows.bays *
+    lamps.look().windows.bays).map(|n| on.contains(n)
+    ? 1 + lamps.light_of(style, n)
+    : 0)
+}
+
+# Where each bay of a laid tile `l` goes, in its pixels: (its kind, x0, y0).
+# A laid tile is {kinds, grid, across}: `across` bays a side, each the tile
+# of its kind of `kinds` that `grid` gives it, bay i of row j at
+# i + j * across.
+fn placed(l) {
+  let bay = l.kinds[0].px
+  l.grid.enumerate().map(fn ((n, kind)) {
+    (kind, (n % l.across) * bay, (n / l.across) * bay)
+  }).collect()
+}
+
+# A laid tile (placed's) as a tile
+fn laid(l) {
+  let bay = l.kinds[0].px
+  let px = bay * l.across
+  let pixels = repeat(px * px, nil)
+  for (kind, x0, y0) in placed(l) {
+    let from = l.kinds[kind].pixels
+    for y in 0..bay {
+      for x in 0..bay {
+        pixels[(y0 + y) * px + x0 + x] = from[y * bay + x]
+      }
+    }
+  }
+  tile(px, pixels)
+}
+
+# Whether each pixel of `style`'s tile, row by row, is a window (its role is
+# render/art/lights.toml's for the style)
+fn windows_of(style) {
+  let role = lamps.window_role(style)
+  rows_of(style).flat_map(|row| range(row.size())
+    .collect()
+    .map(|x| row.slice(x, x + 1) == role))
+}
+
+# Whether each pixel of a tile `px` a side whose windows are `window`
+# (windows_of's) is a mullion: no window itself, but between two of the
+# tile's window pixels along its row. Between two lit panes it is about a
+# pixel wide from some 200 m off, and dark, it would swing between filling a
+# pixel and straddling two as the eye moves, a strong blink against their
+# light; catching some of it, it swings less.
+fn mullions_of(window, px) {
+  range(window.size()).collect().map(fn (k) {
+    let x = k % px
+    !window[k] && x > 0 && x < px - 1 && window[k - 1] && window[k + 1]
+  })
+}
+
+# The light a lit bay of `style` gives, in square metres of its lit
+# windows' light: its window pixels' share of its tile (a bay TILE_M a side)
+# and its mullions' at [windows] `mullion`, as night_far lights them
+fn lit_m2(style) {
+  let t = tile_pixels(style)
+  let window = windows_of(style)
+  let mullion = mullions_of(window, t.px)
+  let panes = window.filter(|w| w).size() * 1.0
+  let mullions = mullion.filter(|m| m).size() * lamps.look().windows.mullion
+  (panes + mullions) / t.pixels.size() * TILE_M * TILE_M
+}
+
+# colour `c` of `style`'s tile in `light`, a light with lamps: the same on
+# every face, there being no sun
+fn in_dark((r, g, b), style, light) {
+  let (kr, kg, kb) = light.keep(style, 0.0)
+  (byte(r * kr), byte(g * kg), byte(b * kb))
+}
+
+# A lit window over dark pixel `c`: `glow` of the way to its light's
+# `colour`, in linear light
+fn lit_window(c, glow, colour) {
+  pal.mix(c, colour, glow)
+}
+
+# The levels of `style`'s night tile in `light`, the mipmaps its walls take:
+# the mean of the tile lit close up (mean_sums), and from a pixel a bay its
+# lit windows' light sparkled (night_bays), as much as a far wall's and its
+# dots' (night_far, render/window_dots.cul).
+fn night_levels(style, light) {
+  night_bays(style, light).map(laid)
+}
+
+# night_levels as laid tiles (placed's), which are a few kinds of bay, so a
+# game makes each level's kinds as images and copies them into it a bay at
+# a time (render/buildings.cul) rather than setting each pixel: while a bay
+# is more than a pixel, the kinds' own levels laid out as the tile's bays
+# are close up (a mean of a block of the tile is of one bay, the blocks
+# being as the bays are, powers of two), with as many more of its windows
+# lit as the dots afar add light (lamps.lit_bays' `close`); at a pixel a
+# bay, its lit windows' light and the dots' gathered into some of the bays
+# lit afar (sparkled), those lit whole; below that, the means of that, each
+# laid out alone. With `lit` false, its windows all dark: the walls with
+# the lights that shine of themselves hidden (render/buildings.cul's lit).
+fn night_bays(style, light, *, lit = true) {
+  let across = lamps.look().windows.bays
+  let close = bay_grid(style, lit:, close: true)
+  # each kind's levels in linear light, to a pixel a bay
+  let kinds = bay_kinds(style, light, 1.0, lit:).map(mean_sums)
+  let bytes = |t| tile(t.px, t.pixels.map(from_linear))
+  let near = iota(kinds[0].size() - 1).map(|k| {
+    kinds: kinds.map(|levels| bytes(levels[k])),
+    grid: close,
+    across,
+  })
+  let (bays, colours) = sparkled(
+    style,
+    light,
+    bay_grid(style, lit:),
+    kinds.map(|levels| levels[-1].pixels[0]),
+  )
+  let whole = linear_means(across, bays.map(|kind| colours[kind]))
+  near +
+    [{kinds: colours.map(|c| tile(1, [from_linear(c)])), grid: bays, across}] +
+    whole.slice(1, whole.size()).map(|t| {kinds: [bytes(t)], grid: [0], across: 1})
+}
+
+# The stream that picks the bays a lit tile's light is gathered into
+let SPARKLE = 0x5b1a3c
+
+# A night tile's bays a pixel each, those of `grid` (bay_grid's) of
+# `style`'s, `means` its kinds' (bay_kinds') colours in linear light, with
+# its lit windows' light gathered into some of them, as a far wall's is
+# into its dots (render/window_dots.cul): of each light's lit bays as many
+# lit whole in its colour as hold their windows' light and
+# [windows.far]'s `light` of it again, the others dark (all of them lit
+# where that is more than they hold: a glass wall's). A wall a bay to the
+# pixel then sparkles with as much light as a far one with its dots, not
+# glows evenly with half of it. -> (the bays' kinds, the kinds' colours in
+# linear light: the dark bay's, then each light's whole)
+fn sparkled(style, light, grid, means) {
+  let lk = lamps.look()
+  let gain = 1.0 + lk.windows.far.light
+  let dark = means[0]
+  let whole = lk.window_lights.map(|l| linear(lit_window(
+    from_linear(dark),
+    light.shine,
+    l.colour,
+  )))
+  let lum = |c| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+  let out = repeat(grid.size(), 0)
+  for i in 0..whole.size() {
+    let lit = iota(grid.size()).filter(|b| grid[b] == 1 + i)
+    continue if lit.empty()
+    let share = gain * (lum(means[1 + i]) - lum(dark)) / (lum(whole[i]) - lum(dark))
+    let bright = to_long(Math.round(Math.min(1.0, share) * lit.size()))
+    for k, b in lit.sorted_by(|x| counter.uniform(SPARKLE, x)).enumerate() {
+      out[b] = k < bright ? 1 + i : 0
+    }
+  }
+  (out, [dark] + whole)
+}
+
+# The colour `style`'s walls in `light` shrink to: the mean in linear light
+# (mean_sums) of its night tile, its lit windows' light whole (the far
+# windows' dots add more, render/window_dots.cul), and `more` of it again
+# (where no dots add it), worked out over a bay: a pixel of its windows is
+# each light by the share of the tile's bays lit in it, a pixel of its
+# mullions (mullions_of) [windows] `mullion` of that.
+fn night_far(style, light, *, more = 0.0) {
+  let t = tile_pixels(style)
+  let window = windows_of(style)
+  let mullion = mullions_of(window, t.px)
+  let lk = lamps.look()
+  let bays = lk.windows.bays * lk.windows.bays * 1.0
+  let share = repeat(lk.window_lights.size(), 0.0)
+  for n in lamps.lit_bays(style) {
+    share[lamps.light_of(style, n)] += 1.0 / bays
+  }
+  mut (r, g, b) = (0.0, 0.0, 0.0)
+  for k in 0..t.pixels.size() {
+    let dark = in_dark(t.pixels[k], style, light)
+    let d = linear(dark)
+    mut c = d
+    if window[k] || mullion[k] {
+      let glow = light.shine *
+        (window[k] ? 1.0 : lk.windows.mullion)
+      for i, l in lk.window_lights.enumerate() {
+        continue if share[i] == 0.0
+        let lit = linear(lit_window(dark, glow, l.colour))
+        let s = share[i] * (1.0 + more)
+        c = (
+          c[0] + (lit[0] - d[0]) * s,
+          c[1] + (lit[1] - d[1]) * s,
+          c[2] + (lit[2] - d[2]) * s,
+        )
+      }
+    }
+    r += c[0]
+    g += c[1]
+    b += c[2]
+  }
+  let n = t.pixels.size() * 1.0
+  from_linear((r / n, g / n, b / n))
+}
+
+# The bay a wall of building `b` starts at in its style's night_tile, across
+# and down: a building's own, whole bays.
+fn night_offset(b) {
+  let bays = lamps.look().windows.bays
+  let bay = |n| Math.floor(counter.uniform(hash_of(b), n) * bays)
+  (bay(7), bay(8))
+}
+
+# --- a building ------------------------------------------------------------------
+
+# the building's own stable number: the same wherever and whenever it is drawn
+fn hash_of(b) {
+  b.bin * 2654435761 & 0xFFFFFFFF
+}
+
+# Its height in metres: the data's, else its floors', else a low house's.
+fn height_of(b) {
+  b.height > 0.0 ? b.height : b.floors > 0 ? b.floors * 3.6 : 10.0
+}
+
+# Its floors: whole, as the facade's tiles stack (the wall is rounded up or
+# down to a floor's height).
+fn floors_of(b) {
+  Math.max(1, to_long(Math.round(height_of(b) / TILE_M)))
+}
+
+# Its roof as the city draws it, metres over its ground: its whole floors
+# (render/city.cul's shell), or a house's ridge, about its height (its eaves
+# its height less the gable's rise, rounded to floors, the rise over them).
+# The buildings the aircraft meets stand to it (tools/solids.cul); an
+# obstruction light, on no house, over its whole floors (render/
+# obstruction.cul).
+fn roof_of(b) {
+  is_house(b) ? height_of(b) : floors_of(b) * TILE_M
+}
+
+# What of it stands off the ground (facades.toml [raised]): nil when it stands
+# on the ground, else {under, slab}: its underside's metres over its ground,
+# under its roof (`roof_of`), and whether it is a canopy's slab, with no walls
+# (else a skybridge's top floor, walled as any building).
+let RAISED = ART.raised
+fn raised(b) {
+  # by its code first: nearly every building has neither, and its roof is
+  # not asked for
+  let canopy = RAISED.canopy.contains(b.code)
+  return nil if !canopy && !RAISED.skybridge.contains(b.code)
+  let roof = roof_of(b)
+  cond {
+    canopy => {under: Math.max(roof - RAISED.slab_m, 0.0), slab: true},
+    RAISED.skybridge.contains(b.code) &&
+      roof > TILE_M => {under: roof - TILE_M, slab: false},
+    _ => nil,
+  }
+}
+
+# Whether it is a house (facades.toml [house]): a one or two family building
+# low enough, built in the house style under a gable roof.
+let HOUSE = ART.house
+fn is_house(b) {
+  HOUSE.classes.contains(to_string(b.class)) && height_of(b) <= HOUSE.max_m
+}
+
+# The airports' buildings (facades.toml [airport]); NAMED, the style each
+# building named takes, by its number.
+let AIRPORT = ART.airport
+let NAMED = AIRPORT
+  .named
+  .keys()
+  .flat_map(|style| AIRPORT.named[style].map(|bin| (bin, style)))
+  .to_object()
+
+# The brick a low building stands in: one of facades.toml's [brick] styles by
+# their shares, from a stream of the building's own number apart from the
+# draws of its style and its tint.
+let BRICKS = ART.brick.shares
+fn brick_of(b) {
+  counter.weighted(counter.draw(hash_of(b), 0xB121C), BRICKS, |s| s.share).style
+}
+
+# Which style it is built in: a building facades.toml's [airport] names in
+# the style it names; a house in the house style; one of an airport's own
+# uses on its grounds in the grounds' style (a hangar); tall towers are
+# glass or stone, the rest by the decade it went up (stone before the war,
+# concrete ribbons after it, glass from 1980), low ones brick (`brick_of`)
+# unless they are shops, factories or garages; a stable hash gives each
+# street some variety. MapPLUTO's land use: 5 commercial, 6 industrial, 7
+# transport and utility, 10 parking.
+fn style_of(b) {
+  let named = NAMED.get(b.bin, nil)
+  return named if named != nil
+  return 'house' if is_house(b)
+  return AIRPORT.grounds if AIRPORT.own_uses.contains(b.use) &&
+    grounds.building_on_grounds(b.pts)
+  let h = height_of(b)
+  let r = hash_of(b) >> 8
+  let year = b.year
+  cond {
+    h > 120.0 => r % 3 == 0 ? 'office' : 'glass',
+    h > 40.0 && year == 0 => ['office', 'ribbon', 'glass'][r % 3],
+    h > 40.0 && year < 1945 => 'office',
+    h > 40.0 && year < 1980 => 'ribbon',
+    h > 40.0 => r % 4 == 0 ? 'office' : 'glass',
+    [6, 7, 10].contains(b.use) || b.use == 5 && year >= 1945 => 'ribbon',
+    _ => r % 5 == 0 ? 'ribbon' : brick_of(b),
+  }
+}
+
+# The colour the building is multiplied by at every distance, walls and roof:
+# one of the style's material families, with a little brightness and hue of
+# its own, all from the building's hash. `amount` 0 is white (no tint).
+fn tint(b, style, amount = 1.0) {
+  return WHITE if amount <= 0.0
+  let h = hash_of(b)
+  let fams = style_def(style).tints
+  let (fr, fg, fb) = to_tuple(fams[(h >> 8) % fams.size()])
+  let k = 1.0 - amount * ART.tint.bright_jitter * ((h >> 16 & 255) / 255.0)
+  # a little hue within the family: each channel moves on its own by up to
+  # hue_jitter, from a second hash (zero on average)
+  let h2 = h * 2246822519 & 0xFFFFFFFF
+  let j = |shift| 1.0 +
+    amount * ART.tint.hue_jitter * (2.0 * ((h2 >> shift & 255) / 255.0) - 1.0)
+  let f = |c, shift| Math.min(
+    255,
+    to_long(Math.round((255.0 - amount * (255.0 - c)) * k * j(shift))),
+  )
+  (f(fr, 8), f(fg, 16), f(fb, 24))
+}
+
+# The colour of `style`'s plain flat roof (facades.toml's `roof`, a palette
+# index), or nil when its flat roof wears the roof's tile (the city's stone).
+# An airport's roofs, metal and membranes, are plain and light, so that from
+# above they stand out of the city's warm roofs: a colour the stone's tile
+# could only be darkened toward, not lifted to.
+let PLAIN_ROOFS = STYLES
+  .filter(|s| ART.style[s].has('roof'))
+  .map(|s| (s, pal.rgb(ART.style[s].roof)))
+  .to_object()
+fn plain_roof(style) {
+  PLAIN_ROOFS.get(style, nil) ??
+    (ADDED.get(style, {}).has('roof') ? pal.rgb(ADDED[style].roof) : nil)
+}
+
+# Tint family `i` of `style` whole, as a landmark wears it (a building of the
+# city takes one by its hash, with its own jitter: `tint`).
+# `amount` scales it as `tint` does (0 for white).
+fn family(style, i, amount = 1.0) {
+  mix(WHITE, style_def(style).tints[i], amount)
+}
+
+# The colour of a wall's three heights (its foot, its 12 m, its top) for a
+# base colour `base` (a grey close up, where the texture supplies the colour;
+# the far colour of the style farther) and the building's tint, `own` of its
+# light its own (Light's own: that share of the tint and the gradient not
+# taken).
+fn wall_colours(base, t, own = 0.0) {
+  let c = mul(base, lifted(t, own))
+  (mul(c, lifted(FOOT, own)), mul(c, lifted(MID, own)), mul(c, lifted(TOP, own)))
+}
+
+# Colour `c`, as one a face is multiplied by (a tint, a gradient's), `own`
+# of the way to white: the share of the face's light that is its own does
+# not take it (Light's own)
+fn lifted(c, own) {
+  own <= 0.0 ? c : mix(c, WHITE, own)
+}
+
+# --- the styles of the player's packages ---------------------------------------
+
+export {use_styles, style_def, is_style, styles, rows_of, laid, linear, from_linear, lifted, PLAIN, NAMED, STYLES, TILE_M, DOTS, FAR_DOTS_M, day_levels, stones_of, scrambled, dotted, hash_of, roof_shade, roof_shades, ROOF_VARY, ANISOTROPY, night_tile, night_levels, night_bays, placed, night_far, windows_of, mullions_of, lit_m2, in_dark, lit_window, night_offset, ROOF_M, ROOFTOP, FOOT_M, FOOT, MID, TOP, WHITE, tile_pixels, roof_pixels, mode_levels, mean_sums, mixed_linear, far_wall, far_roof, mul, scaled, grey, byte, NO_TINT, Light, shade_k, FLAT_BOX_K, mix, height_of, floors_of, roof_of, raised, RAISED, is_house, HOUSE, BRICKS, brick_of, style_of, tint, plain_roof, family, wall_colours}

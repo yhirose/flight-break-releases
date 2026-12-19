@@ -1,0 +1,259 @@
+# High-wing trainer (C172 class). Textbook starting values, to be tuned
+# against the class's performance targets:
+# tests/sim/test_performance.cul checks them.
+# Units: SI, radians. Control commands are -1..1 (throttle, brake 0..1).
+# Signs follow the body frame (x forward, y right, z down):
+#   +elevator nose up, +aileron roll right, +rudder nose right.
+
+name = "trainer"
+
+[mass]
+mass = 1043.0          # kg, max gross
+ixx = 1285.0           # kg m^2
+iyy = 1825.0
+izz = 2667.0
+
+[geometry]
+wing_area = 16.2       # m^2
+span = 11.0            # m
+chord = 1.49           # m
+wing_z = -1.0          # wing height above the CG, body z (m)
+
+[lift]
+cl0 = 0.31
+cl_alpha = 5.143       # per rad
+cl_q = 3.9             # per (q c / 2V)
+alpha_stall = 0.28     # rad, flaps up
+alpha_stall_flap = -0.04  # change of the stall angle at full flap (rad)
+stall_sharpness = 40.0 # 1/rad, width of the blend into the post-stall curve
+post_stall_cl = 1.0    # flat-plate CL = this * sin(2 alpha)
+flap_cl = 0.70         # CL added at full flap
+ground_effect_cl = 0.2   # CL gain per unit of the ground influence coefficient (fdm.cul)
+
+[drag]
+cd0 = 0.029
+induced_k = 0.058      # 1 / (pi e AR)
+flap_cd = 0.040        # at full flap
+beta_cd = 0.17         # per rad^2
+post_stall_cd = 1.3    # flat-plate CD = this * sin(alpha)^2
+
+[side]
+cy_beta = -0.31
+cy_rudder = -0.05      # per command
+
+[pitch]
+cm0 = 0.04
+cm_alpha = -0.89
+cm_q = -12.4
+cm_elevator = 0.45     # per command
+cm_trim = 0.20         # per command
+cm_flap = 0.02         # at full flap
+
+# Roll and yaw: the derivatives the literature gives a C172/C182 at cruise
+# (Roskam's, as JSBSim's c172p carries them: Clb -0.092, Clp -0.484, Cnb
+# 0.059, Cnp -0.028, Cnr -0.094 per rad and per p b/2V), this table within
+# 11% of each. Copied from none: they check the order
+# only.
+[roll]
+cl_beta = -0.089
+cl_p = -0.47
+cl_r = 0.096
+# Full aileron rolls at a helix angle p b/2V of 0.08 to 0.09: NASA TN
+# D-3726 (1966) flight-tested seven light singles at about 0.07 and asks
+# for that order (tests/sim/test_performance.cul "8 adverse yaw")
+cl_aileron = 0.046     # per command
+cl_rudder = -0.004     # per command
+
+[yaw]
+cn_beta = 0.065
+cn_r = -0.099
+cn_p = -0.03
+# Adverse yaw, per command: 0.035 of the aileron's rolling moment. JSBSim's
+# c172p has Cnda -0.0053 against Clda 0.229 per rad (0.023), and Roskam's
+# method for a C172 (PyFME's cessna_172.py) about 0.03 to 0.05 at a cruise
+# angle of attack. It grows with the lift in the air; held at the cruise's,
+# a full aileron roll from level slips at most 9 deg at 80 KIAS and 11 deg
+# at 60 KIAS full flap, where NASA TN D-3726's pilots found 8 satisfactory
+# and 13 excessive
+cn_aileron = -0.0016
+cn_beta_fin = 0.10     # the fin's own cn_beta: the fuselage takes some 0.035 back
+cn_rudder = 0.018      # per command
+
+[engine]
+kind = "piston"
+# Full throttle makes this much at sea level at rpm_power, and the torque is
+# the same at any rpm (the power follows the rpm): 119 kW at 2400 rpm is the
+# 180 hp the engine is rated for at 2700.
+power = 119000.0       # W
+rpm_power = 2400.0
+prop_efficiency = 0.745 # at speed; the thrust curve joins it to static_thrust
+static_thrust = 2200.0 # N, standing still at full power
+prop_drag_area = 0.32  # m^2 of drag from a windmilling prop at idle
+# What the propeller turns at where the table cannot say: standing still at
+# full throttle (the POH's static run-up, 2300 to 2400) and idling on the
+# ground. The propeller's torque coefficient is set from these two.
+static_rpm = 2350.0
+rpm_idle = 800.0
+rpm_max = 2700.0       # the redline: what the instruments scale to
+rpm_tau = 0.4          # s
+thrust_z = 0.0         # m below the CG: the thrust line runs through it (as the coefficients were fitted)
+# What the cockpit hears its periods by (sim/sound.cul): the C172S's
+# Lycoming IO-360 is a four-cylinder four-stroke that turns the propeller
+# directly (the POH, section 1)
+cylinders = 4
+gear_ratio = 1.0       # the crankshaft's revolutions to each of the propeller's
+
+# Left-turning tendencies of a propeller turning clockwise seen from the
+# cockpit (engine.cul, PistonProp.run). No rudder trim: the rigging below balances
+# them in cruise, and the pilot holds right rudder in the climb.
+[propeller]
+diameter = 1.9         # m
+blades = 2             # the C172S's fixed-pitch McCauley (the POH, section 1)
+clockwise = true       # seen from the cockpit, as a Lycoming turns it
+torque_roll = 0.12     # share of the engine's torque left to roll the airframe: the swirl
+                       # on the wing rolls it back (ball centred, a climb wants ~no aileron)
+# the slipstream, some 0.7 of the disc's 1.9 m across behind it, over
+# about 0.4 of the stabilizer's 3.4 m span and of the fin's height
+tail_in_slipstream = 0.4  # share of the elevator and the rudder in the slipstream (engine.cul)
+# The swirl the wing has not taken back where the slipstream meets the fin
+# (engine.cul): the wing takes back 0.88 of the torque's roll from what
+# passes over it, not from what passes over the fuselage to the fin, which
+# is taken as standing wholly above the slipstream's axis. Set so that
+# right rudder centres the ball in a full-power climb (5 to 20%)
+swirl_at_fin = 0.5     # the torque's swirl left at the fin, on a fin above the axis
+p_factor = 5.5         # m of thrust-line shift per unit of inflow ratio (w / tip speed)
+# The torque the propeller takes, as a share of what it takes standing still
+# at the same rpm, against the advance ratio J = V / (n D): 1 + j1 J + j2 J^2.
+# It falls away as the airflow along the disc grows (and j2 < 0 lets the
+# prop drive the engine when it is fast enough), which is what turns a
+# closed throttle into 1000 rpm and more in a glide.
+torque_j1 = 0.2
+torque_j2 = -0.6
+
+# Fixed tabs, set on the ground so cruise needs no rudder and no aileron.
+[rigging]
+cn0 = 0.00071          # yaw coefficient, nose right (the fin's offset)
+cl0 = 0.000120         # roll coefficient, right wing down (the aileron tab)
+
+[flaps]
+detents = [0.0, 10.0, 20.0, 30.0]  # degrees
+labels = ['UP', '10', '20', 'FULL']  # the stages as the cockpit names them, for the HUD
+full = 30.0
+rate = 4.3             # degrees per second
+
+# Contact points in the body frame (m from the CG, z down).
+# Wheels carry a spring, a damper and tyre friction; the others only report
+# a strike, with a stiff spring so the state stays finite.
+[[contacts]]
+name = "nose"
+pos = [1.0, 0.0, 1.15]
+wheel = true
+steer = 0.17           # rad at full rudder
+spring = 45000.0       # N/m
+# N s/m. The nose leg is an oil and air strut (oleo), unlike the spring-steel
+# mains: about 0.75 of critical for the ~370 kg it carries, so the nose
+# settles within a few seconds of a stop instead of bobbing for ten
+damper = 6000.0
+brake = false
+
+[[contacts]]
+name = "left main"
+pos = [-0.55, -1.25, 1.15]
+wheel = true
+steer = 0.0
+spring = 50000.0
+damper = 1500.0        # N s/m (spring-steel legs ring: a hard landing bounces)
+brake = true
+
+[[contacts]]
+name = "right main"
+pos = [-0.55, 1.25, 1.15]
+wheel = true
+steer = 0.0
+spring = 50000.0
+damper = 1500.0
+brake = true
+
+[[contacts]]
+name = "tail"
+pos = [-4.6, 0.0, 0.2]
+wheel = false
+
+[[contacts]]
+name = "prop"
+pos = [1.9, 0.0, 0.75]
+wheel = false
+
+[[contacts]]
+name = "left wingtip"
+pos = [-0.3, -5.5, -1.0]
+wheel = false
+
+[[contacts]]
+name = "right wingtip"
+pos = [-0.3, 5.5, -1.0]
+wheel = false
+
+[tyres]
+roll = 0.02
+brake = 0.35           # added to roll on the braked mains at full brakes; fitted to the landing roll (tests/sim/test_performance.cul)
+lateral = 0.8
+stiffness = 300000.0   # N/m, contact patch deflection (with relaxation: ~45 kN/rad cornering)
+damping = 5000.0       # N s/m
+relaxation = 0.15      # m rolled for a side deflection to relax
+max_compression = 0.35 # m, beyond this the gear is damaged
+
+[structure]
+spring = 200000.0      # for strike points
+damper = 20000.0
+friction = 0.5
+unload = 0.05          # spring fraction while unloading: structure crushes
+slip_speed = 0.3       # m/s over which scraping friction rises to its full value
+crash_fpm = 1200.0     # a touchdown this fast, or any part hitting the ground this fast, wrecks the aircraft (the gear is fully compressed)
+
+# What a pilot, human or machine, flies this aircraft by (pilots/).
+[pilot]
+approach_kt = 60.0     # KIAS, the speed the final is flown at. Also the speed the inner loops' gains are scaled from
+approach_per_vs0 = 1.3 # approach_kt over VS0, the stall at full flap (the ACS's when the POH gives none; tests/sim/test_performance.cul checks it against the model's)
+# The landing (sim/landing_target.cul): held off to touch down at the stall,
+# and no faster than 1.1 VS0, the FAA's line between a normal landing and a
+# reason to go around (On Landings, Part II, FAA-P-8740-49: 10% faster
+# lengthens the roll 21%). The handbook, the ACS and AC 23-8C give no ratio;
+# nor do they add any for a steady crosswind (the handbook lands faster
+# only in gusts and turbulence)
+touch_per_vs0 = 1.0
+fast_per_vs0 = 1.1
+flare_aim_m = 0.1      # the flare's sink aimed to vanish with the wheels "a few inches" above the runway: the hold-off
+alpha_max_deg = 9.0    # the autopilot's climbs and descents stop here: short of the stall warning (o.stall 0.05) at any flap setting. The scripted bot's climb-rate holds stop here too with less flap, and at full flap at the warning's own angle, less a lull's margin in turbulent air (sim/landing_target.cul); its go-around stops at that angle, the lowest of any flap, whatever the flap
+takeoff_flaps = 0      # the flap stage (index into [flaps] detents) the takeoff is flown with
+rotate_kt = 55.0       # KIAS, where the takeoff rotation begins
+initial_climb_kt = 74.0 # KIAS, the climb after takeoff up to 400 ft (VY)
+climb_kt = 74.0        # KIAS, and above it
+cruise_kt = 100.0      # KIAS, the scripted bot's speed between the climb and the final
+final_kt = [80.0, 70.0] # KIAS, the final at flap stages 1 and 2, before the last 500 ft at full flap and approach_kt
+rotate_deg = 8.0       # the takeoff rotation's pitch
+rotate_dps = 3.0       # and its nose-up rate (the FAA teaches this for jets; none is published for light aircraft)
+nose_down_dps = 2.0    # the nose lowered after touchdown
+bank_max_deg = 25.0    # the autopilot's bank limit
+roll_dps = 5.0         # deg/s, the most the bank the bot and the autopilot pick moves at as they roll to it (pilots/attitude.cul roll_to; a roll off it is taken back at the bank loop's pace): asked all at once, the jet rolled 4 deg past its limit
+climb_fpm = 300.0      # the autopilot's rate toward a new altitude: one it climbs at its cruise speed with power to spare, some 0.8 of the full power climb there at 3000 ft (383 fpm), rounded down to 50; a light jet's 1000 at the most
+# The auto rudder's (pilots/auto_rudder.cul) rudder per aileron held off
+# the steady one: the adverse yaw met as a roll begins. Rolled in by the
+# keys at 70 and 100 kt clean and 60 kt at full flap, either way, it keeps
+# the most sideslip of the first 2 s at 0.74 deg, against some 5 deg with
+# none. tests/input/test_pilot.cul checks the roll-in at 70 kt
+rudder_per_aileron = 0.51
+
+[speeds]
+# KIAS, the C172S POH's airspeed limitations (figure 2-1), for the
+# airspeed tape's bands and the autopilot's target speed; the
+# stall speeds come from the model (trim.cul)
+flaps_extended = [110.0, 85.0, 85.0]  # VFE at each stage past UP: 10 deg, then 10-30 deg
+max_structural = 129.0  # VNO
+never_exceed = 163.0    # VNE
+
+# The stall warning the cockpit hears (sim/sound.cul):
+# the C172's reed, blown by the air the wing's leading edge draws in near
+# the stall
+[stall_warning]
+sound = "reed"

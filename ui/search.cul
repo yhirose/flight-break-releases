@@ -1,0 +1,86 @@
+# The start's map's search: a line typed on the
+# keyboard, the candidates world/gazetteer.cul finds for it, the nearest the
+# map's cursor first, and the one chosen. Reads the text typed and the keys
+# by name from the devices (a Scene view, or a script's), the menus' actions
+# left alone while it is open, since the letters it types are the menus' keys
+# too. The devices' text input is on while it is open (ui/flow.cul). Draws
+# nothing (ui/title_screen.cul draws it).
+#
+#   let s = Search(gazetteer, extra)   # `extra` names the gazetteer does
+#                              # not hold ([{label, x, y, kind}]: the
+#                              # scenery packages', render/package_marks.cul)
+#   s.frame(devices, cursor)   # once a frame: nil, 'close', or the
+#                              # candidate chosen ({label, x, y, kind})
+#   s.text, s.found, s.at      # the line, the candidates, the one marked
+#   s.gazetteer                # what it searches
+#   s.extra_chars              # the characters of `extra`'s labels
+#
+# Keys: what is typed goes on the line, in the order it was typed, in any
+# script (an input method's text too, once it is committed: its full-width
+# letters, digits and spaces as ASCII), a space of any kind a space, a
+# control or format character (a direction mark a paste may carry) dropped;
+# Backspace takes the last character back; Cmd+V or Ctrl+V pastes (a
+# lat,lon or an address a map app copied, say), and with Cmd or Ctrl held
+# nothing else types; Up and Down mark a candidate; Enter chooses the one
+# marked; Esc closes.
+
+import gaz from '../world/gazetteer.cul'
+
+# the longest line, in characters: an address, its town and ZIP code
+let MOST = 64
+# what goes on the line as a space: a line break, a tab, any separator
+let SPACE = Regex.compile('^[\n\t\p{Z}]$')
+# what does not go on it: the rest of Unicode's other characters (controls,
+# formats, private use, unassigned)
+let OTHER = Regex.compile('^\p{C}$')
+
+class Search {
+  new(@gazetteer, extra = []) {
+    @extra = gaz.named(extra)
+    @extra_chars = gaz.label_chars([extra.map(|e| e.label)])
+    @text = ''
+    @found = []
+    @at = 0
+  }
+
+  frame(devices, near) {
+    let pressed = |k| devices.key_pressed(k)
+    return 'close' if pressed('escape')
+    return @found.empty() ? nil : @found[@at] if pressed('enter')
+    if pressed('down') && !@found.empty() {
+      @at = Math.min(@at + 1, @found.size() - 1)
+    }
+    @at = Math.max(@at - 1, 0) if pressed('up')
+    let was = @text
+    let command = devices.key('cmd') || devices.key('ctrl')
+    if command {
+      self.add(devices.clipboard()) if pressed('v')
+    } else {
+      self.add(devices.typed())
+      @text = String.from_code_points(@text
+        .code_points()
+        .collect()
+        .slice(0, -1)) if pressed('backspace')
+    }
+    if @text != was {
+      @found = @gazetteer.search(@text, near, extra: @extra)
+      @at = 0
+    }
+    nil
+  }
+
+  # `s` on the line (full-width forms folded to theirs), a space of any
+  # kind a space, a control or format character dropped, as far as MOST
+  add(s) {
+    mut n = @text.code_points().count()
+    for c in s.normalize('NFKC').iter() {
+      break if n >= MOST
+      let c = SPACE.test(c) ? ' ' : c.to_string()
+      continue if OTHER.test(c)
+      @text += c
+      n += 1
+    }
+  }
+}
+
+export {MOST, Search}

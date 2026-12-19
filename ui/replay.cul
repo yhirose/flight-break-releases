@@ -1,0 +1,61 @@
+# The time the debrief's figure of the landing shows
+# (render/landing_plot.cul): played round from the window's start to its end,
+# faster than the flight was flown, and stopped and moved with the menu's left
+# and right (input/bindings.cul's menu_left, menu_right: the pad's cross, so
+# the pad alone works it). Makes values only.
+#
+#   let replay = Replay(plot.duration)
+#   replay.frame(dt, input)   # once a frame: plays on, or the left and right move it
+#   replay.toggle()           # stop, or play on from here
+#   replay.shown              # s into the window the figure shows
+#   replay.playing
+
+# times the flight's own pace it plays at
+let SPEED = 4.0
+# a press of left or right moves it this far (s of the flight), and held
+# they move it at this many times the flight's pace
+let STEP_S = 0.5
+let SCRUB = 8.0
+# s (the screen's) the end is shown before it plays round again
+let HOLD_S = 1.5
+
+class Replay {
+  new(@duration) {
+    @t = 0.0
+    @playing = true
+  }
+
+  # A frame `dt` s after the last: left or right stop it and move it, a
+  # press a step and then on while held; else it plays on, and round
+  frame(dt, input) {
+    let back = input.take('menu_left')
+    let on = input.take('menu_right')
+    let by = (input.held('menu_right') ? 1.0 : 0.0) -
+      (input.held('menu_left') ? 1.0 : 0.0)
+    if back || on || by != 0.0 {
+      @playing = false
+      let step = (on ? STEP_S : 0.0) - (back ? STEP_S : 0.0)
+      @t = Math.clamp(self.shown + step + by * SCRUB * dt, 0.0, @duration)
+      return
+    }
+    return unless @playing
+    @t += dt * SPEED
+    @t = 0.0 if @t > @duration + HOLD_S * SPEED
+  }
+
+  # Stop, or play on from where it is (from the start, once at the end)
+  toggle() {
+    @playing = !@playing
+    @t = 0.0 if @playing && @t >= @duration
+  }
+
+  get shown() {
+    Math.min(@t, @duration)
+  }
+
+  get playing() {
+    @playing
+  }
+}
+
+export {Replay}

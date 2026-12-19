@@ -1,0 +1,13 @@
+source = "terrain.bin with the sea and the lakes of surfaces.bin at their surface, the other water polygons (water.bin) at their level, and the runways (runways.toml) and the taxiways and aprons (pavement.bin) as flat ground"
+flat_margin_m = 183.84776310850236
+flat_ramp_m = 150.0
+level_reach_m = 300.0
+nodes_at_sea = 121271
+nodes_at_lakes = 16198
+bank_slope = 1.0
+nodes_banked = 864
+nodes_at_inland_water = 5765
+nodes_made_flat = 40996
+min_m = 0.0
+max_m = 697.7012329101562
+area = "f42bee69a16d"

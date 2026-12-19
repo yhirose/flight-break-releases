@@ -1,0 +1,221 @@
+# The frame's size and the camera's lens, as values:
+# render/frame.cul draws with them, and the files of values
+# (render/cloudscape.cul) and the tests, which cannot import a file that
+# draws, read them here. Makes values only: nothing here draws.
+
+import units from '../sim/units.cul'
+import profile from './profile.cul'
+
+# the narrowest and the widest a frame is, width over height (4:3 and 16:9,
+# the same height)
+let ASPECT_MIN = 4.0 / 3.0
+let ASPECT_MAX = 16.0 / 9.0
+
+# the frame's size (render/profile.cul's FRAME): the screen's,
+# 960 x 540 for the standard, twice over on a 1080p screen, 1920 x 1080 for
+# the fine; or the one FLIGHT_FRAME names ('720x540', the 4:3 one, to set
+# them side by side); the vertical field of view stays, so a narrower frame
+# sees less to the sides. The tools draw this frame; the game's follows its
+# window (fitted, below), its rows near this frame's.
+fn proportioned((w, h)) {
+  # REACH and the cone (below) are the widest frame's
+  let a = to_float(w) / h
+  throw "frame: {w}x{h} is not between 4:3 and 16:9" if a <
+    ASPECT_MIN - 1.0e-9 ||
+    a > ASPECT_MAX + 1.0e-9
+  (w, h)
+}
+let (W, H) = proportioned(profile.FRAME)
+# the least screen's frame (the standard's): its rows what the game's frame
+# aims at in a window with fewer of the screen's own rows than H (fitted),
+# and the frame its window opens
+# at (main.cul). Every screen's is checked as the table loads, not as one is
+# chosen and the game started again
+let (OPEN_W, OPEN_H) = profile.SCREENS[0].size
+for s in profile.SCREENS {
+  proportioned(s.size)
+  throw "profile: screen {s.name}'s {s.frame} has fewer rows than the first's" if s.size[1] <
+    OPEN_H
+}
+# vertical field of view, degrees: the default and the widest. The camera's
+# zoom only narrows it, to FOV_LEAST, so what is laid out
+# for the widest frame below (REACH, the cone of sees) holds for every zoom
+# too
+let FOV = 60.0
+let FOV_LEAST = 30.0
+
+# The vertical field of view, degrees, at the camera's zoom `z`
+# (input/camera.cul: 0 the widest, FOV, to 1 the narrowest, FOV_LEAST). The
+# picture's scale (the focal length) grows by the same factor each step of
+# z, so a zoom held looks even, the way a zoom lens's does.
+fn fov_at(z) {
+  let (
+    t0,
+    t1,
+  ) = (Math.tan(FOV / 2.0 * units.D2R), Math.tan(FOV_LEAST / 2.0 * units.D2R))
+  2.0 * Math.atan(t0 * (t1 / t0) ** Math.clamp(z, 0.0, 1.0)) * units.R2D
+}
+
+# The focal length of a frame `h` pixels high whose vertical field of view
+# is `fov` degrees, in its pixels
+fn focal(h, fov = FOV) {
+  (h / 2.0) / Math.tan(fov / 2.0 * units.D2R)
+}
+# The frame's (its screen's), at the widest field. What is made once for the
+# game reads it and H (the markings widened to a pixel, render/runways.cul;
+# a landmark's thin members, render/buildings.cul; the clouds' texels a
+# degree, render/cloudscape.cul; the map's side, render/map_view.cul), so
+# the fine screen's are made for its 1080 rows: the game's frame's pixels,
+# as many rows as fitted gives its window, are near its size, not the same.
+# Zoomed in, they are drawn larger than that, never thinner than a pixel
+let FOCAL = focal(H)
+
+# the fewest times larger the fine's frame is drawn (fitted), where the
+# machine draws so many: at 2 its strong blinks by the area of the
+# standard's pixel are 5 to 10 times the standard's at 4, at 1 the scenery
+# is not averaged at all
+let FINE_LEAST_SS = Math.min(2, profile.SUPERSAMPLE)
+
+# The least frame that holds the HUD (render/hud.cul), its parts at the
+# plate's (PLATE_W x PLATE_H, below) edges and middle: as wide as the
+# instrument panel's 4:3 (720; the vertical speed's widest
+# pointer ends 28 past the plate, 696), and rows enough that the controls at
+# the bottom left stay under the speed tape (424). A window too small for it
+# at k 1 gets the frame it has.
+let MIN_W = 720
+let MIN_H = 450
+
+# The even number at or below `x`: a frame of even sides lies the plate on
+# whole pixels in its middle
+fn even(x) {
+  2 * to_long(Math.floor(x / 2.0))
+}
+
+# The frame each of whose pixels is k x k of a window `ww` x `wh`: as much of
+# the window as it fills between ASPECT_MIN and ASPECT_MAX, its sides even,
+# 2 at the least
+fn frame_of(ww, wh, k) {
+  let h = even(wh / k)
+  let w = Math.min(even(ww / k), even(h * ASPECT_MAX))
+  let (fw, fh) = w >= h * ASPECT_MIN ? (w, h) : (w, even(w / ASPECT_MIN))
+  (Math.max(2, fw), Math.max(2, fh))
+}
+
+# The frame for a window `ww` x `wh` points:
+# (w, h, k), each of its pixels k x k of the window's points, k whole, so
+# every dot is as wide as the next. For the standard's rows (OPEN_H) k
+# brings h nearest them; for more (`aim`, the frame's rows, H: the fine's)
+# k is the largest that keeps h no fewer (a screen of 1440 rows draws them
+# all, one of 2880 1440 at k 2), but never so large a frame that it is drawn
+# under FINE_LEAST_SS times (render/profile.cul's supersample: its cost
+# within the machine's). The rows are of what a frame no narrower than
+# ASPECT_MIN can have there. A window with fewer of the screen's own rows
+# than `aim` (its rows of points times `density`, the screen's pixels a
+# point each way: Scene's display_density, 2 on a Retina screen) draws the
+# standard's frame. k is less while the frame would be smaller than MIN_W x
+# MIN_H, the HUD held before the fewest times; the rest of the window is black.
+fn fitted(ww, wh, aim = H, density = 1.0) {
+  let rows = Math.min(wh, ww / ASPECT_MIN)
+  let to = rows * density >= aim ? aim : Math.min(aim, OPEN_H)
+  let fine = to > OPEN_H
+  mut k = Math.max(1, to_long(Math.floor(fine ? rows / to : rows / to + 0.5)))
+  mut (w, h) = frame_of(ww, wh, k)
+  while fine && profile.supersample(w, h) < FINE_LEAST_SS {
+    k += 1
+    (w, h) = frame_of(ww, wh, k)
+  }
+  while k > 1 && (w < MIN_W || h < MIN_H) {
+    k -= 1
+    (w, h) = frame_of(ww, wh, k)
+  }
+  (w, h, k)
+}
+
+# The overlay's pixel (the HUD, the map, the panels and the text), in a
+# frame's pixels each way, for a frame `w` x `h`: its rows over the standard's
+# in the same place, the nearest whole, so the overlay looks the same size
+# whichever screen is chosen; less while the overlay would be smaller than
+# MIN_W x MIN_H, as fitted's k. The game's frame, fitted to a window `ww` x
+# `wh` points, over the standard's fitted to it (2 for the fine's on a
+# MacBook, a 1080p or a 4K screen, 3 on 2560 x 1440 points); a tool's, laid
+# into its window whatever k (no window), over the standard's own rows. 1 on
+# the standard's.
+fn overlay_unit(w, h, ww = nil, wh = nil) {
+  let standard_h = ww == nil ? OPEN_H : fitted(ww, wh, OPEN_H)[1]
+  # (a half up: 2.5, a 5K screen's at its own pixels, 3, the larger)
+  mut u = Math.max(1, to_long(Math.floor(to_float(h) / standard_h + 0.5)))
+  while u > 1 && (w / to_float(u) < MIN_W || h / to_float(u) < MIN_H) {
+    u -= 1
+  }
+  u
+}
+
+# the far plane, metres (the machine's,
+# render/profile.cul: 60 km on the Mac and the PC): nothing is drawn
+# farther, the clouds' cards included (render/cloudscape.cul)
+let FAR = profile.FAR_M
+# the tangents of half the widest frame's field across and of half its field
+# up and down: what follows holds for every frame, whatever its window
+let TAN_Y = Math.tan(FOV / 2.0 * units.D2R)
+let TAN_X = TAN_Y * ASPECT_MAX
+# the farthest from the eye a pixel can be, whichever way it looks: the far
+# plane cuts by depth, and at the frame's corners it lies this far off
+let REACH = FAR * Math.sqrt(1.0 + TAN_X * TAN_X + TAN_Y * TAN_Y)
+
+# Half the angle across the diagonal of the widest frame at the vertical
+# field `fov` degrees, `wider` times as wide across (the tangents of its half
+# angles), radians: a cone this wide about the line of sight holds that
+# frame, every zoom's frame within the widest's
+fn half_diagonal(fov = FOV, wider = 1.0) {
+  let ty = Math.tan(fov / 2.0 * units.D2R) * wider
+  let tx = ty * ASPECT_MAX
+  Math.atan(Math.sqrt(tx * tx + ty * ty))
+}
+let HALF_DIAGONAL = half_diagonal()
+
+# that cone: (cos, sin) of its half angle
+fn cone(fov = FOV, wider = 1.0) {
+  let a = half_diagonal(fov, wider)
+  (Math.cos(a), Math.sin(a))
+}
+# the widest field's, which holds every zoom's
+let CONE = cone()
+
+# Whether a ball of radius `r` about world (x, y, z) may show in the frame
+# of an eye at world `eye` looking along the unit vector `fwd`: some of it
+# within `cone` about the line of sight (the widest field's unless given),
+# which holds the frame (more than the frame, at its sides: a test for what
+# to make first or finer, not a cull).
+# (The angle to the ball within the cone's and the ball's half angles,
+# acos(along / d) <= a + asin(r / d), with a + asin(r / d) under pi, is
+# along >= d cos(a + asin(r / d)): no trigonometry a call.)
+fn sees(eye, fwd, x, y, z, r, cone = CONE) {
+  let (dx, dy, dz) = (x - eye[0], y - eye[1], z - eye[2])
+  let dd = dx * dx + dy * dy + dz * dz
+  return true if dd <= r * r
+  let along = dx * fwd[0] + dy * fwd[1] + dz * fwd[2]
+  let (c, s) = cone
+  along >= c * Math.sqrt(dd - r * r) - s * r
+}
+
+# How many times larger the frame draws what it sees at the vertical field
+# `fov` degrees than at FOV, its focal length over the widest's, taken down
+# to a quarter of an octave (1, 1.19, 1.41, 1.68, 2 to FOV_LEAST's 2.15): what
+# is seen zoomed looks as near as that many times nearer unzoomed, and the
+# buildings in view are made finer by it (render/city.cul). A step, not every
+# zoom, changes what they make and where they fade, so a zoom held still or
+# moving makes nothing again but at a step.
+fn magnified(fov) {
+  let s = focal(1.0, fov) / focal(1.0, FOV)
+  2.0 ** (Math.floor(4.0 * Math.log(s) / Math.log(2.0) + 1.0e-9) / 4.0)
+}
+# the most it is, at FOV_LEAST
+let MAGNIFIED_MOST = magnified(FOV_LEAST)
+
+# The HUD's plate (render/hud.cul lays the HUD out on it), centred in the
+# frame: what lies outside it at the 16:9 frame's sides is free for the map
+# and the controls
+let PLATE_W = 640
+let PLATE_H = 480
+
+export {W, H, OPEN_W, OPEN_H, FOV, FOV_LEAST, fov_at, half_diagonal, cone, magnified, MAGNIFIED_MOST, ASPECT_MIN, ASPECT_MAX, focal, FOCAL, MIN_W, MIN_H, fitted, overlay_unit, FAR, TAN_X, TAN_Y, REACH, HALF_DIAGONAL, sees, PLATE_W, PLATE_H}

@@ -1,0 +1,198 @@
+# Convert OurAirports' runways.csv into world/data/runways.toml: one table per
+# runway end of the airports one can land at (AIRPORTS), in the order of
+# (airport, ident), so the same download always gives the same file. Each
+# end's marking (precision, non-precision, ...) and displaced threshold are
+# the FAA's, from the NASR airport data (APT_RWY_END.csv): world/markings.cul
+# paints by the marking, and OurAirports' displaced thresholds lag the FAA's
+# (JFK 22R 2,696 ft against 3,424; SWF 27 and N89 22 none). So are its
+# lights (world/airport_lights.cul lays them out): the approach lighting
+# system, the visual glide slope indicator (its kind and side, the angle
+# and the threshold crossing height it is set to), the REIL, the centreline
+# and touchdown zone lights (APT_RWY_END.csv), and the edge lights' intensity
+# (APT_RWY.csv). The airports' own NASR fields go to world/data/airports.toml,
+# one table an airport in the order of its name: the colours of its rotating
+# beacon (APT_BASE.csv's lens colour: WG white and green, a land airport's;
+# '' none), which world/airport_lights.cul lights at night.
+#
+#   culebra tools/runways.cul [--refresh]
+#
+# The downloads are cached under $HOME/Projects/.cache/flight-break
+# (--refresh fetches them again). Only GETs are made. Sources and licence:
+# world/data/README.md.
+
+import geo from '../world/geo.cul'
+import units from '../sim/units.cul'
+import common from './lib/common.cul'
+import nasr from './lib/nasr.cul'
+
+let URL = 'https://davidmegginson.github.io/ourairports-data/runways.csv'
+let OUT = "{common.DATA}/runways.toml"
+let AIRPORTS_OUT = "{common.DATA}/airports.toml"
+# The airports one can land at: the ICAO ident in the
+# CSV -> the name the game uses (the FAA's)
+let AIRPORTS = {
+  'KJFK': 'JFK',
+  'KLGA': 'LGA',
+  'KEWR': 'EWR',
+  'KTEB': 'TEB',
+  'K4N1': '4N1',
+  'KSWF': 'SWF',
+  'KN89': 'N89',
+}
+# The airports whose ends' places and elevations are NASR's, not
+# OurAirports' (N89's 124 m off the FAA's, SWF 16/34 33 m, SWF 09 9 ft low)
+let NASR_PLACED = ['4N1', 'SWF', 'N89']
+# their names, NASR's ARPT_ID
+let NAMES = AIRPORTS.values().collect()
+# NASR's tables of the airports (APT_*.csv)
+let APT = nasr.csv_zip('APT')
+
+fn csv() {
+  common.fetch(URL, "{common.CACHE}/ourairports/runways.csv")
+}
+
+# Each end in NASR, keyed by nasr.end_key: its place (`at`, lat
+# and lon) and elevation (ft), its marking type (PIR
+# precision, NPI non-precision, BSC basic, NSTD non-standard, ...), its
+# displaced threshold (ft, a blank cell none) and its lights: `approach` the
+# approach lighting system (ALSF2, MALSR, ...; '' none), `vgsi` the visual
+# glide slope indicator (P4L a four-box PAPI left of the runway, P2R a
+# two-box one right, ...; '' none), the `glide_deg` and `tch_ft` it is set
+# to (0 none), whether it has `reil`, `centreline` and `tdz` lights, and
+# `edge` its runway's edge lights (HIGH, MED, ...: APT_RWY.csv).
+fn nasr_ends() {
+  let edge = {}
+  for r in CSV.parse(APT.read('APT_RWY.csv'), header: true) {
+    edge["{r.ARPT_ID} {r.RWY_ID}"] = r.RWY_LGT_CODE if NAMES.contains(r.ARPT_ID)
+  }
+  let out = {}
+  for r in CSV.parse(APT.read('APT_RWY_END.csv'), header: true) {
+    continue if !NAMES.contains(r.ARPT_ID) || r.RWY_MARKING_TYPE_CODE.empty()
+    let key = nasr.end_key(r.ARPT_ID, r.RWY_END_ID)
+    out[key] = {
+      at: r.LAT_DECIMAL.empty()
+        ? nil
+        : (to_float(r.LAT_DECIMAL), to_float(r.LONG_DECIMAL)),
+      elevation_ft: r.RWY_END_ELEV.empty() ? nil : to_float(r.RWY_END_ELEV),
+      marking: r.RWY_MARKING_TYPE_CODE,
+      displaced_ft: num(r.DISPLACED_THR_LEN),
+      approach: r.APCH_LGT_SYSTEM_CODE,
+      vgsi: r.VGSI_CODE,
+      glide_deg: num(r.VISUAL_GLIDE_PATH_ANGLE),
+      tch_ft: num(r.THR_CROSSING_HGT),
+      reil: r.RWY_END_LGTS_FLAG == 'Y',
+      centreline: r.CNTRLN_LGTS_AVBL_FLAG == 'Y',
+      tdz: r.TDZ_LGT_AVBL_FLAG == 'Y',
+      edge: edge.get("{r.ARPT_ID} {r.RWY_ID}", ''),
+    }
+  }
+  out
+}
+
+# The NASR end of an airport placed by NASR (NASR_PLACED): one with a blank
+# place or elevation stops the tool, not a 0 or a nil further on
+fn nasr_placed(airport, ident) {
+  let e = nasr_end(airport, ident)
+  throw "{airport} {ident}: no place or elevation in NASR {nasr.EDITION}" if e.at ==
+    nil ||
+    e.elevation_ft == nil
+  e
+}
+
+fn nasr_end(airport, ident) {
+  let key = nasr.end_key(airport, ident)
+  throw "{key}: not in NASR {nasr.EDITION} (or no marking)" if !NASR_ENDS.has(key)
+  NASR_ENDS[key]
+}
+
+# A blank cell is 0: no heading, no displaced threshold. (Every other field is
+# required, so a blank one stops the tool rather than becoming a 0.)
+fn num(s) {
+  s.empty() ? 0.0 : to_float(s)
+}
+let NASR_ENDS = nasr_ends()
+
+# The row's far end where the listed length puts it. OurAirports' two points can
+# disagree with the length (world/data/README.md): beyond 1% the far end moves
+# along the runway's own line from the near one.
+let TOLERANCE = 0.01
+# Further off than this is not a survey slip but a wrong row: stop.
+let LIMIT = 0.10
+
+fn far_end(r, lat0, lon0) {
+  let (lat1, lon1) = (to_float(r.he_latitude_deg), to_float(r.he_longitude_deg))
+  let (x0, y0) = geo.to_xy(lat0, lon0)
+  let (x1, y1) = geo.to_xy(lat1, lon1)
+  let have = Math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2)
+  let want = to_float(r.length_ft) * units.FT
+  return (lat1, lon1) if Math.abs(have - want) <= TOLERANCE * want
+  throw "{r.airport_ident} {r.le_ident}/{r.he_ident}: ends {have} m apart, listed {want} m" if Math.abs(have -
+    want) >
+    LIMIT * want
+  println("{r.airport_ident} {r.le_ident}/{r.he_ident}: ends {have} m apart, listed {want} m: far end moved")
+  geo.to_latlon(x0 + (x1 - x0) / have * want, y0 + (y1 - y0) / have * want)
+}
+
+# One end of runway row `r`: `p` is 'le' or 'he', `near` and `far` the (lat, lon)
+# of this end and the other; `placed`, its elevation NASR's (NASR_PLACED).
+fn end(r, p, near, far, placed) {
+  let airport = AIRPORTS[r.airport_ident]
+  let faa = nasr_end(airport, r["{p}_ident"])
+  {
+    airport: airport,
+    ident: r["{p}_ident"],
+    lat: near[0],
+    lon: near[1],
+    elevation_ft: placed ? faa.elevation_ft : to_float(r["{p}_elevation_ft"]),
+    heading_true: num(r["{p}_heading_degT"]),
+    displaced_ft: faa.displaced_ft,
+    far_lat: far[0],
+    far_lon: far[1],
+    length_ft: to_float(r.length_ft),
+    width_ft: to_float(r.width_ft),
+    surface: r.surface,
+    marking: faa.marking,
+    approach: faa.approach,
+    vgsi: faa.vgsi,
+    glide_deg: faa.glide_deg,
+    tch_ft: faa.tch_ft,
+    reil: faa.reil,
+    centreline: faa.centreline,
+    tdz: faa.tdz,
+    edge: faa.edge,
+  }
+}
+
+let ends = []
+for r in CSV.parse(csv(), header: true) {
+  # a closed row (LGA's helipad) has no ends to land on
+  continue if !AIRPORTS.has(r.airport_ident) || r.closed == '1'
+  let airport = AIRPORTS[r.airport_ident]
+  let placed = NASR_PLACED.contains(airport)
+  let le = placed
+    ? nasr_placed(airport, r.le_ident).at
+    : (to_float(r.le_latitude_deg), to_float(r.le_longitude_deg))
+  let he = placed
+    ? nasr_placed(airport, r.he_ident).at
+    : far_end(r, le[0], le[1])
+  ends.push(end(r, 'le', le, he, placed))
+  ends.push(end(r, 'he', he, le, placed))
+}
+let sorted = ends.sorted_by(|e| (e.airport, e.ident))
+FS.write(OUT, TOML.stringify({end: sorted}))
+println("{sorted.size()} runway ends -> {OUT}")
+
+# Each airport's own NASR fields (APT_BASE.csv): its beacon's lens colour
+fn nasr_airports() {
+  let out = CSV
+    .parse(APT.read('APT_BASE.csv'), header: true)
+    .filter(|r| NAMES.contains(r.ARPT_ID))
+    .map(|r| {airport: r.ARPT_ID, beacon: r.BCN_LENS_COLOR})
+    .sorted_by(|a| a.airport)
+  let missing = NAMES.filter(|n| !out.any(|a| a.airport == n))
+  throw "{missing}: not in NASR {nasr.EDITION}'s APT_BASE.csv" if !missing.empty()
+  out
+}
+let airports = nasr_airports()
+FS.write(AIRPORTS_OUT, TOML.stringify({airport: airports}))
+println("{airports.size()} airports -> {AIRPORTS_OUT}")

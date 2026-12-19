@@ -1,0 +1,47 @@
+# The instructor's voice: the recordings of
+# audio/data/voice/, a folder a language (tools/voice.cul bakes them from
+# the text tables), one said at a time, at the voice's volume.
+#
+#   languages()                       # the languages recorded: ['en', 'ja']
+#   let voice = Voice(volume: cockpit.VOLUMES.voice)
+#   voice.say('ja/stopped.gentle_touchdown.0.wav')   over any it is saying:
+#                                     # its seconds
+#   voice.stop()
+
+let DIR = Dir.embedded('data/voice')
+
+# The codes of the languages that have their recordings (ui/settings.cul's
+# voice_of falls back to English's for the others)
+fn languages() {
+  DIR.list_dir('').filter(|n| DIR.is_dir(n))
+}
+
+# The seconds of the WAV `data`
+fn seconds(data) {
+  let d = Audio.decode(data)
+  d.channels[0].size() / to_float(d.rate)
+}
+
+class Voice {
+  new(*, @volume = 1.0) {
+    @sound = nil
+  }
+
+  # Say the recording `file` (its language's folder's), cutting off the one before: its seconds
+  say(file) {
+    self.stop()
+    let data = DIR.read(file)
+    @sound = Audio.Sound.new(data)
+    @sound.volume(@volume)
+    @sound.play()
+    seconds(data)
+  }
+
+  stop() {
+    @sound?.stop()
+    # the Sound is its voice: let it go
+    @sound = nil
+  }
+}
+
+export {Voice, languages, seconds}

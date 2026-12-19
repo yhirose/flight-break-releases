@@ -1,0 +1,185 @@
+# How the FAA lays out an airport's lights, written by hand:
+# world/airport_lights.cul reads it. Which lights a runway end has is NASR's
+# (world/data/runways.toml); where each stands is this. Feet, as the
+# standards give them, along the runway from the landing threshold (an
+# approach light before it) and across from the centre line.
+#
+# Sources: FAA AC 150/5340-30H (Design and Installation Details for Airport
+# Visual Aids; not the current 30J, so a value it changed would be
+# missed), AIM 2-1, DOT/FAA/AM-21/20 (Approach Lighting Systems,
+# after FAA Order JO 6850.2B), UFC 3-535-01 (the military's, whose ALSF
+# chapters are the FAA's layout; the only source found for some of their
+# distances across). A value no source gave is marked "a judgement".
+
+# The runway's lights (AC 150/5340-30H 2.1.2, 3.3)
+[runway]
+# metres over the field a light stands: higher than an elevated edge
+# light's 14 in, as a light that low, seen far off and slantwise, came and
+# went behind the ground's edge by the depth's grain (64 levels and more
+# at LGA 22 a mile out at night, none at 1 m)
+height_m = 1.0
+# lights in a row across no further apart than this are drawn as one line
+# (a barrette's 3.5 ft, a bar's 5 ft, a threshold's 10 ft)
+join_ft = 10.0
+# edge lights: at most this far apart along each edge, this far out of the
+# full-strength pavement (2 to 10 ft; 10 on a jet runway)
+edge_spacing_ft = 200.0
+edge_offset_ft = 10.0
+# the caution zone of an instrument runway: the last this many feet (or
+# the last half of a shorter runway) yellow to one landing toward it
+caution_ft = 2000.0
+# the threshold's lights, green outward and red inward (one split fixture:
+# the far end's red is the same lights): without an approach lighting
+# system, `group` lights `spacing` apart either side, the outermost on the
+# line of the edge lights (an instrument runway's); with one, its own row
+# across ([approach.*] threshold). A displaced threshold's: wing bars of
+# `wing` lights outward from the edge line, `spacing` apart, green only
+threshold_spacing_ft = 10.0
+threshold_group = 4
+wing = 3
+# centreline lights: this far apart, the first this far past the landing
+# threshold, this far left of the line (all the same way, at most 2.5 ft);
+# red and white by turns over the last `mixed`, red over the last `red`
+centreline_spacing_ft = 50.0
+centreline_first_ft = 75.0
+centreline_offset_ft = 2.0
+centreline_mixed_ft = 3000.0
+centreline_red_ft = 1000.0
+
+# The touchdown zone lights (AC 150/5340-30H 3.3.b): from `first` past the
+# landing threshold, a row of barrettes either side every `spacing` to
+# `length` (half a runway shorter than twice it), each `lights` lights
+# `light` apart, the innermost `inner` from the line
+[tdz]
+first_ft = 100.0
+spacing_ft = 100.0
+length_ft = 3000.0
+lights = 3
+light_ft = 5.0
+inner_ft = 36.0
+
+# The approach lighting systems, by NASR's code: each a list of bars, a bar
+# at every `every_ft` from `from_ft` to `to_ft` before the landing
+# threshold, a light at each of `across_ft`; the threshold's green row,
+# `spacing_ft` apart across the runway and `beyond_ft` past each edge; and
+# the sequenced flashers on the centre line from `to_ft` in to `from_ft`,
+# every `every_ft`, fired outermost first. RLLS (a lead-in system: groups of
+# flashers along a curving way, which the data does not give) is not here,
+# and draws nothing.
+#
+# ALSF-2 (AM-21/20 after JO 6850.2B; UFC 3-535-01 3-1.3, 3-2.2): white
+# barrettes of 5 lights 3.5 ft apart every 100 ft to 2,400 ft; the 1,000 ft
+# crossbar 8 lights a side 5 ft apart out to 50 ft; the 500 ft bar 4 a side
+# halfway between the barrette and the side rows (a judgement of where:
+# 14 to 29 ft); red side rows of 3 lights from 36 ft out (in line with the
+# touchdown zone lights) 100 to 900 ft out; 15 flashers 1,000 to 2,400 ft;
+# a threshold row of 49 lights 5 ft apart, some 45 ft past each edge.
+[approach.ALSF2]
+bars = [
+  {colour = 'white', from_ft = 100.0, to_ft = 2400.0, every_ft = 100.0, across_ft = [-7.0, -3.5, 0.0, 3.5, 7.0]},
+  {colour = 'white', from_ft = 500.0, to_ft = 500.0, every_ft = 100.0, across_ft = [-29.0, -24.0, -19.0, -14.0, 14.0, 19.0, 24.0, 29.0]},
+  {colour = 'white', from_ft = 1000.0, to_ft = 1000.0, every_ft = 100.0, across_ft = [-50.0, -45.0, -40.0, -35.0, -30.0, -25.0, -20.0, -15.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0]},
+  {colour = 'red', from_ft = 100.0, to_ft = 900.0, every_ft = 100.0, across_ft = [-46.0, -41.0, -36.0, 36.0, 41.0, 46.0]},
+]
+threshold = {spacing_ft = 5.0, beyond_ft = 45.0}
+flash = {from_ft = 1000.0, to_ft = 2400.0, every_ft = 100.0}
+
+# ALSF-1 (AM-21/20 fig. 3.5; UFC 3-535-01 3-1.3): no side rows nor 500 ft
+# bar; white barrettes 300 to 2,400 ft; at 200 ft a red terminating bar (a
+# red barrette and 3 red lights a side at 15, 20, 25 ft); at 100 ft red
+# pre-threshold bars of 5 lights 3.5 ft apart a side from 75 ft out; the
+# crossbar, the flashers and the threshold row as ALSF-2's.
+[approach.ALSF1]
+bars = [
+  {colour = 'white', from_ft = 300.0, to_ft = 2400.0, every_ft = 100.0, across_ft = [-7.0, -3.5, 0.0, 3.5, 7.0]},
+  {colour = 'white', from_ft = 1000.0, to_ft = 1000.0, every_ft = 100.0, across_ft = [-50.0, -45.0, -40.0, -35.0, -30.0, -25.0, -20.0, -15.0, 15.0, 20.0, 25.0, 30.0, 35.0, 40.0, 45.0, 50.0]},
+  {colour = 'red', from_ft = 200.0, to_ft = 200.0, every_ft = 100.0, across_ft = [-25.0, -20.0, -15.0, -7.0, -3.5, 0.0, 3.5, 7.0, 15.0, 20.0, 25.0]},
+  {colour = 'red', from_ft = 100.0, to_ft = 100.0, every_ft = 100.0, across_ft = [-89.0, -85.5, -82.0, -78.5, -75.0, 75.0, 78.5, 82.0, 85.5, 89.0]},
+]
+threshold = {spacing_ft = 5.0, beyond_ft = 45.0}
+flash = {from_ft = 1000.0, to_ft = 2400.0, every_ft = 100.0}
+
+# MALSR (AM-21/20 3.1 after JO 6850.2B; AC 150/5340-30H fig. 77): white
+# barrettes every 200 ft from 200 to 1,400 ft, at 1,000 ft a barrette
+# either side of it (10 ft clear of it, out to 28 ft); the RAIL's 5
+# flashers every 200 ft from 1,600 to 2,400 ft; a threshold row of 18
+# lights 10 ft apart.
+[approach.MALSR]
+bars = [
+  {colour = 'white', from_ft = 200.0, to_ft = 1400.0, every_ft = 200.0, across_ft = [-7.0, -3.5, 0.0, 3.5, 7.0]},
+  {colour = 'white', from_ft = 1000.0, to_ft = 1000.0, every_ft = 200.0, across_ft = [-28.0, -25.5, -23.0, -20.5, -18.0, 18.0, 20.5, 23.0, 25.5, 28.0]},
+]
+threshold = {spacing_ft = 10.0, beyond_ft = 10.0}
+flash = {from_ft = 1600.0, to_ft = 2400.0, every_ft = 200.0}
+
+# The PAPI (AC 150/5340-30H 7.4.d, 7.5.d, tables 7-2 and 7-3): its first box
+# `edge` out of the runway's edge, the next `spacing` apart outward (20 to
+# 30 ft); each white above its angle, the glide path's plus these minutes
+# of arc, from the box nearest the runway outward; it stands where the
+# lowest on-course angle (the glide path's less 10', a four-box's third
+# box) crosses the threshold at its crossing height (D1 = TCH cot); seen
+# within `beam` degrees either side of the approach (the AC clears ±10°),
+# some 5 statute miles away by day and 20 at night (AIM 2-1)
+[papi]
+height_m = 0.6
+edge_ft = 50.0
+spacing_ft = 30.0
+four_min = [30.0, 10.0, -10.0, -30.0]
+two_min = [15.0, -15.0]
+on_course_min = -10.0
+beam_deg = 10.0
+day_mi = 5.0
+night_mi = 20.0
+
+# The REIL (AC 150/5340-30H 7.4.b): a strobe either side of the
+# threshold's line, `out` beyond the runway's edge
+[reil]
+out_ft = 40.0
+
+# The taxiways' and aprons' blue edge lights (AC 150/5340-30H 2.1.4, table
+# 2-1, fig. 17): `offset` beyond the full-strength pavement (at most 10 ft),
+# at most `spacing` apart along a straight edge, and along a curve (a run
+# of edges each shorter than `spacing`) `curve` apart (fig. 17's for a
+# radius of some 200 ft, the airports' fillets)
+[taxiway]
+spacing_ft = 200.0
+curve_ft = 60.0
+offset_ft = 5.0
+
+# The aprons' floodlights (no FAA layout; ICAO's Annex 14 asks the light,
+# not the masts): a lamp on a mast `height` over the apron (twice the
+# pilots' eye and more: a judgement of 80 ft), on a square grid `clear` a
+# side every `every`th node each way (a judgement of 450 ft apart), where
+# the pavement reaches `clear` every way (wider than a taxiway)
+[apron]
+height_ft = 80.0
+clear_ft = 150.0
+every = 3
+
+# The rotating beacon (AIM 2-1-10; AC 150/5345-12): its lenses turn about
+# the beacon, each a beam of its colour, so the eye the beams sweep past
+# sees one flash a lens a turn, the colours by turns. A civil land
+# airport's alternate white and green 24 to 30 times a minute (heliports
+# and seaplane bases other colours, NASR's lens colour code in
+# world/data/airports.toml naming which: `colours`, a lens each in the
+# order they pass). `flashes_per_min` the middle of the rate; how wide a
+# beam is, `beam_deg` across (a flash of about 0.2 s), is a judgement.
+[beacon]
+flashes_per_min = 27.0
+beam_deg = 16.0
+colours = {WG = ['white', 'green'], WY = ['white', 'yellow'], WGY = ['white', 'green', 'yellow']}
+
+# Where each airport's beacon stands (NASR has the colour, not the place):
+# latitude and longitude, and metres over the field. JFK's is OpenStreetMap's
+# (node 13455153693, tagged an aerodrome beacon, white and green; ODbL); the
+# others' places are a judgement: on the control tower where the field has
+# one (OpenStreetMap's tower, its height over it where OpenStreetMap gives
+# one), else on a mast by the hangars (`above_m` a judgement).
+[beacon.at]
+JFK = {lat = 40.6518742, lon = -73.8047217, above_m = 30.0}
+LGA = {lat = 40.7733591, lon = -73.8736573, above_m = 75.0}
+EWR = {lat = 40.6925742, lon = -74.1827610, above_m = 63.0}
+TEB = {lat = 40.8527648, lon = -74.0550082, above_m = 40.0}
+SWF = {lat = 41.5104445, lon = -74.0947313, above_m = 35.0}
+4N1 = {lat = 41.1284401, lon = -74.3434497, above_m = 15.0}
+N89 = {lat = 41.7290126, lon = -74.3785718, above_m = 15.0}

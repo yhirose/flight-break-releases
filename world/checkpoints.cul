@@ -1,0 +1,123 @@
+# The visual checkpoints of the player's scenery packages: each package's
+# checkpoints.toml, a list of tables
+#
+#   [[checkpoint]]
+#   name = "Kensico Dam"        # what the map and the search show
+#   code = "KNSCO"              # its short code: A to Z and 0 to 9, CODE_MIN
+#                               # to CODE_MAX of them
+#   at = [41.0712, -73.7688]    # latitude, longitude, as a landmark's
+#
+# A checkpoint is called <package id>/<code> outside its package. Where two
+# packages hold one code, the higher's is read and the lower's is not; a
+# checkpoint that does not read, stands outside the area or is past MOST is
+# passed over, told by its package, file, place in it and key. Nothing here
+# stops the game (world/packages.cul).
+#
+#   let warnings = []
+#   checkpoints.lay(layers, warnings)   # [{ref, id, code, name, lat, lon,
+#                                       #   x, y}], the highest layer's first
+#
+# Reads files and draws nothing: the tests read it.
+
+import area from './area.cul'
+import geo from './geo.cul'
+import packages from './packages.cul'
+
+let FILE = 'checkpoints.toml'
+# the length of a code, characters
+let CODE_MIN = 2
+let CODE_MAX = 5
+# the longest name, characters
+let NAME_MAX = 40
+# the most checkpoints all the packages may add: far more than a map of the
+# area holds names that can be read
+let MOST = 200
+
+# Why `code` is no checkpoint's code (nil: it is one)
+fn code_error(code) {
+  return "the code is {code}, not a string" unless code is String
+  # A to Z, 0 to 9, by their bytes
+  let ok = |b| b >= 65 && b <= 90 || b >= 48 && b <= 57
+  return "the code {code} is not {CODE_MIN} to {CODE_MAX} characters" if code.size() <
+    CODE_MIN ||
+    code.size() > CODE_MAX
+  return "the code {code} is not of A to Z and 0 to 9" unless code
+    .bytes()
+    .all(ok)
+  nil
+}
+
+# The checkpoint table `t`, the `n`th of the file `where` of package `id`:
+# {ref, id, code, name, lat, lon, x, y}, or a String that says why it is not
+# read
+fn entry(t, n, id, where) {
+  let at = "{where}, checkpoint {n}"
+  return "{at} is not a table" unless t is Object
+  let name = t.get('name', nil)
+  return "{at}: name is missing" unless name is String && name.trim() != ''
+  return "{at}: name is longer than {NAME_MAX} characters" if name
+    .code_points()
+    .count() >
+    NAME_MAX
+  let e = code_error(t.get('code', nil))
+  return "{at}: {e}" if e != nil
+  let ll = geo.latlon(t.get('at', nil))
+  return "{at}: at is not [latitude, longitude]" if ll == nil
+  let (lat, lon) = ll
+  let (x, y) = geo.to_xy(lat, lon)
+  return "{at}: at {lat}, {lon} stands outside the area" unless area.contains(
+    x,
+    y,
+  )
+  {ref: "{id}/{t.code}", id, code: t.code, name, lat, lon, x, y}
+}
+
+# The checkpoints of layer `l` (a package), in its file's order: those that
+# do not read, and a second of one code, passed over and told in `warnings`
+fn read(l, warnings) {
+  let t = packages.toml(l, FILE, warnings)
+  return [] if t == nil
+  let where = "{l.where}/{FILE}"
+  let rows = t.get('checkpoint', [])
+  if !(rows is Array) {
+    warnings.push("{where}: checkpoint is not a list of tables, passed over")
+    return []
+  }
+  let out = []
+  let codes = Set()
+  for k, r in rows.enumerate() {
+    let c = entry(r, k + 1, l.id, where)
+    if c is String {
+      warnings.push("{c}, passed over")
+    } else if codes.contains(c.code) {
+      warnings.push("{where}, checkpoint {k + 1}: {c.code} is in the file before, passed over")
+    } else {
+      codes.add(c.code)
+      out.push(c)
+    }
+  }
+  out
+}
+
+# The checkpoints of the packages `layers` (the highest first) laid over one
+# another, the highest's first: of two with one code the higher's, and none
+# past MOST; what is passed over told in `warnings`
+fn lay(layers, warnings) {
+  let out = []
+  let taken = {}
+  for l in layers {
+    for c in read(l, warnings) {
+      if taken.has(c.code) {
+        warnings.push("{l.where}/{FILE}: {c.code} is {taken[c.code]}'s, a higher package's: passed over")
+      } else if out.size() >= MOST {
+        warnings.push("{l.where}/{FILE}: {c.code} is past the most the packages may add ({MOST} checkpoints): passed over")
+      } else {
+        taken[c.code] = c.ref
+        out.push(c)
+      }
+    }
+  }
+  out
+}
+
+export {FILE, NAME_MAX, MOST, lay}

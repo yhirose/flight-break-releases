@@ -1,0 +1,242 @@
+# The controls feel's strip: tuned while flying,
+# on the keyboard whatever flies. C shows one item under the HUD's top strip
+# at once and each press after it the next (held, they go by in turn), [ and
+# ] step its value (Shift: ten steps; held, on and on), Esc closes it. The
+# items are the controllers connected now: a pad's or a joystick's pitch and
+# roll curve and fastest move (the assignment's own rows, ui/assign.cul),
+# then the keys' rate held, most and way back (the trim's and the
+# throttle's step and rate), then the HUD's lags
+# (ui/feel.cul). The keys' and the lags' change takes from the next step
+# on; kept, and a stick's read by its device, once [ and ] are let go (or
+# the strip closes): a key held does not go to the disk at each step.
+# Makes values only: render/panel.cul draws `shown`, the tests work it
+# headless.
+#
+#   let t = Tune(input, view, feel, text)
+#   t.frame(dt)   # once a flying frame, after the poll: C taken, and [ and
+#                 # ] while it shows; their steps while it is closed (the
+#                 # autopilot's)
+#   t.open        # it shows
+#   t.close()     # Esc while it shows (ui/play.cul), or the flight stopped:
+#                 # what was changed kept
+#   t.shown       # nil, or {label, at, default_at}: the item's words and
+#                 # where its value and its default are, 0..1 along its span
+
+import bindings from '../input/bindings.cul'
+import assignm from './assign.cul'
+import feelm from './feel.cul'
+
+# A key held: the press, then once each REPEAT_S from REPEAT_DELAY on (the
+# player's seconds)
+let REPEAT_DELAY = 0.4
+let REPEAT_S = 0.1
+# the sticks whose items come first, as they are read
+let STICKS = ['gamepad', 'joystick']
+let AXES = ['pitch', 'roll']
+let FIELDS = ['curve', 'max_rate']
+
+# The presses of a key this frame, a held one repeated
+class Repeat {
+  new() {
+    @held = {}  # a key's id -> the player's seconds it has been held
+  }
+
+  # The presses this frame of the key `id` (`down` it went down, `held` it
+  # is held), `dt` the player's seconds since the last: 1 as it goes down,
+  # then one each REPEAT_S once held REPEAT_DELAY
+  presses(id, down, held, dt) {
+    if down {
+      @held[id] = 0.0
+      return 1
+    }
+    if !held || !@held.has(id) {
+      @held.remove(id)
+      return 0
+    }
+    let was = @held[id]
+    let now = was + dt
+    @held[id] = now
+    let ticks = |t| t < REPEAT_DELAY
+      ? 0
+      : to_long(Math.floor((t - REPEAT_DELAY) / REPEAT_S)) + 1
+    ticks(now) - ticks(was)
+  }
+
+  # How long the key `id` has been held (the player's seconds), 0 when it
+  # is not
+  held_s(id) {
+    @held.get(id, 0.0)
+  }
+}
+
+class Tune {
+  # `input` the devices' actions (input/controls.cul), `view` they are read
+  # from, `feel` the player's (ui/feel.cul), `text` the player's language
+  new(@input, @view, @feel, @text) {
+    @open = false
+    @key = nil  # the item shown, by its key
+    @repeat = Repeat()
+    # what was changed and not yet kept: the feel, and a stick's Bindings
+    @feel_changed = false
+    @binds_changed = nil
+  }
+
+  get open() {
+    @open
+  }
+
+  # Closed, what was changed kept
+  close() {
+    @open = false
+    self.keep()
+  }
+
+  # What was changed kept: the feel saved, a stick's Bindings saved and
+  # read again by its device (Input.keep). Once [ and ] are let go, not at
+  # each step of a key held: neither the disk nor the devices' files are
+  # gone through ten times a second in flight.
+  keep() {
+    if @feel_changed {
+      let e = @feel.save()
+      IO.eprintln(e) if e != nil
+      @feel_changed = false
+    }
+    if @binds_changed != nil {
+      @input.keep(@binds_changed)
+      @binds_changed = nil
+    }
+  }
+
+  # The items now, in order: {key, kind, ...} with what the kind needs
+  items() {
+    mut out = []
+    for kind in STICKS {
+      continue unless assignm.read(@input, kind)
+      let rows = @input.binds(kind).rows('axes')
+      for action in AXES {
+        continue if rows.get(action, []).empty()
+        for field in FIELDS {
+          out.push({key: "{kind}.{action}.{field}", kind, action, field})
+        }
+      }
+    }
+    for r in feelm.ROWS {
+      out.push({key: "{r.group}.{r.field}", kind: 'feel', row: r})
+    }
+    out
+  }
+
+  # The item shown, the first where its own is gone (its stick unplugged)
+  item(items) {
+    items.find(|i| i.key == @key) ?? items[0]
+  }
+
+  # One flying frame `dt` of the player's seconds after the last, the input
+  # polled: C shows it or goes on to the next item; while it shows, [ and ]
+  # step its value. Gives the steps [ and ] make while it is closed (the
+  # autopilot's, ui/play.cul), as while it shows: one a press, repeating
+  # while held, Shift ten
+  frame(dt) {
+    let k = @input
+    let r = @repeat
+    let next = r.presses('tune', k.take('tune'), k.held('tune'), dt)
+    if next > 0 {
+      let items = self.items()
+      # the next after the one shown (the first, when its own is gone), or
+      # the first as it opens
+      let at = @open ? items.index_of(self.item(items)) + next : next - 1
+      @key = items[at % items.size()].key
+      @open = true
+    }
+    let up = r.presses('+', k.take('set_plus'), k.held('set_plus'), dt) +
+      10 * r.presses('+10', k.take('set_plus_10'), k.held('set_plus_10'), dt)
+    let down = r.presses('-', k.take('set_minus'), k.held('set_minus'), dt) +
+      10 * r.presses('-10', k.take('set_minus_10'), k.held('set_minus_10'), dt)
+    let by = up - down
+    return by unless @open
+    self.step(self.item(self.items()), by) if by != 0
+    let held = [
+      'set_plus',
+      'set_plus_10',
+      'set_minus',
+      'set_minus_10',
+    ].any(|a| k.held(a))
+    self.keep() unless held
+    0
+  }
+
+  # `item`'s value `by` steps on (a negative `by` back): the feel's at once,
+  # read by the hands and the HUD from the next step; a stick's in its
+  # Bindings, read by its device once kept (keep)
+  step(item, by) {
+    let one = by > 0 ? 1 : -1
+    if item.kind == 'feel' {
+      for _ in range(Math.abs(by)) {
+        @feel_changed = @feel.step(item.row, one) || @feel_changed
+      }
+      return
+    }
+    let b = @input.binds(item.kind)
+    mut moved = false
+    for _ in range(Math.abs(by)) {
+      moved = assignm.step_axis(b, item.action, item.field, one) || moved
+    }
+    if moved {
+      # another stick's change kept first: one Bindings waits at a time
+      self.keep() if @binds_changed != nil && @binds_changed != b
+      @binds_changed = b
+    }
+  }
+
+  # What the strip shows: nil while closed, else the item's words and where
+  # its value and its default stand along its span (0..1; an axis's none,
+  # at once, past its most, at 1)
+  get shown() {
+    return nil unless @open
+    let item = self.item(self.items())
+    let t = @text
+    if item.kind == 'feel' {
+      let r = item.row
+      let v = @feel.value(r)
+      let (lo, hi) = feelm.span(r)
+      let shown = match r.field {
+        'tap' => "{v * 100.0:.1f}%",
+        'move' | 'most' | 'back' => "{v:.2f}",
+        _ => "{v:.1f}",
+      }
+      let label = r.group == 'hud'
+        ? t.get("feel.{r.field}", v: shown)
+        : t.get("feel.{r.field}", what: t.get("feel.{r.group}"), v: shown)
+      return {
+        label,
+        at: along(v, lo, hi),
+        default_at: along(feelm.default_of(r), lo, hi),
+      }
+    }
+    let b = @input.binds(item.kind)
+    let row = b.rows('axes')[item.action][0]
+    let (lo, hi) = assignm.axis_span(item.field)
+    {
+      label: t.get(
+        'feel.axis',
+        device: assignm.device_name(@input, @view, @text, item.kind),
+        axis: assignm.action_name(t, item.action),
+        field: assignm.axis_field_label(t, row, item.field),
+      ),
+      at: along(bindings.field(row, item.field), lo, hi),
+      default_at: along(
+        assignm.axis_default(b, item.action, item.field),
+        lo,
+        hi,
+      ),
+    }
+  }
+}
+
+# Where `v` stands from `lo` to `hi`, 0..1 (nil, none, past the most: 1)
+fn along(v, lo, hi) {
+  return 1.0 if v == nil
+  Math.clamp((v - lo) / (hi - lo), 0.0, 1.0)
+}
+
+export {Tune, Repeat, REPEAT_DELAY, REPEAT_S}

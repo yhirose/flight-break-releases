@@ -1,0 +1,450 @@
+# The player's scenery packages: those of community/ in the player's data,
+# each a folder or a zip with its package.toml, and those scenery.toml says
+# come from a public GitHub repository, in the order of scenery.toml (the
+# first the highest), those it turns off left out. Without scenery.toml
+# every one of community/ is read, in the order of their names; one
+# scenery.toml does not name is read after those it does, in the same
+# order. A package the game cannot read (no package.toml, an id of the wrong
+# form, a newer format, another location, an id a higher one has too) is
+# passed over, and `warnings` says why; nothing here stops the game.
+#
+# A GitHub package is read from the zip of its commit kept in cache/github/
+# (world/github.cul fetches it when the player adds or updates it, never
+# here): scenery.lock.toml has the commit and the zip's SHA-256, and a zip
+# that is gone, another or of another source than scenery.toml's row is
+# passed over, to be fetched again. Nothing here reaches the network.
+#
+#   let found = packages.collect()   # {layers, warnings}
+#   for l in found.layers {          # the highest first
+#     packages.files(l, 'landmarks', '.toml')
+#     packages.read(l, 'landmarks/gwb.toml')
+#   }
+#
+# The built-in scenery is the lowest layer, which every package is laid
+# over; it is no package of community/ and not among `layers`. What a
+# package holds is read by what uses it (render/package_marks.cul): this
+# reads which packages there are. No tool that makes an asset reaches this
+# (tests/dev/test_reach.cul): the assets are the built-in scenery's alone.
+#
+# Reads files and draws nothing: the tests read it.
+
+import app from './app.cul'
+import data_dir from './data_dir.cul'
+
+# what package.toml holds, every key needed
+let KEYS = ['id', 'title', 'author', 'version', 'format', 'location', 'license']
+# the length of an id, characters
+let ID_MIN = 3
+let ID_MAX = 64
+# the start of an id the game keeps for its own packages
+let RESERVED = 'system-'
+
+# the player's packages' folder, and the file of their order
+fn community_dir() {
+  app.data('community')
+}
+
+fn order_path() {
+  app.data('scenery.toml')
+}
+
+# what each GitHub package was fetched as, and the folder of their zips
+fn lock_path() {
+  app.data('scenery.lock.toml')
+}
+
+fn cache_dir() {
+  app.data('cache/github')
+}
+
+# the keys of a GitHub source, as rows of scenery.toml and
+# scenery.lock.toml write it and as it is held: the repository owner/name, a
+# branch, tag or commit of it ("" for its default branch) and a folder of it
+# ("" for its root)
+let SOURCE_KEYS = ['github', 'ref', 'path']
+# what a row of scenery.lock.toml holds, every key needed: the source, the
+# commit it was taken to and its zip's SHA-256
+let LOCK_KEYS = ['id', ...SOURCE_KEYS, 'commit', 'sha256']
+# a repository's owner/name, of GitHub's characters for them, and a ref's or
+# a folder's characters, the ordinary ones of a git name
+let REPO = Regex.compile('^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$')
+let NAMES = Regex.compile('^[A-Za-z0-9._/-]+$')
+
+# The GitHub source of the table `t` (a row of scenery.toml or of
+# scenery.lock.toml), a ref and a folder not given ""
+fn source_of(t) {
+  {github: t.github, ref: t.get('ref', ''), path: t.get('path', '')}
+}
+
+# Why `src` (source_of's) is no GitHub source this reads (nil: it is one):
+# none can say more than a name to GitHub, nor reach out of the zip.
+fn source_error(src) {
+  let repo = src.github
+  return "github is {repo}, not owner/name" unless repo is String &&
+    REPO.test(repo)
+  for key in ['ref', 'path'] {
+    let v = src[key]
+    return "{key} is {v}, not a string" unless v is String
+    continue if v.empty()
+    let fine = NAMES.test(v) &&
+      v.split('/').all(|s| !['', '.', '..'].contains(s))
+    return "{key} is {v}, not of letters, digits, . _ - and / between names" unless fine
+  }
+  nil
+}
+
+# `src` (source_of's) as the player names it: owner/name, @ the ref and :
+# the folder when they are given
+fn source_name(src) {
+  src.github +
+    (src.ref.empty() ? '' : "@{src.ref}") +
+    (src.path.empty() ? '' : ":{src.path}")
+}
+
+# Why `id` is no id of a player's package (nil: it is one): letters a to z,
+# digits and hyphens, ID_MIN to ID_MAX of them, a letter or a digit first,
+# no hyphen last nor two together (a GitHub name's characters, lower case),
+# not RESERVED's.
+fn id_error(id) {
+  return "the id is {id}, not a string" unless id is String
+  # a to z, 0 to 9 and -, by their bytes
+  let ok = |b| b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45
+  return "the id {id} is not {ID_MIN} to {ID_MAX} characters" if id.size() <
+    ID_MIN ||
+    id.size() > ID_MAX
+  return "the id {id} is not of a to z, 0 to 9 and hyphens" unless id
+    .bytes()
+    .all(ok)
+  return "the id {id} begins or ends with a hyphen" if id.starts_with('-') ||
+    id.ends_with('-')
+  return "the id {id} has two hyphens together" if id.contains('--')
+  return "the id {id} begins {RESERVED}, which the game keeps for its own" if id.starts_with(RESERVED)
+  nil
+}
+
+# The package in `dir` (a Dir), its package.toml under `base` (a folder of
+# it, "" or ending in /), called `where` in the warnings: {id, title,
+# author, version, format, location, license, dir, base, where}, or a String
+# that says why it is not read.
+fn package(dir, base, where) {
+  let path = "{base}package.toml"
+  return "{where}: no package.toml" unless dir.is_file(path)
+  let t = try {
+    TOML.parse(dir.read(path))
+  } catch e {
+    return "{where}/package.toml does not parse ({e.message ?? e})"
+  }
+  let missing = KEYS.filter(|k| !t.has(k))
+  return "{where}/package.toml has no {missing.join(', ')}" unless missing.empty()
+  let e = id_error(t.id)
+  return "{where}: {e}" if e != nil
+  return "{where}: format {t.format} is not a whole number" unless t.format is Long
+  if t.format > data_dir.FORMAT {
+    return "{where} ({t.id}) has format {t.format}, newer than the {data_dir.FORMAT} this game reads"
+  }
+  if t.location != data_dir.LOCATION {
+    return "{where} ({t.id}) is of {t.location}, not {data_dir.LOCATION}"
+  }
+  {
+    id: t.id,
+    title: t.title,
+    author: t.author,
+    version: t.version,
+    format: t.format,
+    location: t.location,
+    license: t.license,
+    dir,
+    base,
+    where,
+  }
+}
+
+# The package of the zip at `path`, called `where`: its package.toml at its
+# root, or in the one folder it holds (as a zip of a folder, or GitHub's of
+# a repository, has it)
+fn zipped(path, where) {
+  let dir = unzipped(where, path)
+  return dir if dir is String
+  package(dir, dir.is_file('package.toml') ? '' : one_folder(dir), where)
+}
+
+# The Dir of the zip in the file `path` or of `bytes`, called `where`, or a
+# String that says why it is none
+fn unzipped(where, path = nil, bytes = nil) {
+  try {
+    Dir.zip(path, bytes:)
+  } catch e {
+    "{where} cannot be read as a zip ({e.message ?? e})"
+  }
+}
+
+# The one folder `dir` holds, ending in /, or "" when it holds other than one
+fn one_folder(dir) {
+  let top = dir.list_dir('')
+  top.size() == 1 && dir.is_dir(top[0]) ? "{top[0]}/" : ''
+}
+
+# The package of the zip of a GitHub repository `bytes`, from `src`
+# (source_of's) and called `where`: its package.toml in the folder src.path
+# of the one folder GitHub's zip always holds, its id of the repository's
+# owner (<owner>-, lower case: no one else can push there) and `id` when
+# that is given, with `github` its source. A String says why it is no
+# package.
+fn opened(bytes, src, where, id = nil) {
+  let dir = unzipped(where, bytes: bytes)
+  return dir if dir is String
+  let base = one_folder(dir) + (src.path.empty() ? '' : "{src.path}/")
+  let p = package(dir, base, where)
+  return p if p is String
+  return "{where} is now {p.id}, not {id}" if id != nil && p.id != id
+  let owner = src.github.split('/')[0].lower()
+  return "{where} ({p.id}): the id of a package of {owner}'s does not begin {owner}-" unless p.id.starts_with("{owner}-")
+  {...p, github: src}
+}
+
+# The package at `path`, a folder or a zip, called `where` (`package`'s), or
+# nil when it is neither
+fn at(path, where) {
+  cond {
+    FS.is_dir(path) => package(Dir.disk(path), '', where),
+    FS.is_file(path) && path.lower().ends_with('.zip') => zipped(path, where),
+    _ => nil,
+  }
+}
+
+# The packages of the folder `community` (its folders and zips, in the order
+# of their names) and why the rest of it is not read: (packages, warnings).
+fn found(community) {
+  return ([], []) unless FS.is_dir(community)
+  let out = []
+  let warnings = []
+  for name in FS.list_dir(community).sorted() {
+    continue if name.starts_with('.')
+    let p = at(FS.join(community, name), "community/{name}")
+    continue if p == nil
+    if p is String {
+      warnings.push(p)
+    } else {
+      out.push(p)
+    }
+  }
+  (out, warnings)
+}
+
+# The rows of the TOML `text` of the file `name`, its list of tables
+# `package`, or a String that says why it does not read
+fn package_rows(text, name) {
+  let t = try {
+    TOML.parse(text)
+  } catch e {
+    return "{name} does not parse ({e.message ?? e})"
+  }
+  let rows = t.get('package', [])
+  return "{name}: package is not a list of tables" unless rows is Array &&
+    rows.all(|r| r is Object)
+  rows
+}
+
+# The order of scenery.toml's `text`: [{id, enabled, github}], the first the
+# highest, `github` the source (source_of's) of a row that has one and nil
+# for one of community/, or a String that says why it does not read.
+fn order_of(text) {
+  let rows = package_rows(text, 'scenery.toml')
+  return rows if rows is String
+  let out = []
+  for k, r in rows.enumerate() {
+    return "scenery.toml: package {k + 1} has no id" unless r.get(
+      'id',
+      nil,
+    ) is String
+    let on = r.get('enabled', true)
+    return "scenery.toml: package {r.id}: enabled is {on}, not true or false" unless on is Bool
+    let src = r.has('github') ? source_of(r) : nil
+    let e = src == nil ? nil : source_error(src)
+    return "scenery.toml: package {r.id}: {e}" if e != nil
+    out.push({id: r.id, enabled: on, github: src})
+  }
+  out
+}
+
+# The order of scenery.toml at `path` (order_of's), none when there is none
+fn order_at(path) {
+  FS.exists(path) ? order_of(FS.read(path)) : []
+}
+
+# What scenery.lock.toml's `text` says each GitHub package was fetched as:
+# {id: {id, github, ref, path, commit, sha256}}, or a String that says why
+# it does not read.
+fn locks_of(text) {
+  let rows = package_rows(text, 'scenery.lock.toml')
+  return rows if rows is String
+  let out = {}
+  for k, r in rows.enumerate() {
+    if !LOCK_KEYS.all(|key| r.get(key, nil) is String) {
+      return "scenery.lock.toml: package {k + 1} lacks one of {LOCK_KEYS.join(', ')}"
+    }
+    out[r.id] = r
+  }
+  out
+}
+
+# What scenery.lock.toml at `path` says (locks_of's), none when there is
+# none or it does not read, and why it does not read (nil: it does)
+fn locks_at(path) {
+  let got = FS.exists(path) ? locks_of(FS.read(path)) : {}
+  got is String ? ({}, got) : (got, nil)
+}
+
+# The GitHub package of scenery.toml's row `row` (order_of's, with a
+# source) as fetched: of what `locks` (locks_of's) has of it and its zip in
+# the folder `cache`, the zip checked against its SHA-256, or a String that
+# says why it is not read
+fn fetched(row, locks, cache) {
+  let src = row.github
+  let where = source_name(src)
+  let again = "{where} ({row.id})"
+  let l = locks.get(row.id, nil)
+  return "{again} is not fetched; update it" if l == nil
+  let had = source_of(l)
+  return "{again} was fetched from {source_name(had)}; update it" if had != src
+  let path = FS.join(cache, "{row.id}.zip")
+  return "{again}: its download is gone; update it" unless FS.is_file(path)
+  let bytes = FS.read(path)
+  if Hash.sha256(bytes) != l.sha256 {
+    return "{again}: its download is not the one fetched (its SHA-256 differs); update it"
+  }
+  let p = opened(bytes, src, where, row.id)
+  return p if p is String
+  {...p, commit: l.commit}
+}
+
+# The GitHub packages of scenery.toml's rows `rows` (order_of's) turned on,
+# as fetched (`fetched`'s) of the lock file `lock` and the folder `cache`:
+# (packages, warnings).
+fn from_github(rows, lock, cache) {
+  let wanted = rows.filter(|r| r.enabled && r.github != nil)
+  return ([], []) if wanted.empty()
+  let (locks, why) = locks_at(lock)
+  let warnings = why == nil ? [] : [why]
+  let out = []
+  for r in wanted {
+    let p = fetched(r, locks, cache)
+    if p is String {
+      warnings.push(p)
+    } else {
+      out.push(p)
+    }
+  }
+  (out, warnings)
+}
+
+# `packages` (found's and from_github's) laid in the order `order`
+# (order_of's, or nil: their own), the first the highest, those turned off
+# left out, and of two with one id the higher: (layers, warnings). A row of
+# scenery.toml with a source places the package fetched of it, one without
+# the package of community/ of its id, so a package of community/ and one
+# of GitHub of one id each have a row, the higher read; a package no row
+# places is laid below those rows place.
+fn ordered(packages, order) {
+  let warnings = []
+  let rows = order ?? []
+  # what a row of `id` and of the source `src` (nil: community/'s) places
+  let place = |id, src| "{id}\x00{src == nil ? '' : source_name(src)}"
+  let rank = {}
+  for k, r in rows.enumerate() {
+    let key = place(r.id, r.github)
+    rank[key] = rank.get(key, {k, enabled: r.enabled})
+  }
+  for r in rows.filter(|r| r.enabled && r.github == nil) {
+    continue if packages.any(|p| p.id == r.id)
+    warnings.push("scenery.toml names {r.id}, which community/ does not have")
+  }
+  # the row of scenery.toml that places `p`, or nil
+  let row_of = |p| rank.get(place(p.id, p.get('github', nil)), nil)
+  let n = rows.size()
+  let sorted = packages
+    .enumerate()
+    .collect()
+    .sorted_by(|(i, p)| (row_of(p)?.k ?? n, i))
+    .map(|(_, p)| p)
+  let out = []
+  for p in sorted {
+    continue if !(row_of(p)?.enabled ?? true)
+    let first = out.find(|q| q.id == p.id)
+    if first != nil {
+      warnings.push("{p.where} is {p.id} as {first.where} is, which is read in its place")
+      continue
+    }
+    out.push(p)
+  }
+  (out, warnings)
+}
+
+# The player's packages: {layers, warnings}, `layers` (`package`'s, the
+# highest first) of the folder `community` and the GitHub packages of the
+# lock file `lock` and the folder `cache`, in the order of the file `order`
+# (the player's community/, scenery.lock.toml, cache/github/ and
+# scenery.toml by default).
+fn collect(
+  *,
+  community = community_dir(),
+  order = order_path(),
+  lock = lock_path(),
+  cache = cache_dir(),
+) {
+  let (packages, warnings) = found(community)
+  mut rows = order_at(order)
+  if rows is String {
+    warnings.push("{rows}: every package of community/ read, in the order of their names")
+    rows = []
+  }
+  let (got, missed) = from_github(rows, lock, cache)
+  let (layers, more) = ordered(packages + got, rows)
+  {layers, warnings: warnings + missed + more}
+}
+
+# The files of layer `l` (a package) in its folder `sub` whose names end
+# with `suffix`, by their names in `sub`, sorted
+fn files(l, sub, suffix) {
+  let dir = "{l.base}{sub}"
+  return [] unless l.dir.is_dir(dir)
+  l
+    .dir
+    .list_dir(dir)
+    .filter(|n| n.ends_with(suffix) && l.dir.is_file("{dir}/{n}"))
+}
+
+# Whether layer `l` has the file `path`
+fn has(l, path) {
+  l.dir.is_file("{l.base}{path}")
+}
+
+# The bytes of the file `path` of layer `l`
+fn read(l, path) {
+  l.dir.read("{l.base}{path}")
+}
+
+# The table of the TOML file `path` of layer `l`, or nil when it has none or
+# it does not parse (`warnings` told why)
+fn toml(l, path, warnings) {
+  return nil unless has(l, path)
+  try {
+    TOML.parse(read(l, path))
+  } catch e {
+    warnings.push("{l.where}/{path} does not parse ({e.message ?? e}), passed over")
+    nil
+  }
+}
+
+# What the packages `layers` hold of what is read of them (their
+# package.toml, and the files `read_of(l)` names, by their paths in `l`), in
+# their order, as one String that is another when any of those files is
+fn fingerprint(layers, read_of) {
+  Hash.sha256(layers.map(|l| {
+    let names = ['package.toml'] + read_of(l)
+    "{l.id}\x00{l.where}\x00" +
+      names.map(|f| "{f}\x00{Hash.sha256(read(l, f))}").join("\x00")
+  }).join("\x01"))
+}
+
+export {id_error, source_of, source_error, source_name, package, at, opened, found, order_of, order_at, locks_of, locks_at, ordered, collect, order_path, lock_path, cache_dir, files, has, read, toml, fingerprint}

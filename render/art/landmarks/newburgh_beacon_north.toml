@@ -1,0 +1,88 @@
+# The Newburgh-Beacon Bridge's north span (I-84 westbound, 1963): x from
+# Newburgh to Beacon. A continuous cantilever truss of 184, 305 and 184 m,
+# rust brown, its upper chord leaving the deck within the anchor spans and
+# rising in a curve to 15 m over it mid-span, its lower chord curving down
+# to 23 m under it at the main piers and up in an arch to the deck mid-span:
+# a deck truss toward the ends, a through truss over the channel (135 ft
+# clear). Concrete bents under it. The approaches its deck trusses, 12 m
+# deep, on bents 131 m apart: three spans west to the high Newburgh bank and
+# eight east to the Beacon shore, then girders to the ground. 13.8 m wide
+# over its trusses 13.8 m apart; its carriageway curves north-west onto the
+# Newburgh bank.
+#
+# On its carriageway's line in OpenStreetMap (© OpenStreetMap contributors),
+# the main span's middle 960 m from the south span's western end
+# (photographs from above: the cantilever a little off the Newburgh shore),
+# along it. The approaches' stations: the carriageway's line, its height
+# straight from the deck to the ground at its end (heights.bin).
+name = "Newburgh-Beacon Bridge, north span"
+at = [41.520202, -73.999016]
+angle = -7.75
+kind = "cantilever"
+piers = [-335.9, -152.4, 152.4, 335.9]
+
+# 12.0 m between its curbs, 13.0 m between its trusses' inner faces, three
+# lanes, no walk (the National Bridge Inventory, 5060381, at
+# city-data.com's "Bridges in Balmville"); three 12 ft lanes and no
+# shoulders (Wikipedia, Newburgh-Beacon Bridge). A concrete safety-shape
+# barrier along each curb, the trusses' posts right outside it
+# (photographed: Commons "Newburgh-Beacon Bridge WB.JPG", before the 2020-22
+# deck replacement); its size estimated.
+[deck]
+# to the trusses' planes (below)
+width = 13.8
+z = [43.5, 46]
+look = "rust"
+roadways = [
+  # three 12 ft lanes (Wikipedia)
+  { y = 0, width = 11.0, lanes = 3, way = -1 },
+]
+strips = [
+  { y = -6.25, width = 0.5, z = [0, 0.8], look = "concrete" },
+  { y = 6.25, width = 0.5, z = [0, 0.8], look = "concrete" },
+]
+
+# a bent of two columns 5 m square, 15 m apart, under a beam
+[pier]
+bent = { size = 5, apart = 15 }
+look = "concrete"
+
+# Each chord a curve through three points [x, z]. The upper rises out of the
+# deck's top 280 m either side of the middle to 15 m over it; beyond, under
+# the deck, it is the deck. The lower comes down from 12 m under the deck's
+# underside at the anchor piers to 23 m under it at the main piers, and up
+# in an arch to 2.4 m under it mid-span. Their planes half a member out from
+# their inner faces 13.0 m apart (the National Bridge Inventory; the
+# member's half width, 0.4 m, estimated).
+[truss]
+y = [-6.9, 6.9]
+upper = [{ curve = [[-280, 46], [0, 61], [280, 46]], from = -335.9, to = 335.9 }]
+lower = [
+  { curve = [[-335.9, 31.5], [-244.15, 28.75], [-152.4, 20.5]] },
+  { curve = [[-152.4, 20.5], [0, 41.1], [152.4, 20.5]] },
+  { curve = [[152.4, 20.5], [244.15, 28.75], [335.9, 31.5]] },
+]
+panel = 15
+posts = true
+diagonals = "v"
+radius = { chord = 0.8, web = 0.5 }
+look = "rust"
+
+# each station [beyond the deck's end, across, height] or [..., its depth],
+# west then east; the deck truss's depth at the deck and at the ground
+[approach]
+ends = [
+  [
+    [393, 0.0, 46.0, 12],
+    [446, 0.0, 46.0, 3],
+    [495, -0.9, 46.1],
+    [543.6, -3.2, 46.2],
+    [591.8, -9.1, 46.4],
+    [641.5, -19.5, 46.6],
+  ],
+  [[1048, 0.0, 36.0, 12], [1107.7, 0.0, 35.5]],
+]
+look = "rust"
+truss = { panel = 15, posts = true, diagonals = "v", radius = { chord = 0.6, web = 0.4 }, look = "rust" }
+depth = [12, 2]
+piers = { every = 131, size = 4, look = "concrete" }

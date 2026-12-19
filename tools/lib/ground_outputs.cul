@@ -1,0 +1,49 @@
+# The ground images a bake makes under world/data/ (tools/ground.cul: the
+# tiles' images, the near ones and their distance images; tools/ground_far.cul:
+# the ground afar and beyond the area), which git does not keep: what the
+# buildings' key leaves out (dev/lib/city_key.cul), and what dev/shots.cul
+# --changed compares, each by its kind (KIND), with the stored bakes that
+# hold them (tools/lib/bakes.cul).
+
+let OUTPUT = [
+  'ground/',
+  'ground_near/',
+  'ground_roads/',
+  'ground_far/',
+  'ground_far.png',
+  'ground_beyond/',
+]
+
+# How a file of each tells the tiles it shows: by its name (`tile`, the first
+# four digits), as the ground afar, a block of each tile's pixels in a node's
+# image (`afar`, world/area.cul's far_place), or beyond the area (`beyond`, no
+# tile).
+let KIND = {
+  'ground/': 'tile',
+  'ground_near/': 'tile',
+  'ground_roads/': 'tile',
+  'ground_far/': 'afar',
+  'ground_far.png': 'afar',
+  'ground_beyond/': 'beyond',
+}
+
+# the tools that bake them (tools/lib/bakes.cul), the tiles' first
+let TOOLS = ['ground', 'ground_far']
+
+# the one of OUTPUT that `f` (relative to world/data/) is or lies in, or nil
+fn output_of(f) {
+  OUTPUT.find(|o| f == o || f.starts_with(o))
+}
+
+# whether `f` (relative to world/data/) is one of them
+fn made(f) {
+  output_of(f) != nil
+}
+
+# the KIND of `f` (relative to world/data/), or nil when it is none of them
+fn kind_of(f) {
+  let o = output_of(f)
+  o == nil ? nil : KIND[o]
+}
+
+export {OUTPUT, KIND, TOOLS, made, kind_of}

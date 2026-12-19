@@ -1,0 +1,83 @@
+# Drawing the vector layers into a Scene.Image, in pixel coordinates (flat
+# [x, y, ...] arrays, y down). Images need no window, so the tools run
+# anywhere.
+
+# Plane coordinates to pixel coordinates of a north-up image whose west edge is
+# at x0, north edge at y_top, `res` metres a pixel.
+fn project(pts, x0, y_top, res) {
+  let n = pts.size() / 2
+  let out = repeat(2 * n, 0.0)
+  for i in 0..n {
+    out[2 * i] = (pts[2 * i] - x0) / res
+    out[2 * i + 1] = (y_top - pts[2 * i + 1]) / res
+  }
+  out
+}
+
+# The inside of one polygon's rings, even-odd, in an image `w` x `h`, by
+# scanline at pixel centres: `span(row, c0, c1)` for each run of columns c0 to
+# c1 (inclusive) whose centres lie inside. Every edge adds its crossing to the
+# rows it spans, so the work is the crossings, not rows x edges.
+fn spans(w, h, rings, span) {
+  let rows = repeat(h, nil).map(|_| [])
+  for ring in rings {
+    let n = ring.size() / 2
+    for i in 0..n {
+      let j = (i + 1) % n
+      let (
+        xa,
+        ya,
+        xb,
+        yb,
+      ) = (ring[2 * i], ring[2 * i + 1], ring[2 * j], ring[2 * j + 1])
+      continue if ya == yb
+      let (lo, hi) = (Math.min(ya, yb), Math.max(ya, yb))
+      # rows whose centre line lies in [lo, hi)
+      let r0 = Math.max(0, to_long(Math.ceil(lo - 0.5)))
+      let r1 = Math.min(h - 1, to_long(Math.ceil(hi - 0.5)) - 1)
+      for row in r0..=r1 {
+        rows[row].push(xa + (xb - xa) * (to_float(row) + 0.5 - ya) / (yb - ya))
+      }
+    }
+  }
+  for row in 0..h {
+    let xs = rows[row].sorted()
+    mut q = 0
+    while q + 1 < xs.size() {
+      # columns whose centre lies in [xs[q], xs[q + 1])
+      let c0 = Math.max(0, to_long(Math.ceil(xs[q] - 0.5)))
+      let c1 = Math.min(w - 1, to_long(Math.ceil(xs[q + 1] - 0.5)) - 1)
+      span(row, c0, c1) if c1 >= c0
+      q += 2
+    }
+  }
+}
+
+# Fill one polygon's rings even-odd in one colour.
+fn fill(img, rings, r, g, b) {
+  spans(
+    to_long(img.width()),
+    to_long(img.height()),
+    rings,
+    |row, c0, c1| img.rect(c0, row, c1 - c0 + 1, 1, r, g, b),
+  )
+}
+
+# A polyline of `width` pixels (at least one).
+fn line(img, pts, width, r, g, b) {
+  let w = Math.max(1, to_long(Math.round(width)))
+  for i in 0..pts.size() / 2 - 1 {
+    img.line(
+      pts[2 * i],
+      pts[2 * i + 1],
+      pts[2 * i + 2],
+      pts[2 * i + 3],
+      w,
+      r,
+      g,
+      b,
+    )
+  }
+}
+
+export {project, spans, fill, line}

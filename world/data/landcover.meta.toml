@@ -1,0 +1,27 @@
+source = "USGS National Land Cover Database 2021 (MRLC)"
+url = "https://www.mrlc.gov/data/nlcd-2021-land-cover-conus"
+layer = "NLCD_2021_Land_Cover_L48"
+nx = 2800
+ny = 5134
+x0 = -66000.0
+y0 = -17000.0
+step = 30.0
+area = "f42bee69a16d"
+
+[cells_by_class]
+0 = 140366
+11 = 1435202
+21 = 1726403
+22 = 1349106
+23 = 1316317
+24 = 961864
+31 = 40077
+41 = 4587371
+42 = 99864
+43 = 569960
+52 = 44691
+71 = 68415
+81 = 770375
+82 = 100406
+90 = 1025909
+95 = 138874
